@@ -39,6 +39,7 @@ mod popup_menu;
 pub(crate) mod preview;
 mod settings;
 mod status;
+mod svn_commit;
 mod suggest;
 mod terminal;
 mod tooltip;

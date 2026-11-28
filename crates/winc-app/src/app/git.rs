@@ -45,6 +45,7 @@ use winc_i18n::t;
 
 use super::diff::worktree_title;
 pub(crate) use diffs::DiffKind;
+pub(in crate::app) use diffs::Target;
 // Git 的测试（只在 Unix 上编译）按 `crate::app::git::Target` 打开差异。
 use super::{App, Focus, UserEvent};
 use crate::app::NoticeKind;

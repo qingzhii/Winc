@@ -264,6 +264,10 @@ pub enum UserEvent {
     SvnStatus,
     /// 后台的 SVN 操作（更新、清理）已结束。
     SvnOperation,
+    /// 确认框中确认还原 SVN 文件的修改。
+    SvnRevert(Vec<PathBuf>),
+    /// 确认框中确认标记删除 SVN 文件。
+    SvnDelete(Vec<PathBuf>),
     /// 后台已取得某个文件在 Git 中的版本，可以打开差异。
     GitContent,
     /// 后台比较完了「未提交的更改」标签中的一段。
@@ -641,6 +645,8 @@ pub enum Hover {
     Diff(DiffTarget),
     /// 提交视图中的可点击目标。
     Commit(CommitTarget),
+    /// SVN 提交视图中的可点击区域。
+    SvnCommit(crate::app::svn::commit::SvnCommitTarget),
     /// 行号栏改动卡片上的按钮。
     Change(ChangeTarget),
     /// 行号栏的改动标记，参数为改动的序号。
@@ -1253,6 +1259,18 @@ impl App {
             UserEvent::GitStatus => self.poll_git(),
             UserEvent::SvnStatus => self.poll_svn(),
             UserEvent::SvnOperation => self.poll_svn_operation(),
+            UserEvent::SvnRevert(paths) => {
+                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.revert(root, paths, cancel) {
+                    Ok(()) => crate::app::svn::Operation::Reverted(Ok(())),
+                    Err(e) => crate::app::svn::Operation::Failed(e),
+                })
+            }
+            UserEvent::SvnDelete(paths) => {
+                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.delete(root, paths, cancel) {
+                    Ok(()) => crate::app::svn::Operation::Deleted(Ok(())),
+                    Err(e) => crate::app::svn::Operation::Failed(e),
+                })
+            }
             UserEvent::GitContent => self.poll_git_content(),
             UserEvent::GitCombined => self.poll_combined(),
             UserEvent::GitCommit => self.poll_commit(),

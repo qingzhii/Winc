@@ -170,6 +170,9 @@ impl App {
             | Focus::GlobalInclude
             | Focus::GlobalExclude => self.on_key_panel_field(event, &base, cmd),
             Focus::Results => self.on_key_results(event),
+            Focus::CommitMessage if self.svn_message_shown() => {
+                self.on_key_svn_message(event, &base, cmd)
+            }
             Focus::CommitMessage => self.on_key_commit_message(event, &base, cmd),
             Focus::CommitList => self.on_key_commit_list(event),
             Focus::Outline => self.outline_key(&event.logical_key),

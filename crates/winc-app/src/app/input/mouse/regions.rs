@@ -28,6 +28,16 @@ impl App {
             return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
         }
 
+        // SVN 提交视图：输入框之外按绘制时记下的位置找。
+        if self.svn_commit_shown() && y >= self.panel_rect().y {
+            if self.on_sidebar_splitter(x, y) {
+                return None;
+            }
+            return Some(
+                hit(&self.hits.svn_commit, x, y).map_or(Hover::None, Hover::SvnCommit),
+            );
+        }
+
         // 提交视图：输入框之外按绘制时记下的位置找。
         if self.commit_shown() && y >= self.panel_rect().y {
             // 分隔条由 `Target::Splitter` 处理，写全名的那一行除外（见 `on_sidebar_splitter`）。
@@ -319,6 +329,21 @@ impl App {
                 self.press_outline(target);
             } else if self.outline_list().contains(x, y) {
                 self.focus = Focus::Outline;
+            }
+            self.request_redraw();
+            return true;
+        }
+
+        if self.svn_commit_shown() && y >= self.panel_rect().y {
+            if self.on_sidebar_splitter(x, y) {
+                return false;
+            }
+            if let Some(crate::app::svn::commit::SvnCommitTarget::Message) =
+                hit(&self.hits.svn_commit, x, y)
+            {
+                self.focus = Focus::CommitMessage;
+            } else if let Some(target) = hit(&self.hits.svn_commit, x, y) {
+                self.press_svn_commit(target);
             }
             self.request_redraw();
             return true;

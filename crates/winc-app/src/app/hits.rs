@@ -19,6 +19,8 @@ pub struct Hits {
     pub(crate) long_lines: Vec<(Rect, usize)>,
     /// 提交视图中的可点击区域，绘制时更新。
     pub(crate) commit: Vec<(Rect, CommitTarget)>,
+    /// SVN 提交视图中的可点击区域，绘制时更新。
+    pub(crate) svn_commit: Vec<(Rect, crate::app::svn::commit::SvnCommitTarget)>,
     /// 冲突卡片及其按钮的位置，绘制时记录；当前文档没有冲突时为 `None`。
     pub(crate) conflict_card: Option<(Rect, Vec<(Rect, ConflictAction)>)>,
     /// 侧栏标题行项目名的可点击区域，绘制时填入。
@@ -138,6 +140,7 @@ impl Hits {
             folded,
             long_lines,
             commit,
+            svn_commit,
             conflict_card,
             project,
             diff,
@@ -194,6 +197,7 @@ impl Hits {
         folded.clear();
         long_lines.clear();
         commit.clear();
+        svn_commit.clear();
         *conflict_card = None;
         *project = Rect::default();
         diff.clear();

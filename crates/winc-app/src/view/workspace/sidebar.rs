@@ -44,6 +44,13 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
     }
 
     if app.panels.sidebar.view == SidebarView::Commit {
+        // SVN 工作副本的提交视图与 Git 的共用侧栏位置；不在 Git 仓库中时显示 SVN 的。
+        if app.svn_commit_shown() {
+            if let Some(caret) = crate::view::svn_commit::draw_svn_commit(app, frame) {
+                app.ime.cursor = Some(caret);
+            }
+            return;
+        }
         draw_commit_view(app, frame);
         return;
     }

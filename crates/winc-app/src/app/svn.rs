@@ -2,7 +2,9 @@
 //!
 //! 模块关闭或打开的目录不在工作副本中时不查找 `svn`，也不启动线程。`svn status` 在后台线程上
 //! 运行，同一时刻最多一次，运行期间又有变化时在完成后补做一次——与 Git 模块（[`super::git`]）
-//! 相同的形态；差异、日志、追溯的其余部分按需实现，不共用 [`super::git::GitState`]。
+//! 相同的形态；提交视图、差异、日志、追溯按需实现，不共用 [`super::git::GitState`]。
+
+pub(crate) mod commit;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,12 +64,22 @@ impl SharedSvn {
 /// 一次状态刷新的结果：（工作副本的根目录，读到的状态或失败原因，是否没有可用的 `svn`）。
 type Outcome = (PathBuf, Result<SvnStatus, String>, bool);
 
-/// 一次 SVN 操作（更新、清理）的结果。
-pub(super) enum Operation {
+/// 一次 SVN 操作（更新、清理、提交和文件操作）的结果。
+pub(crate) enum Operation {
     /// 更新完成：新修订版本号（输出里认不出时为 `None`）或失败原因。
     Updated(Result<Option<String>, String>),
     /// 清理完成或失败原因。
     Cleaned(Result<(), String>),
+    /// 提交完成或失败原因；成功时由提交视图收尾（清空信息、记入历史）。
+    Committed(Result<(), String>),
+    /// 还原完成或失败原因。
+    Reverted(Result<(), String>),
+    /// 加入版本管理完成或失败原因。
+    Added(Result<(), String>),
+    /// 标记删除完成或失败原因。
+    Deleted(Result<(), String>),
+    /// 没有可用的 `svn`（后台任务的工具查找失败）。
+    Failed(String),
 }
 
 /// 后台深层查找的结果：（查找的目录，找到的工作副本）。
@@ -112,8 +124,10 @@ pub(crate) struct SvnState {
     receiver: Receiver<Outcome>,
     /// 更新、清理等操作的结果通道。
     operations: (Sender<Operation>, Receiver<Operation>),
-    /// 正在运行的操作（更新或清理）：同一时刻最多一个。
+    /// 正在运行的操作（更新、清理、提交和文件操作）：同一时刻最多一个。
     operating: bool,
+    /// 提交视图：勾选、提交信息。
+    pub commit: commit::SvnCommitState,
 }
 
 impl Default for SvnState {
@@ -140,6 +154,7 @@ impl Default for SvnState {
             receiver,
             operations: channel(),
             operating: false,
+            commit: Default::default(),
         }
     }
 }
@@ -224,10 +239,23 @@ impl App {
                         self.notify(crate::app::NoticeKind::Error, error);
                     }
                 }
+                Operation::Committed(result) => self.svn_commit_finished(result),
+                Operation::Reverted(result) => self.notify_operation(result, t!("svn-reverted")),
+                Operation::Added(result) => self.notify_operation(result, t!("svn-added")),
+                Operation::Deleted(result) => self.notify_operation(result, t!("svn-deleted")),
+                Operation::Failed(error) => self.notify(crate::app::NoticeKind::Error, error),
             }
             self.svn_refresh();
         }
         self.request_redraw();
+    }
+
+    /// 文件操作的结果：成功时按 `message` 提示，失败时提示原因。
+    fn notify_operation(&mut self, result: Result<(), String>, message: &'static str) {
+        match result {
+            Ok(()) => self.notify(crate::app::NoticeKind::Info, message),
+            Err(error) => self.notify(crate::app::NoticeKind::Error, error),
+        }
     }
 
     /// 文件树、顶栏使用的版本控制状态：Git 与 SVN 各自读到状态时都有，取命中的一项。

@@ -20,6 +20,9 @@ impl App {
             Focus::Replace => Some(&mut self.bars.find.replace_input),
             Focus::Prompt => self.prompt_field_mut(),
             Focus::GlobalQuery => Some(&mut self.panels.global.query),
+            Focus::CommitMessage if self.svn_message_shown() => {
+                Some(&mut self.svn.commit.message)
+            }
             Focus::CommitMessage => Some(&mut self.git.commit.message),
             Focus::GlobalReplace => Some(&mut self.panels.global.replace),
             Focus::GlobalInclude => Some(&mut self.panels.global.include),
