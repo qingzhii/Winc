@@ -145,6 +145,10 @@ pub(crate) struct LineChanges {
     pending: HashSet<PathBuf>,
     /// 基准对应的 `HEAD` 提交号；变化时基准作废。
     oid: Option<String>,
+    /// 基准对应的工作副本修订版本号（SVN）；变化时基准作废。
+    ///
+    /// 与 `oid` 分开记录：Git 与 SVN 各自刷新时互不把对方的标识当作变化。
+    rev: Option<String>,
     /// 基准编号，每作废一次加 1；作废前发出的请求送达时据此丢弃。
     epoch: u64,
     marks: HashMap<DocumentId, Marks>,
@@ -164,6 +168,7 @@ impl Default for LineChanges {
             bases: HashMap::new(),
             pending: HashSet::new(),
             oid: None,
+            rev: None,
             epoch: 0,
             marks: HashMap::new(),
             computing: HashMap::new(),
@@ -215,6 +220,14 @@ impl LineChanges {
         }
     }
 
+    /// 记录工作副本当前处于修订版本 `rev`（SVN）；与基准所取自的修订版本不同时作废基准。
+    pub(crate) fn revision_is(&mut self, rev: Option<&str>) {
+        if self.rev.as_deref() != rev {
+            self.rev = rev.map(str::to_owned);
+            self.forget();
+        }
+    }
+
     /// 返回基准对应的 `HEAD` 提交号的前 7 位；不在仓库中或尚无提交时返回 `None`。
     pub(crate) fn short_head(&self) -> Option<&str> {
         self.oid.as_deref().map(|oid| &oid[..oid.len().min(7)])
@@ -232,12 +245,25 @@ impl LineChanges {
 }
 
 impl App {
-    /// 返回第 `index` 个文档的 `id` 及其在仓库中的路径；该文档不显示标记时返回 `None`。
+    /// 返回第 `index` 个文档的 `id` 及其在版本控制中的路径；该文档不显示标记时返回 `None`。
+    ///
+    /// Git 仓库与 SVN 工作副本都算：文件在两者之中时（嵌套）Git 优先，`git.root` 不存在时用
+    /// `svn.root`。
     fn line_change_inputs(&mut self, index: usize) -> Option<(DocumentId, PathBuf)> {
-        let root = self.git.root.as_deref()?;
         let doc = &self.editor.documents[index];
-        let path = doc.path.clone().filter(|p| p.starts_with(root))?;
-        if !doc.shows_text() || doc.is_large() {
+        let path = doc.path.clone()?;
+        // 文件必须位于当前仓库或当前工作副本之中。
+        let owned = self
+            .git
+            .root
+            .as_deref()
+            .is_some_and(|root| path.starts_with(root))
+            || self
+                .svn
+                .root
+                .as_deref()
+                .is_some_and(|root| path.starts_with(root));
+        if !owned || !doc.shows_text() || doc.is_large() {
             return None;
         }
         Some((doc.id, path))
@@ -395,11 +421,34 @@ impl App {
     }
 
     fn fetch_base(&mut self, path: PathBuf, encoding: winc_editor::Encoding) {
+        // 文件在 SVN 工作副本中而不在 Git 仓库中时，基准取 `BASE` 修订版本的内容。
+        let svn_root = self
+            .svn
+            .root
+            .clone()
+            .filter(|root| path.starts_with(root))
+            .filter(|_| {
+                self.git
+                    .root
+                    .as_deref()
+                    .is_none_or(|git_root| !path.starts_with(git_root))
+            });
+        let sender = self.git.changes.results.0.clone();
+        let epoch = self.git.changes.epoch;
+        if let Some(root) = svn_root {
+            self.spawn_svn(UserEvent::GitBase, move |tool| {
+                let text = tool
+                    .ok()
+                    .and_then(|svn| svn.base_content(&root, &path, &Cancel::default()).ok())
+                    .filter(|bytes| bytes.len() as u64 <= LARGE_FILE && !looks_binary(bytes))
+                    .map(|bytes| Arc::from(decode_known(&bytes, encoding)));
+                let _ = sender.send(Fetched { path, epoch, text });
+            });
+            return;
+        }
         let Some(root) = self.git.root.clone() else {
             return;
         };
-        let sender = self.git.changes.results.0.clone();
-        let epoch = self.git.changes.epoch;
         self.spawn_git(UserEvent::GitBase, move |tool| {
             let text = tool
                 .ok()

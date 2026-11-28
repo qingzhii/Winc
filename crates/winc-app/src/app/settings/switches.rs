@@ -48,6 +48,7 @@ impl App {
             Setting::CheckUpdates => self.config.update_auto_check != Some(false),
             Setting::SystemTitleBar => self.config.ui_native_title_bar == Some(true),
             Setting::GitModule => self.git_enabled(),
+            Setting::SvnModule => self.config.svn_enabled == Some(true),
             Setting::GitConfirmPush => self.config.git_confirm_push != Some(false),
             Setting::GitRememberCredentials => self.config.git_remember_credentials != Some(false),
             Setting::SystemProxy => self.config.system_proxy != Some(false),
@@ -139,6 +140,7 @@ impl App {
             Setting::CheckUpdates => self.config.update_auto_check = Some(on),
             Setting::SystemTitleBar => self.config.ui_native_title_bar = Some(on),
             Setting::GitModule => self.config.git_enabled = Some(on),
+            Setting::SvnModule => self.config.svn_enabled = Some(on),
             Setting::GitConfirmPush => self.config.git_confirm_push = Some(on),
             Setting::GitRememberCredentials => {
                 self.config.git_remember_credentials = Some(on);
@@ -225,6 +227,9 @@ impl App {
         }
         if setting == Setting::GitModule {
             self.git_folder_changed();
+        }
+        if setting == Setting::SvnModule {
+            self.svn_folder_changed();
         }
         if setting == Setting::RemoteModule && !on {
             self.stop_remote();

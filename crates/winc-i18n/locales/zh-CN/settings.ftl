@@ -330,6 +330,7 @@ settings-format-on-save-desc = 保存前用所选的格式化工具整理文件
 settings-fix-on-save-desc = 保存前修复 lint 工具能修复的问题
 settings-skip-on-save-desc = 保存这些语言的文件时跳过修复和格式化
 settings-git-module-desc = 文件状态、分支、提交、日志等 Git 功能
+settings-svn-module-desc = 工作副本状态、变更、提交、更新等 SVN 功能
 settings-system-proxy-desc = 未设置代理环境变量时，联网请求使用系统代理
 settings-git-inline-blame-desc = 在光标所在行末显示最后修改的作者、时间和说明
 settings-git-commit-history-desc = 在更改下方列出最近的提交和提交图

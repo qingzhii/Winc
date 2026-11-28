@@ -21,6 +21,7 @@ mod sync;
 
 pub use branch::BranchDeleted;
 pub use commit::RecentHistory;
+pub use crate::status::{Change, Entry};
 pub use output::{on_output, output_since, output_snapshot, output_text};
 pub use pending::{FilePatch, PatchLimits, PendingPatch};
 pub use rebase::{RebaseAction, RebaseCommit, RebasePlan, RebaseStep, rebase_todo};
@@ -30,6 +31,7 @@ mod discover;
 pub use discover::{find_repositories, find_root, nested_repositories, scan_repositories};
 mod history;
 mod locate;
+pub(crate) use locate::locate_program;
 pub use locate::runs_here;
 mod trust;
 mod worktree;
@@ -317,100 +319,7 @@ impl LogQuery {
 const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 检查 macOS 开发者工具是否已安装的最长时间（5 秒，取自调参）。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// 一个文件相对于某个版本的变化。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Change {
-    /// 被删除。
-    Deleted,
-    /// 未跟踪的新文件。
-    Untracked,
-    /// 新加入版本管理。
-    Added,
-    /// 被改名（可能同时被修改）。
-    Renamed,
-    /// 内容或类型被修改。
-    Modified,
-    /// 合并时有冲突。
-    Conflicted,
-}
-
-impl Change {
-    /// 状态的单字母写法，用在文件树和变更列表里。
-    pub fn letter(self) -> char {
-        match self {
-            Change::Deleted => 'D',
-            Change::Untracked => 'U',
-            Change::Added => 'A',
-            Change::Renamed => 'R',
-            Change::Modified => 'M',
-            Change::Conflicted => '!',
-        }
-    }
-
-    /// 把 `git status --porcelain=v2` 中 `XY` 的一位字母转换成变化类型，`.` 表示没有变化。
-    fn from_code(code: u8) -> Option<Change> {
-        match code {
-            b'M' | b'T' => Some(Change::Modified),
-            b'A' | b'C' => Some(Change::Added),
-            b'D' => Some(Change::Deleted),
-            b'R' => Some(Change::Renamed),
-            b'U' => Some(Change::Conflicted),
-            _ => None,
-        }
-    }
-}
-
-/// 状态里的一个文件。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    /// 文件的绝对路径。
-    pub path: PathBuf,
-    /// 改名前的绝对路径（只有改名时才有）。
-    pub from: Option<PathBuf>,
-    /// 已暂存的变化：暂存区相对于 `HEAD`。
-    pub staged: Option<Change>,
-    /// 未暂存的变化：工作区相对于暂存区。
-    ///
-    /// 未跟踪、冲突的文件只有这一项。
-    pub unstaged: Option<Change>,
-    /// 该条目是整个未被跟踪的目录（`git` 只报一项，路径以 `/` 结尾）；读状态时记下，绘制时
-    /// 不再查询文件系统。
-    pub is_dir: bool,
-}
-
-impl Entry {
-    /// 是否是未跟踪的文件（或目录）。
-    pub fn untracked(&self) -> bool {
-        self.unstaged == Some(Change::Untracked)
-    }
-
-    /// 是否为合并时有冲突的文件。
-    pub fn conflicted(&self) -> bool {
-        self.staged == Some(Change::Conflicted) || self.unstaged == Some(Change::Conflicted)
-    }
-
-    /// 暂存这个文件时需要一并暂存的改名前路径：改名还没有暂存、原来的路径仍在暂存区中时是
-    /// [`Entry::from`]，没有改名或改名已经暂存时为 `None`。
-    ///
-    /// 改名已经暂存时，原来的路径在暂存区和工作区中都不存在：`git add` 遇到不匹配任何文件的
-    /// 路径时整个命令失败。
-    pub fn unstaged_from(&self) -> Option<&PathBuf> {
-        self.from
-            .as_ref()
-            .filter(|_| self.staged != Some(Change::Renamed))
-    }
-
-    /// 在文件树里显示的状态：两项中优先级更高的一项。
-    pub fn shown(&self) -> Change {
-        match (self.staged, self.unstaged) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => Change::Modified,
-        }
-    }
-}
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `HEAD` 指向哪里。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1308,7 +1217,7 @@ impl LogStream {
 ///
 /// 各段按原样的字节拼接，不经有损转换：Unix 上文件名可以不是 UTF-8，替换成 U+FFFD 以后指向的
 /// 是另一个（通常不存在的）文件。
-fn slash_path(root: &Path, path: &Path) -> Result<OsString, String> {
+pub(crate) fn slash_path(root: &Path, path: &Path) -> Result<OsString, String> {
     // 远端主机上的仓库：按远端的原始字节计算，虚拟路径中为本机所做的换算不能传给远端的 `git`。
     if let (Some(root), Some(path)) = (winc_backend::locate(root), winc_backend::locate(path)) {
         let relative = path

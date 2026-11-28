@@ -401,6 +401,7 @@ fn typewriter_scroll_past_the_end_survives_file_changes() {
         paths: vec![path],
         rescan: false,
         git: false,
+        svn: false,
     });
     assert_eq!(app.editor.active().unwrap().scroll_line, scroll);
     // 滚轮向上滚一行同样不先滚回上限。

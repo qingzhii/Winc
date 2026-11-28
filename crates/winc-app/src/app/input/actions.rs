@@ -531,6 +531,8 @@ impl App {
                 }
                 self.settings_toggle(crate::layout::Setting::DiffInline);
             }
+            SvnUpdate => self.svn_update(),
+            SvnCleanup => self.svn_cleanup(),
             GitShowChanges => self.git_show_changes(),
             GitShowAllChanges => self.open_combined(None),
             GitToggleCombinedDiff => self.toggle_combined_diff(),
@@ -740,6 +742,7 @@ impl App {
         }
         match action.module() {
             Some(crate::keymap::Module::Git) => self.git_enabled(),
+            Some(crate::keymap::Module::Svn) => self.svn_enabled(),
             Some(crate::keymap::Module::Terminal) => self.terminal_enabled(),
             Some(crate::keymap::Module::Remote) => self.remote_enabled(),
             None => true,

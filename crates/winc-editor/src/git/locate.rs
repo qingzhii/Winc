@@ -60,7 +60,7 @@ impl Git {
 
 /// 查找设置的 `git` 程序 `text`：含路径分隔符时是文件的路径（开头的 `~/` 指用户的主目录），
 /// 否则是在 `PATH` 里查找的程序名。文件不存在时返回 `None`。
-fn locate_program(shell: &Shell, text: &str) -> Option<PathBuf> {
+pub(crate) fn locate_program(shell: &Shell, text: &str) -> Option<PathBuf> {
     if !text.contains(['/', '\\']) {
         return shell.find(text);
     }

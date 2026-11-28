@@ -230,6 +230,8 @@ pub enum Setting {
     TerminalOptionAsMeta,
     /// Git 模块的开关。
     GitModule,
+    /// SVN 模块的开关。
+    SvnModule,
     /// 发布、推送或同步分支前确认（`git.confirmPush`）。
     GitConfirmPush,
     /// 允许记住 HTTP(S) 密码（`git.rememberCredentials`）。
@@ -409,7 +411,7 @@ impl Setting {
             }
             S::ExplorerMenu | S::FileAssociations => SettingsPage::General,
             S::ExportSettings | S::ImportSettings => SettingsPage::General,
-            S::GitModule | S::TerminalModule | S::RemoteModule => SettingsPage::Modules,
+            S::GitModule | S::SvnModule | S::TerminalModule | S::RemoteModule => SettingsPage::Modules,
             S::Version | S::Updates | S::ReleaseNotes | S::Website | S::Repository => {
                 SettingsPage::About
             }
@@ -506,6 +508,7 @@ impl Setting {
             S::TerminalApplicationPriority => "terminal.applicationPriority",
             S::TerminalOptionAsMeta => "terminal.optionAsMeta",
             S::GitModule => "git.enabled",
+            S::SvnModule => "svn.enabled",
             S::GitConfirmPush => "git.confirmPush",
             S::GitRememberCredentials => "git.rememberCredentials",
             S::GitInlineBlame => "git.inlineBlame",
@@ -633,6 +636,7 @@ impl Setting {
             Setting::TerminalApplicationPriority => t!("settings-terminal-application-priority"),
             Setting::TerminalOptionAsMeta => t!("settings-terminal-option-as-meta"),
             Setting::GitModule => "Git",
+            Setting::SvnModule => "SVN",
             Setting::GitConfirmPush => t!("settings-git-confirm-push"),
             Setting::GitRememberCredentials => t!("settings-git-remember-credentials"),
             Setting::SystemProxy => t!("settings-system-proxy"),
@@ -750,6 +754,7 @@ impl Setting {
             Setting::FixOnSave => Some(t!("settings-fix-on-save-desc")),
             Setting::SkipOnSave => Some(t!("settings-skip-on-save-desc")),
             Setting::GitModule => Some(t!("settings-git-module-desc")),
+            Setting::SvnModule => Some(t!("settings-svn-module-desc")),
             Setting::RemoteModule => Some(t!("settings-remote-module-desc")),
             Setting::ExplorerMenu => Some(t!("settings-explorer-menu-desc")),
             Setting::FileAssociations => Some(t!("settings-file-associations-desc")),
@@ -855,6 +860,7 @@ impl Setting {
             | Setting::FormatOnSave
             | Setting::FixOnSave
             | Setting::GitModule
+            | Setting::SvnModule
             | Setting::GitConfirmPush
             | Setting::GitRememberCredentials
             | Setting::SystemProxy

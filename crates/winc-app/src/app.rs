@@ -9,6 +9,7 @@ pub(crate) mod diff;
 pub(crate) mod editor;
 mod fields;
 pub(crate) mod git;
+pub(crate) mod svn;
 pub(crate) mod hits;
 mod input;
 mod lifecycle;
@@ -259,6 +260,10 @@ pub enum UserEvent {
     Reopen,
     /// 后台的 `git status` 已返回结果。
     GitStatus,
+    /// 后台的 `svn status` 已返回结果，或工作副本的查找已完成。
+    SvnStatus,
+    /// 后台的 SVN 操作（更新、清理）已结束。
+    SvnOperation,
     /// 后台已取得某个文件在 Git 中的版本，可以打开差异。
     GitContent,
     /// 后台比较完了「未提交的更改」标签中的一段。
@@ -1120,6 +1125,10 @@ pub struct App {
     ///
     /// 模块关闭时为空。
     pub git: git::GitState,
+    /// SVN 模块：工作副本状态与文件树装饰。
+    ///
+    /// 模块关闭时为空。
+    pub svn: svn::SvnState,
     /// 远程模块：正在进行的连接。
     pub remote: remote::RemoteState,
 
@@ -1242,6 +1251,8 @@ impl App {
     fn finished(&mut self, done: UserEvent) {
         match done {
             UserEvent::GitStatus => self.poll_git(),
+            UserEvent::SvnStatus => self.poll_svn(),
+            UserEvent::SvnOperation => self.poll_svn_operation(),
             UserEvent::GitContent => self.poll_git_content(),
             UserEvent::GitCombined => self.poll_combined(),
             UserEvent::GitCommit => self.poll_commit(),

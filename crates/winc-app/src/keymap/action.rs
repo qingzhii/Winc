@@ -297,6 +297,11 @@ pub enum Action {
     PreviousDiffFile,
     /// 切换差异的单栏显示和并排显示。
     ToggleDiffLayout,
+    /// 更新 SVN 工作副本（`svn update`）。
+    SvnUpdate,
+    /// 清理 SVN 工作副本（`svn cleanup`）。
+    SvnCleanup,
+    /// 打开当前文件的差异（Git 或 SVN，按文件所在的工作副本决定）。
     GitShowChanges,
     /// 打开「未提交的更改」标签：所有未提交的更改按文件依次排在一个标签里。
     GitShowAllChanges,
@@ -429,6 +434,8 @@ pub enum Action {
 pub enum Module {
     /// Git 模块。
     Git,
+    /// SVN 模块。
+    Svn,
     /// 终端模块。
     Terminal,
     /// 远程模块。
@@ -709,6 +716,8 @@ impl Action {
             NextDiffFile => t!("cmd-next-diff-file"),
             PreviousDiffFile => t!("cmd-previous-diff-file"),
             ToggleDiffLayout => t!("cmd-toggle-diff-layout"),
+            SvnUpdate => t!("cmd-svn-update"),
+            SvnCleanup => t!("cmd-svn-cleanup"),
             GitShowChanges => t!("cmd-git-show-changes"),
             GitShowAllChanges => t!("cmd-git-show-all-changes"),
             GitToggleCombinedDiff => t!("cmd-git-toggle-combined-diff"),
@@ -989,6 +998,8 @@ impl Action {
             | NextDiffFile
             | PreviousDiffFile
             | ToggleDiffLayout
+            | SvnUpdate
+            | SvnCleanup
             | GitShowChanges
             | GitShowAllChanges
             | GitToggleCombinedDiff
@@ -1243,6 +1254,7 @@ impl Action {
             | Action::GitBlame
             | Action::ShowCommit
             | Action::GitRevertChange => Some(Module::Git),
+            Action::SvnUpdate | Action::SvnCleanup => Some(Module::Svn),
             Action::ToggleTerminal
             | Action::ToggleTerminalPanel
             | Action::RunConfiguration

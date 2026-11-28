@@ -22,6 +22,7 @@ catalog![
     "editor",
     "workspace",
     "git",
+    "svn",
     "terminal",
     "preview",
     "settings",

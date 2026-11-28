@@ -23,6 +23,27 @@ impl App {
                     result,
                     stream,
                 } => self.log_commits_arrived(doc, generation, result, stream),
+                Loaded::SvnCommits {
+                    doc,
+                    generation,
+                    result,
+                } => {
+                    // 与 Git 的一批提交走同一个入口；没有要保留的流，下一页的起点记下来。
+                    let arrived = match result {
+                        Ok((commits, next_from)) => {
+                            self.git
+                                .log
+                                .pages
+                                .insert(doc, (generation, next_from.clone()));
+                            Ok(commits)
+                        }
+                        Err(error) => {
+                            self.git.log.pages.remove(&doc);
+                            Err(error)
+                        }
+                    };
+                    self.log_commits_arrived(doc, generation, arrived, None);
+                }
                 Loaded::Details {
                     doc,
                     oid,

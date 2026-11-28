@@ -492,6 +492,8 @@ impl App {
     pub(in crate::app) fn handle_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
+            UserEvent::SvnStatus => self.poll_svn(),
+            UserEvent::SvnOperation => self.poll_svn_operation(),
             #[cfg(all(unix, not(target_os = "macos")))]
             UserEvent::PickFailed(kind, error) => self.pick_failed(kind, error.as_deref()),
             UserEvent::Searched => self.poll_global(),
@@ -854,6 +856,8 @@ impl App {
         earliest(&mut wake, self.changes_tick(now));
 
         earliest(&mut wake, self.git_status_tick(now));
+
+        earliest(&mut wake, self.svn_status_tick(now));
 
         earliest(&mut wake, self.sync_outline(now));
 

@@ -232,6 +232,8 @@ impl Action {
             NextDiffFile => "Go to Next File in Diff",
             PreviousDiffFile => "Go to Previous File in Diff",
             ToggleDiffLayout => "Toggle Inline Diff",
+            SvnUpdate => "SVN: Update Working Copy",
+            SvnCleanup => "SVN: Clean Up Working Copy",
             GitShowChanges => "Git: Open Changes",
             GitShowAllChanges => "Git: Show Uncommitted Changes",
             GitToggleCombinedDiff => "Git: Toggle Combined Diff View",

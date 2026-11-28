@@ -38,12 +38,17 @@ pub struct Changes {
     ///
     /// 这些路径不在 `paths` 里。
     pub git: bool,
+    /// 某个 `.svn` 里的工作副本数据库（`wc.db`）是否变了：提交、更新、加入版本控制等操作，
+    /// SVN 模块据此刷新。
+    ///
+    /// 这些路径不在 `paths` 里。
+    pub svn: bool,
 }
 
 impl Changes {
-    /// 是否没有任何变化：没有路径，`.git` 没变，也不需要重新扫描。
+    /// 是否没有任何变化：没有路径，`.git`、`.svn` 没变，也不需要重新扫描。
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && !self.rescan && !self.git
+        self.paths.is_empty() && !self.rescan && !self.git && !self.svn
     }
 }
 
@@ -52,6 +57,7 @@ struct Pending {
     paths: HashSet<PathBuf>,
     rescan: bool,
     git: bool,
+    svn: bool,
     /// 是否超出了系统允许的监视数量且尚未告知用户。
     limit: bool,
     /// 在打开的目录之外另外监视的公共 Git 目录。
@@ -63,10 +69,12 @@ struct Pending {
 impl Pending {
     /// 记录发生变化的路径 `paths`（`base` 是打开的目录）。
     fn add_paths(&mut self, base: &Path, paths: impl IntoIterator<Item = PathBuf>) {
-        // 已经要重新扫描时不再记录路径（反正用不上），只看 `.git` 是否变化。
+        // 已经要重新扫描时不再记录路径（反正用不上），只看 `.git`、`.svn` 是否变化。
         for path in paths {
             if git_state(&path) {
                 self.git = true;
+            } else if svn_state(&path) {
+                self.svn = true;
             } else if (self.git_dir.as_ref()).is_some_and(|dir| path.starts_with(dir)) {
                 // 公共 Git 目录里的其他文件不是打开的目录里的东西。
             } else if !self.rescan && !hidden(base, &path) {
@@ -81,7 +89,8 @@ impl Pending {
 
     /// 是否该唤醒界面线程：有内容且这一批还没有唤醒过；返回 `true` 时记为已唤醒。
     fn wake_due(&mut self) -> bool {
-        let due = !self.woken && (self.rescan || self.git || self.limit || !self.paths.is_empty());
+        let due = !self.woken
+            && (self.rescan || self.git || self.svn || self.limit || !self.paths.is_empty());
         self.woken |= due;
         due
     }
@@ -304,8 +313,14 @@ impl Watcher {
         paths.sort();
         let rescan = std::mem::take(&mut pending.rescan);
         let git = std::mem::take(&mut pending.git);
+        let svn = std::mem::take(&mut pending.svn);
         pending.woken = false;
-        Changes { paths, rescan, git }
+        Changes {
+            paths,
+            rescan,
+            git,
+            svn,
+        }
     }
 }
 
@@ -342,6 +357,30 @@ fn hidden(root: &Path, path: &Path) -> bool {
             .components()
             .any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
     })
+}
+
+/// `path` 是不是某个 `.svn` 目录里的工作副本数据库：`wc.db` 和它旁边 SQLite 的临时文件。
+///
+/// 提交、更新、加入版本控制都写 `wc.db`；`pristine/` 里的原始内容先写、数据库后改，只看
+/// 数据库不会错过最终状态。其余的文件（`tmp/`、日志）不算。
+fn svn_state(path: &Path) -> bool {
+    let Some(svn_dir) = path.ancestors().find(|dir| dir.ends_with(".svn")) else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(svn_dir) else {
+        return false;
+    };
+    let name = relative
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str());
+    match name {
+        Some("wc.db") => true,
+        Some(name) => name
+            .strip_prefix("wc.db-")
+            .is_some_and(|suffix| matches!(suffix, "journal" | "wal" | "shm")),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

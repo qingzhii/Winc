@@ -715,6 +715,7 @@ impl App {
                 use crate::keymap::Module;
                 self.settings_toggle(match module {
                     Module::Git => Setting::GitModule,
+                    Module::Svn => Setting::SvnModule,
                     Module::Terminal => Setting::TerminalModule,
                     Module::Remote => Setting::RemoteModule,
                 });

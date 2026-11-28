@@ -371,6 +371,13 @@ enum Loaded {
         result: Result<Vec<Commit>, String>,
         stream: Option<LogStream>,
     },
+    /// 一批提交（SVN），以及下一页的起点（修订版本号；历史已经列完时为 `None`）。
+    SvnCommits {
+        doc: DocumentId,
+        /// 发出请求时日志的版本号；不一致时丢弃。
+        generation: u64,
+        result: Result<(Vec<Commit>, Option<String>), String>,
+    },
     /// 一个提交的详情。
     Details {
         doc: DocumentId,
@@ -588,6 +595,10 @@ pub(crate) struct LogState {
     /// 读取期间由后台任务持有，返回后再放回此处；重新读取、读取完毕或关闭标签时移除，
     /// `git` 进程随之结束。
     streams: HashMap<DocumentId, (u64, LogStream)>,
+    /// SVN 日志每一代的下一页起点（修订版本号）：按修订版本分页继续读取。
+    ///
+    /// 与 [`Self::streams`] 同样按（标签，代的版本号）保存，代的版本号不一致时整页重来。
+    pages: HashMap<DocumentId, (u64, Option<String>)>,
     /// 换了仓库、还没读到它的分支：日志等读到以后按当前分支读取。
     waiting_branches: bool,
     /// 详情栏中已折行的提交说明，绘制时填入（见 [`Wrapped`]）。
@@ -613,6 +624,7 @@ impl LogState {
     /// 后台正在读取的流返回时文档已不存在，随结果一起丢弃。
     pub(super) fn forget(&mut self, id: DocumentId) {
         self.streams.remove(&id);
+        self.pages.remove(&id);
         if self.seek.as_ref().is_some_and(|(doc, _)| *doc == id) {
             self.seek = None;
         }
@@ -676,6 +688,7 @@ impl Default for LogState {
             branches_failed: HashSet::new(),
             branches_due: None,
             streams: HashMap::new(),
+            pages: HashMap::new(),
             waiting_branches: false,
             wrapped: Default::default(),
         }
@@ -799,6 +812,22 @@ impl App {
         }
     }
 
+    /// 日志标签的仓库是否为 SVN 工作副本：不是 Git 仓库而是当前工作副本时成立。
+    ///
+    /// 文件历史的仓库记在打开时的 `LogView.root`，嵌套时各自跟随。
+    fn log_is_svn(&self, root: &Path) -> bool {
+        self.git.root.as_deref() != Some(root) && self.svn.root.as_deref() == Some(root)
+    }
+
+    /// 修订版本号（十进制写法）的前一个；读不出时为 `None`。
+    fn previous_revision(revision: &str) -> Option<String> {
+        revision
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 1)
+            .map(|n| (n - 1).to_string())
+    }
+
     /// 在后台读取文档 `id` 的下一批提交。
     ///
     /// 正在读取或已全部读取时不做任何操作。
@@ -827,6 +856,52 @@ impl App {
         };
         let query = view.query.clone();
         let sender = self.git.log.results.0.clone();
+        // SVN 工作副本的日志按修订版本分页；`pages` 记录每一代的下一页起点。
+        if self.log_is_svn(&root) {
+            let (from, drop_n) = match self.git.log.pages.get(&id) {
+                Some((generation, from)) if *generation == request.generation => {
+                    (from.clone(), 0)
+                }
+                // 代已更新（重新读取）：丢弃请求中已读过的条数，从最新开始。
+                _ => (None, request.skip),
+            };
+            let filter = winc_editor::svn::LogFilter {
+                text: query.text.clone(),
+                author: query.authors.first().cloned().unwrap_or_default(),
+                path: query.path.clone(),
+                since_days: query.since_days,
+                pin: query.pin.clone(),
+            };
+            self.spawn_svn(UserEvent::GitLog, move |tool| {
+                let cancel = Cancel::default();
+                let result = match tool {
+                    Ok(svn) => svn
+                        .log_page(&root, from.as_deref(), drop_n + request.max, &filter, &cancel)
+                        .map(|page| {
+                            // 代已更新时丢弃前 `drop_n` 条；下一页的起点取被丢弃部分
+                            // 最后一条的前一个修订版本，取不到时用返回的起点。
+                            let mut commits = page.commits;
+                            let next_from = if drop_n > 0 {
+                                commits
+                                    .get(drop_n - 1)
+                                    .and_then(|commit| Self::previous_revision(&commit.oid))
+                                    .or(page.next_from)
+                            } else {
+                                page.next_from
+                            };
+                            commits.drain(..drop_n.min(commits.len()));
+                            (commits, next_from)
+                        }),
+                    Err(e) => Err(e),
+                };
+                let _ = sender.send(Loaded::SvnCommits {
+                    doc: id,
+                    generation: request.generation,
+                    result,
+                });
+            });
+            return;
+        }
         // 从上一批的流继续读取；从头读取（`skip` 为 0）或已重新读取时新建流，旧的流随之结束。
         let held = self
             .git
@@ -1006,6 +1081,30 @@ impl App {
         let view = self.log_document(id).and_then(|d| d.log.as_deref());
         let rewritten = view.is_some_and(|v| v.query.rewrites_parents());
         let sender = self.git.log.results.0.clone();
+        // SVN 的详情：完整说明和改动的文件各取一次；改动的文件没有逐行统计。
+        if self.log_is_svn(&root)
+            && let Some(status) = self.svn.status.clone()
+            && let (Some(url), Some(repository)) = (status.url, status.repository)
+        {
+            self.spawn_svn(UserEvent::GitLog, move |tool| {
+                let cancel = Cancel::default();
+                let (message, files) = match tool {
+                    Ok(svn) => {
+                        let files = svn.commit_files(&root, &url, &repository, &oid, &cancel);
+                        (svn.commit_message(&root, &oid, &cancel), files)
+                    }
+                    Err(e) => (None, Err(e)),
+                };
+                let _ = sender.send(Loaded::Details {
+                    doc: id,
+                    oid,
+                    message: message.ok_or_else(|| t!("svn-run-failed").to_owned()),
+                    files,
+                    base: None,
+                });
+            });
+            return;
+        }
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let cancel = Cancel::default();
             let (message, files, base) = match tool {

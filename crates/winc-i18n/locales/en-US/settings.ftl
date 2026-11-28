@@ -330,6 +330,7 @@ settings-format-on-save-desc = Format files with the chosen formatter before sav
 settings-fix-on-save-desc = Fix lint problems that can be fixed before saving
 settings-skip-on-save-desc = Skip fixing and formatting files in these languages on save
 settings-git-module-desc = File status, branches, commits, the log and other Git features
+settings-svn-module-desc = Working-copy status, changes, commits, updates and other SVN features
 settings-system-proxy-desc = Use the system proxy when no proxy environment variable is set
 settings-git-inline-blame-desc = Show the author, time and message of the last change on the cursor line
 settings-git-commit-history-desc = List recent commits and their graph below the changes

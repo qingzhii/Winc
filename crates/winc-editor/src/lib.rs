@@ -18,6 +18,8 @@ pub mod hex;
 mod navigation;
 pub mod panes;
 pub mod proxy;
+pub mod status;
+pub mod svn;
 mod tools;
 mod workspace;
 

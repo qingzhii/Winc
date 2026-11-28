@@ -417,6 +417,8 @@ fn round_trips_through_json() {
         terminal_application_priority: Some(true),
         git_enabled: Some(true),
         git_confirm_push: Some(false),
+        svn_enabled: Some(true),
+        svn_path: None,
         drop_folder: Some(FolderDrop::Add),
         find_in_files: Some(SearchStyle::Dialog),
         git_remember_credentials: Some(false),

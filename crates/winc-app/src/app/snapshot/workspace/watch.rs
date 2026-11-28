@@ -23,6 +23,7 @@ fn changes(dir: &Path, paths: &[&str]) -> Changes {
         paths: paths.iter().map(|p| dir.join(p)).collect(),
         rescan: false,
         git: false,
+        svn: false,
     }
 }
 
@@ -156,6 +157,7 @@ fn search_results_follow_only_the_files_that_changed() {
         paths: Vec::new(),
         rescan: true,
         git: false,
+        svn: false,
     });
     finish_search(&mut app);
     assert!(files(&app).contains(&"new.rs".to_owned()));

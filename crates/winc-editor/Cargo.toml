@@ -25,9 +25,15 @@ notify.workspace = true
 encoding_rs.workspace = true
 chardetng.workspace = true
 png.workspace = true
+# SVN 命令的 XML 输出（status、info、log、annotate）的解析。
+roxmltree.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# 本机时区的偏移（`GetTimeZoneInformation`）：svn 的日期是 UTC，显示的本地时间在这里换算。
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
 
 [dev-dependencies]
 winc-backend = { workspace = true, features = ["test-support"] }

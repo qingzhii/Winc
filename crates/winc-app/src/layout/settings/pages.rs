@@ -313,7 +313,7 @@ impl SettingsPage {
             )],
             SettingsPage::Modules => vec![group(
                 t!("settings-page-modules"),
-                vec![S::GitModule, S::TerminalModule, S::RemoteModule],
+                vec![S::GitModule, S::SvnModule, S::TerminalModule, S::RemoteModule],
             )],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {

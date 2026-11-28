@@ -225,6 +225,7 @@ impl App {
                 git.panel.docked = docked;
                 git
             },
+            svn: Default::default(),
             remote: Default::default(),
             trash: crate::system::move_to_trash,
             closing: Default::default(),

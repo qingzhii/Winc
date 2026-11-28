@@ -232,6 +232,8 @@ pub const ACTIONS: &[Action] = {
         ToggleReadOnly,
         ToggleReadOnlyAll,
         ShowCommit,
+        SvnUpdate,
+        SvnCleanup,
         GitShowChanges,
         GitShowAllChanges,
         GitToggleCombinedDiff,

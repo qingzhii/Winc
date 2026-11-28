@@ -548,7 +548,7 @@ fn draw_tree_entry(
     let label_x = tree_label_x(row, entry.depth, shift);
     let label = entry.label();
     // 合并显示的一行放不下时折叠中间的各级；鼠标在这一行上时展开完整路径，任意一级都点得到。
-    let room = if app.git.change_of(&entry.path).is_some() {
+    let room = if app.vcs_change_of(&entry.path).is_some() {
         tree.right() - 16.0 - GIT_DOT - 6.0
     } else {
         tree.right() - 12.0
@@ -630,7 +630,7 @@ fn draw_tree_entry(
     // 右端的 Git 状态与提交视图相同：文件显示带颜色的字母（M、U、A……），目录中有改动时
     // 显示圆点。名称会被状态截断的行在悬停时不绘制状态，以完整显示名称；
     // 放不下的部分继续绘制在编辑区上方。
-    let change = app.git.change_of(&entry.path);
+    let change = app.vcs_change_of(&entry.path);
     let letter = change
         .filter(|_| entry.kind != EntryKind::Dir)
         .map(|c| c.letter().to_string());
@@ -717,9 +717,9 @@ fn draw_tree_entry(
 /// Git 状态在文件树、变更视图里用的颜色。
 pub(in crate::view) fn git_color(p: &Palette, change: Change) -> Color {
     match change {
-        Change::Modified | Change::Renamed => p.git_modified,
+        Change::Modified | Change::Renamed | Change::Replaced => p.git_modified,
         Change::Added | Change::Untracked => p.git_added,
-        Change::Deleted => p.git_deleted,
+        Change::Deleted | Change::Missing => p.git_deleted,
         Change::Conflicted => p.git_conflict,
     }
 }
@@ -901,12 +901,12 @@ fn tree_entry_color(app: &App, entry: &Entry, selected: bool) -> Color {
     let p = &app.palette;
     let active = app.editor.active().and_then(|d| d.path.as_deref());
     let is_active = !app.tree_open_pending() && active == Some(entry.path.as_path());
-    let color = match app.git.change_of(&entry.path) {
+    let color = match app.vcs_change_of(&entry.path) {
         Some(change) if !is_active || selected => git_color(p, change),
         _ if is_active && !selected => p.accent,
         // 被 Git 忽略的条目（`target/`、`node_modules/` 及其中的项）用淡色绘制，
         // 表示其不受版本控制。
-        _ if app.git.is_ignored(&entry.path) => p.text_dim,
+        _ if app.vcs_is_ignored(&entry.path) => p.text_dim,
         _ => p.text,
     };
     // 剪切了、还没粘贴的项绘制得更淡；合并显示的目录逐级判断（见 `draw_chain`）。

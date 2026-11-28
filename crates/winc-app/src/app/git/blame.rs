@@ -18,7 +18,7 @@ use winc_core::Lines;
 use winc_editor::DocumentId;
 use winc_editor::diff_view::{BlameSource, LEFT, RIGHT};
 use winc_editor::format::Cancel;
-use winc_editor::git::{Blame, BlameCommit};
+use winc_editor::git::{Blame, BlameCommit, Change};
 use winc_i18n::t;
 use winc_render::Rect;
 
@@ -214,17 +214,30 @@ impl App {
     }
 
     /// 返回文档 `id` 所在的仓库与文件路径；不是仓库中的文本文件时返回 `None`。
+    ///
+    /// 文件不在 Git 仓库中而在 SVN 工作副本中时，返回工作副本的根。
     fn blame_path(&self, id: DocumentId) -> Option<(PathBuf, PathBuf)> {
         let doc = self.editor.document(id)?;
         if !doc.shows_text() || doc.is_large() {
             return None;
         }
-        self.repo_of(doc.path.as_deref()?)
+        let path = doc.path.as_deref()?;
+        self.repo_of(path).or_else(|| {
+            let root = self.svn.root.as_deref().filter(|root| path.starts_with(root))?;
+            Some((root.to_path_buf(), path.to_path_buf()))
+        })
     }
 
     /// 仓库 `root` 里的文件 `path` 是否未跟踪或被忽略：`git blame` 对它总是失败。仓库的状态还
-    /// 没读到时按已跟踪算。
+    /// 没读到时按已跟踪算。SVN 工作副本按状态中的未跟踪条目和忽略列表判断。
     fn blame_untracked(&self, root: &Path, path: &Path) -> bool {
+        // SVN 工作副本（且不是 Git 仓库）按自己的状态判断。
+        if self.svn.root.as_deref() == Some(root)
+            && self.git.root.as_deref() != Some(root)
+        {
+            return self.svn.decorations.get(path).is_some_and(|&c| c == Change::Untracked)
+                || self.svn.is_ignored(path);
+        }
         let check = |status: &winc_editor::git::Status| {
             let untracked = status.entries.iter();
             let mut untracked = untracked.filter(|e| e.untracked());
@@ -298,6 +311,30 @@ impl App {
         self.git.blame.due.remove(&key);
         self.git.blame.computing.insert(key, revision);
         let sender = self.git.blame.results.0.clone();
+        // 文档在 SVN 工作副本中而不在 Git 仓库中、又没有指定修订版本（差异的一侧）时，
+        // 用 `svn annotate` 追溯。
+        let svn_root = (source.rev.is_none())
+            .then(|| self.svn.root.clone().filter(|root| source.root == *root))
+            .flatten()
+            .filter(|root| self.git.root.as_deref() != Some(root.as_path()));
+        if let Some(root) = svn_root {
+            self.spawn_svn(UserEvent::GitBlame, move |tool| {
+                let cancel = Cancel::default();
+                let bytes = rope.to_string().into_bytes();
+                let result = match tool {
+                    Ok(svn) => svn.blame(&root, &source.path, &bytes, &cancel),
+                    Err(e) => Err(e),
+                };
+                let _ = sender.send(Computed {
+                    key,
+                    revision,
+                    source,
+                    text: rope,
+                    result,
+                });
+            });
+            return;
+        }
         self.spawn_git(UserEvent::GitBlame, move |tool| {
             let cancel = Cancel::default();
             let (root, path) = (source.root.clone(), source.path.clone());

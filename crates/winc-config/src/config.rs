@@ -324,6 +324,10 @@ pub struct Config {
     pub git_worktree_copy: Vec<String>,
     /// 是否在提交视图中用模型生成提交信息，默认为否；模型在 `ai` 一节中设置。
     pub git_generate_commit_message: Option<bool>,
+    /// 是否启用 SVN 模块（工作副本状态、变更、提交、更新），默认为否。
+    pub svn_enabled: Option<bool>,
+    /// `svn` 程序：完整路径，或在 `PATH` 里查找的程序名；未设置时在 `PATH` 里找 `svn`。
+    pub svn_path: Option<String>,
     /// 调用模型的接口协议，默认 [`AiProtocol::ChatCompletions`]。
     pub ai_protocol: Option<AiProtocol>,
     /// 接口地址，包含版本路径（如 `/v1`）；未设置时使用协议的官方地址。

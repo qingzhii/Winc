@@ -741,6 +741,7 @@ impl App {
         self.track_words();
         self.track_suggest();
         self.git_follow_active();
+        self.svn_follow_active();
         self.relayout();
         self.run_when_loaded();
         self.advance_search();

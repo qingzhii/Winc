@@ -71,6 +71,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("terminal", TERMINAL),
     ("vim", VIM),
     ("git", GIT),
+    ("svn", SVN),
     ("ai", AI),
     ("network", NETWORK),
     ("remote", REMOTE),
@@ -876,6 +877,12 @@ const GIT: &[Field] = &[
                 .then(|| Json::Array(globs.iter().cloned().map(Json::String).collect()))
         },
     },
+];
+
+/// `svn` 一节。
+const SVN: &[Field] = &[
+    bool_field!("enabled", svn_enabled),
+    string_field!("path", svn_path),
 ];
 
 /// `ai` 一节。

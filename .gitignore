@@ -4,4 +4,6 @@ samples/
 release/out/
 docs/
 .idea/
-.winc/
+.winc/.zcode/
+
+.zcode/

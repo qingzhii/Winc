@@ -650,6 +650,7 @@ impl App {
             paths,
             rescan: false,
             git: false,
+            svn: false,
         });
     }
 

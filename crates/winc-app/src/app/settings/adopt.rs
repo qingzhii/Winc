@@ -51,6 +51,8 @@ impl App {
             && crate::set_locale(new.language.unwrap_or_default().resolve());
         let git = old.git_enabled != new.git_enabled;
         let git_program = old.git_path != new.git_path;
+        let svn = old.svn_enabled != new.svn_enabled;
+        let svn_program = old.svn_path != new.svn_path;
         let scan_depth = old.repository_scan_depth != new.repository_scan_depth;
         let forget_credentials = old.git_remember_credentials != Some(false)
             && new.git_remember_credentials == Some(false);
@@ -116,6 +118,12 @@ impl App {
             self.git_program_changed();
         } else if scan_depth {
             self.git_scan_repositories();
+            self.svn_scan_repositories();
+        }
+        if svn {
+            self.svn_folder_changed();
+        } else if svn_program {
+            self.svn_program_changed();
         }
         if forget_credentials {
             crate::app::git::question::forget_credentials();
