@@ -50,7 +50,6 @@ pub(in crate::app) use diffs::Target;
 use super::{App, Focus, UserEvent};
 use crate::app::NoticeKind;
 use crate::layout::SidebarView;
-pub(in crate::app) use diffs::Target;
 use diffs::{DiffTab, Prepared};
 
 /// Git 视图可见时补查本地状态的间隔；系统漏发通知时定期重新读取（取自调参）。
