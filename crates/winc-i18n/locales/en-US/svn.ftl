@@ -43,3 +43,4 @@ svn-resolve-mine = Mine
 svn-resolve-theirs = Theirs
 svn-resolve-working = Resolved
 svn-resolved = Conflict resolved
+svn-commit-placeholder = Enter a commit message

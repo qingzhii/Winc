@@ -288,13 +288,11 @@ fn draw_footer(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect>
         (rect.w - LEAD * 2.0 - button_w - 8.0).max(0.0),
         rect.h - 16.0,
     );
-    // 信息框：底色与边框（聚焦时用强调色）。
+    // 信息框：底色与边框。边框始终画（未聚焦用分隔色），聚焦时用强调色——没有边框时
+    // 空的信息框会和侧栏背景融为一体，看起来不存在。
     frame.rect_clipped(field, p.sidebar_bg, 4.0, rect);
-    if focused {
-        frame.rect_clipped(field, p.accent, 4.0, rect);
-    }
+    frame.rect_clipped(field, if focused { p.accent } else { p.border }, 4.0, rect);
     let text = app.svn.commit.message.text();
-    let lines: Vec<&str> = text.split('\n').collect();
     let line_h = crate::app::svn::commit::MESSAGE_ROW;
     let scroll = app.svn.commit.message.view.scroll;
     let mut caret = None;
@@ -304,25 +302,39 @@ fn draw_footer(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect>
         (field.w - 12.0).max(0.0),
         field.h - 12.0,
     );
-    for (i, line) in lines.iter().enumerate() {
-        let row = Rect::new(
+    if text.is_empty() {
+        // 占位文字：空的信息框没有它就看不见。
+        ui_text(
+            frame,
+            app,
             text_clip.x,
-            field.y + 6.0 + i as f32 * line_h - scroll,
-            text_clip.w,
-            line_h,
+            field,
+            t!("svn-commit-placeholder"),
+            p.text_dim,
+            text_clip,
         );
-        if row.bottom() < field.y || row.y > field.bottom() {
-            continue;
+        if focused {
+            caret = Some(Rect::new(text_clip.x, field.y + 6.0, 1.5, line_h - 4.0));
         }
-        ui_text(frame, app, row.x, row, line, p.text, text_clip);
-        // 光标画在最后一行的文字末尾。
-        if focused && i + 1 == lines.len() {
-            let x = row.x + frame.measure(FontKind::Ui, size, line);
-            caret = Some(Rect::new(x, row.y + 2.0, 1.5, line_h - 4.0));
+    } else {
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (i, line) in lines.iter().enumerate() {
+            let row = Rect::new(
+                text_clip.x,
+                field.y + 6.0 + i as f32 * line_h - scroll,
+                text_clip.w,
+                line_h,
+            );
+            if row.bottom() < field.y || row.y > field.bottom() {
+                continue;
+            }
+            ui_text(frame, app, row.x, row, line, p.text, text_clip);
+            // 光标画在最后一行的文字末尾。
+            if focused && i + 1 == lines.len() {
+                let x = row.x + frame.measure(FontKind::Ui, size, line);
+                caret = Some(Rect::new(x, row.y + 2.0, 1.5, line_h - 4.0));
+            }
         }
-    }
-    if lines.is_empty() && focused {
-        caret = Some(Rect::new(text_clip.x, field.y + 6.0, 1.5, line_h - 4.0));
     }
     app.hits.svn_commit.push((field, SvnCommitTarget::Message));
     // 提交按钮：可以提交时用强调色，否则灰。
