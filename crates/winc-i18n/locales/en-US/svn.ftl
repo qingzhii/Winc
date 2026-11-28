@@ -39,3 +39,7 @@ svn-reverted = Changes reverted
 svn-added = Added to version control
 svn-deleted = Marked for deletion
 svn-heading-revision = r{ $revision }
+svn-resolve-mine = Mine
+svn-resolve-theirs = Theirs
+svn-resolve-working = Resolved
+svn-resolved = Conflict resolved

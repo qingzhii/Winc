@@ -11,9 +11,24 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::svn::Operation;
-use crate::app::{App, Focus, UserEvent};
+use crate::app::{App, Focus, UserEvent, MESSAGE_LINE};
 use crate::field::TextField;
+use winc_render::Rect;
+use crate::theme::{SIDEBAR_HEADER, TOP_BAR_END};
 use winc_i18n::t;
+
+/// 标题行（修订版本与更新、清理按钮）的行高（逻辑像素）。
+pub(crate) const TITLE: f32 = 32.0;
+/// 列表一行的行高（逻辑像素）。
+pub(crate) const ROW: f32 = 24.0;
+/// 一组标题行的行高（逻辑像素）。
+pub(crate) const GROUP: f32 = 26.0;
+/// 提交条的最低高度（逻辑像素）；信息框随行数长高时更高。
+pub(crate) const FOOTER: f32 = 40.0;
+/// 提交信息框里一行文字的高度（逻辑像素）。
+pub(crate) const MESSAGE_ROW: f32 = MESSAGE_LINE;
+/// 提交信息框最多显示的行数（行，取自调参）：更高的信息在框内滚动。
+const MESSAGE_MAX_ROWS: usize = 4;
 
 /// 提交视图中的可点击区域，绘制时记录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +45,9 @@ pub(crate) enum SvnCommitTarget {
     Delete(usize),
     /// 行尾悬停出现的「加入」：把未纳入版本控制的文件加入版本管理。
     Add(usize),
+    /// 冲突行行尾的「解决」按钮：按 `accept`（`mine-conflict`、`theirs-conflict` 或
+    /// `working`）解决该行（列表中的下标）的冲突。
+    Resolve(usize, &'static str),
     /// 底部的提交按钮：提交勾选的文件。
     Commit,
     /// 标题行的「更新」：更新工作副本到最新修订版本。
@@ -49,6 +67,19 @@ pub(crate) struct SvnCommitState {
     pub message: TextField,
     /// 提交正在后台运行：完成前按钮不可再点，列表不响应勾选。
     pub running: bool,
+    /// 变更列表的滚动位置（逻辑像素，从列表顶端算）；绘制时按内容的高度收紧。
+    pub scroll: f32,
+}
+
+/// 提交视图的布局：标题行、变更列表和提交条各自的位置（窗口坐标，逻辑像素）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SvnCommitParts {
+    /// 标题行。
+    pub title: Rect,
+    /// 变更列表（不含标题行，含组标题）。
+    pub list: Rect,
+    /// 底部的提交条。
+    pub footer: Rect,
 }
 
 
@@ -78,9 +109,17 @@ impl SvnCommitState {
 }
 
 impl App {
-    /// SVN 的提交视图是否在显示：SVN 模块开着、有工作副本，且不在 Git 仓库中。
+    /// SVN 的提交视图是否在显示：侧栏切到了提交视图，且当前目录是 SVN 工作副本而不是
+    /// Git 仓库（SVN 模块开着）。
+    ///
+    /// 视图检查是必须的：点击与悬停的分发按它提前返回，漏了会把文件树等其他视图的点击
+    /// 一并吞掉。
     pub(crate) fn svn_commit_shown(&self) -> bool {
-        self.svn_enabled() && self.svn.root.is_some() && self.git.root.is_none()
+        self.panels.sidebar.view == crate::layout::SidebarView::Commit
+            && self.layout.sidebar.right() > 0.0
+            && self.svn_enabled()
+            && self.svn.root.is_some()
+            && self.git.root.is_none()
     }
 
     /// 提交视图的各行，分三组：冲突、更改、未纳入版本控制。按工作副本的树序排列；
@@ -249,6 +288,51 @@ impl App {
         self.request_redraw();
     }
 
+    /// 计算提交视图的布局：标题行、变更列表和提交条。
+    ///
+    /// 提交条的高度随提交信息的行数增长（上限 4 行，更高的信息在框内滚动）。
+    pub(crate) fn svn_commit_parts(&self) -> SvnCommitParts {
+        let s = self.layout.sidebar;
+        let panel = Rect::new(s.x, TOP_BAR_END, s.w, (s.bottom() - TOP_BAR_END).max(0.0));
+        let header = Rect::new(panel.x, panel.y, panel.w, SIDEBAR_HEADER);
+        let title = Rect::new(header.x, header.bottom(), header.w, TITLE);
+        let lines = self
+            .svn
+            .commit
+            .message
+            .text()
+            .lines()
+            .count()
+            .clamp(1, MESSAGE_MAX_ROWS) as f32;
+        let field_h = MESSAGE_ROW * lines;
+        let footer_h = (field_h + 16.0).max(FOOTER);
+        let footer = Rect::new(panel.x, panel.bottom() - footer_h, panel.w, footer_h);
+        let list = Rect::new(
+            panel.x,
+            title.bottom(),
+            panel.w,
+            (footer.y - title.bottom()).max(0.0),
+        );
+        SvnCommitParts {
+            title,
+            list,
+            footer,
+        }
+    }
+
+    /// 变更列表的内容高度（逻辑像素）：三组的组标题与各文件行。
+    pub(crate) fn svn_commit_content_high(&self) -> f32 {
+        let (conflicted, changed, unversioned) = self.svn_commit_rows();
+        let groups = [conflicted, changed, unversioned];
+        let mut high = 0.0;
+        for rows in &groups {
+            if !rows.is_empty() {
+                high += GROUP + ROW * rows.len() as f32;
+            }
+        }
+        high
+    }
+
     /// 标题行里的修订版本写法（「修订版本 r120」）；还没有读到状态时为 `None`。
     pub(crate) fn svn_commit_revision_text(&self) -> Option<String> {
         self.svn
@@ -293,6 +377,14 @@ impl App {
                 if let Some(path) = self.svn_commit_row_at(row) {
                     self.svn_run_paths(vec![path], |svn, root, paths, cancel| match svn.add(root, paths, cancel) {
                         Ok(()) => Operation::Added(Ok(())),
+                        Err(e) => Operation::Failed(e),
+                    });
+                }
+            }
+            SvnCommitTarget::Resolve(row, accept) => {
+                if let Some(path) = self.svn_commit_row_at(row) {
+                    self.svn_run_paths(vec![path], |svn, root, paths, cancel| match svn.resolve(root, paths, accept, cancel) {
+                        Ok(()) => Operation::Resolved(Ok(())),
                         Err(e) => Operation::Failed(e),
                     });
                 }

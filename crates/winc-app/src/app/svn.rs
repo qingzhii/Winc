@@ -78,6 +78,8 @@ pub(crate) enum Operation {
     Added(Result<(), String>),
     /// 标记删除完成或失败原因。
     Deleted(Result<(), String>),
+    /// 解决冲突完成或失败原因。
+    Resolved(Result<(), String>),
     /// 没有可用的 `svn`（后台任务的工具查找失败）。
     Failed(String),
 }
@@ -243,6 +245,7 @@ impl App {
                 Operation::Reverted(result) => self.notify_operation(result, t!("svn-reverted")),
                 Operation::Added(result) => self.notify_operation(result, t!("svn-added")),
                 Operation::Deleted(result) => self.notify_operation(result, t!("svn-deleted")),
+                Operation::Resolved(result) => self.notify_operation(result, t!("svn-resolved")),
                 Operation::Failed(error) => self.notify(crate::app::NoticeKind::Error, error),
             }
             self.svn_refresh();

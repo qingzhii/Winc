@@ -28,6 +28,10 @@ pub(crate) enum ScrollTarget {
     CommitMessage,
     /// 提交视图的更改列表。
     Commit,
+    /// SVN 提交视图的变更列表。
+    SvnCommit,
+    /// SVN 提交视图的提交信息框。
+    SvnCommitMessage,
     /// 提交视图中提交历史一组的各行。
     CommitHistory,
     /// 文件视图底部的大纲列表。
@@ -72,6 +76,7 @@ impl ScrollTarget {
             Self::Picker
                 | Self::Tabs
                 | Self::Commit
+                | Self::SvnCommit
                 | Self::CommitHistory
                 | Self::Outline
                 | Self::Results
@@ -138,6 +143,19 @@ impl App {
             ScrollTarget::Picker
         } else if l.tabs.contains(x, y) {
             ScrollTarget::Tabs
+        } else if self.svn_commit_shown() {
+            let parts = self.svn_commit_parts();
+            if parts.footer.contains(x, y)
+                && parts.footer.y + 8.0 <= y
+                && y < parts.footer.bottom() - 8.0
+                && x < parts.footer.right() - 120.0
+            {
+                ScrollTarget::SvnCommitMessage
+            } else if parts.list.contains(x, y) {
+                ScrollTarget::SvnCommit
+            } else {
+                ScrollTarget::Nothing
+            }
         } else if self.commit_shown() && self.commit_parts().message.contains(x, y) {
             ScrollTarget::CommitMessage
         } else if self.commit_shown() && in_list(self) {
@@ -239,6 +257,17 @@ impl App {
                 // 上限在绘制时按文字的行数收紧。
                 let view = &mut self.git.commit.message.view;
                 view.scroll = (view.scroll - dy).max(0.0);
+            }
+            ScrollTarget::SvnCommitMessage => {
+                // 上限在绘制时按文字的行数收紧。
+                let view = &mut self.svn.commit.message.view;
+                view.scroll = (view.scroll - dy).max(0.0);
+            }
+            ScrollTarget::SvnCommit => {
+                let content = self.svn_commit_content_high();
+                let max = (content - self.svn_commit_parts().list.h).max(0.0);
+                self.svn.commit.scroll = (self.svn.commit.scroll - dy).clamp(0.0, max);
+                self.request_redraw();
             }
             ScrollTarget::Tree => {
                 self.scroll_pane_by(target, sy);

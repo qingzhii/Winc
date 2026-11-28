@@ -1,9 +1,9 @@
 //! 侧栏的 SVN 提交视图：标题行（修订版本与更新、清理按钮）、按「冲突、更改、未纳入版本控制」
-//! 分组的变更列表，以及底部的提交信息框和提交按钮。
+//! 分组的变更列表（可滚动），以及底部的提交信息框（随内容长高，最多四行）和提交按钮。
 //!
 //! 与 Git 的提交视图（[`crate::view::git::commit`]）同一位置的界面：每个文件占一行，左端勾选框
-//! （默认勾选），其后状态字母与文件名；悬停时行尾出现该文件可用的操作按钮。坐标均为逻辑像素，
-//! 列表超出可视高度时截断，末行提示总数（列表的滚动随后续版本接入）。
+//! （默认勾选），其后状态字母与文件名；悬停时行尾出现该文件可用的操作按钮。布局由
+//! [`crate::app::svn::commit::SvnCommitParts`] 给出，绘制与滚轮共用同一份坐标。坐标均为逻辑像素。
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -14,20 +14,12 @@ use winc_i18n::t;
 use crate::app::svn::commit::{SvnCommitRow, SvnCommitTarget};
 use crate::app::{App, Focus, Hover};
 use crate::icons;
+use winc_render::FontKind;
 use crate::view::workspace::sidebar::git_color;
 use crate::view::*;
-use winc_render::Rect;
 
-/// 列表一行的行高（逻辑像素）。
-const ROW: f32 = 24.0;
-/// 一组标题行的行高（逻辑像素）。
-const GROUP: f32 = 26.0;
-/// 标题行（修订版本与更新、清理按钮）的行高（逻辑像素）。
-const TITLE: f32 = 32.0;
 /// 勾选框的边长（逻辑像素）。
 const CHECK: f32 = 12.0;
-/// 底部提交条的高度（逻辑像素）：信息框和提交按钮所在的一行。
-const FOOTER: f32 = 40.0;
 /// 行内容的左缩进（逻辑像素）：勾选框左边留白。
 const LEAD: f32 = 10.0;
 /// 勾选框与状态字母之间的间隔（逻辑像素）。
@@ -35,37 +27,20 @@ const GAP: f32 = 8.0;
 
 /// 绘制 SVN 提交视图，返回提交信息里光标的矩形（供输入法定位候选框）。
 pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> Option<Rect> {
-    let sidebar = app.layout.sidebar;
-    let list_top = app.layout.sidebar_header.bottom();
-    let footer = Rect::new(
-        sidebar.x,
-        sidebar.bottom() - FOOTER,
-        sidebar.w,
-        FOOTER,
-    );
-    let list = Rect::new(
-        sidebar.x,
-        list_top,
-        sidebar.w,
-        (footer.y - list_top).max(0.0),
-    );
-
+    let parts = app.svn_commit_parts();
     app.hits.svn_commit.clear();
 
-    // 标题行：修订版本、更新与清理按钮。
-    let title = Rect::new(list.x, list.y, list.w, TITLE);
-    draw_title(app, frame, title);
+    draw_title(app, frame, parts.title);
 
-    // 变更列表：三组，超出可视高度时截断。
+    // 变更列表：滚动位置按内容的高度收紧，组标题随内容一起滚动。
+    let content_high = app.svn_commit_content_high();
+    let max_scroll = (content_high - parts.list.h).max(0.0);
+    let scroll = app.svn.commit.scroll.min(max_scroll);
+    let rows_area = parts.list;
     let (conflicted, changed, unversioned) = app.svn_commit_rows();
     let total = conflicted.len() + changed.len() + unversioned.len();
-    let rows_area = Rect::new(
-        list.x,
-        title.bottom(),
-        list.w,
-        (list.bottom() - title.bottom()).max(0.0),
-    );
-    let mut y = rows_area.y;
+    let p = app.palette;
+    let mut y = rows_area.y - scroll;
     let mut row_index = 0usize;
     draw_group(
         app,
@@ -94,13 +69,12 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
         &unversioned,
         &mut row_index,
     );
-    let p = app.palette;
     if total == 0 && app.svn.status.is_some() {
         ui_text_small(
             frame,
             app,
             rows_area.x + LEAD,
-            Rect::new(rows_area.x, y, rows_area.w, GROUP.min(rows_area.bottom() - y)),
+            rows_area,
             t!("svn-no-changes"),
             p.text_dim,
             rows_area,
@@ -114,9 +88,9 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
             rows_area.x + LEAD,
             Rect::new(
                 rows_area.x,
-                y,
+                (rows_area.bottom() - 20.0).max(rows_area.y),
                 rows_area.w,
-                GROUP.min((rows_area.bottom() - y).max(0.0)),
+                20.0,
             ),
             &text,
             p.text_dim,
@@ -124,8 +98,13 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
         );
     }
 
+    // 滚动条：内容超高时显示在列表的右缘。
+    if let Some(thumb) = scrollbar_thumb(rows_area, scroll, content_high + 0.0) {
+        frame.rect(thumb, p.scrollbar);
+    }
+
     // 底部提交条：信息框与提交按钮。
-    draw_footer(app, frame, footer)
+    draw_footer(app, frame, parts.footer)
 }
 
 /// 标题行：左端「SVN」与修订版本，右端「更新」「清理」按钮。
@@ -145,15 +124,25 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
         (t!("svn-update").to_owned(), SvnCommitTarget::Update),
     ] {
         let w = frame.measure(FontKind::Ui, size, &key) + 12.0;
-        let button = Rect::new(right - w, rect.y + (TITLE - 26.0) / 2.0, w, 26.0);
+        let button = Rect::new(right - w, rect.y + (rect.h - 26.0) / 2.0, w, 26.0);
         let dim = app.svn.commit.running && target == SvnCommitTarget::Update;
-        ui_text(frame, app, button.x + 6.0, rect, &key, if dim { p.text_dim } else { p.text }, rect);
+        ui_text(
+            frame,
+            app,
+            button.x + 6.0,
+            rect,
+            &key,
+            if dim { p.text_dim } else { p.text },
+            rect,
+        );
         app.hits.svn_commit.push((button, target));
         right = button.x - 10.0;
     }
 }
 
-/// 一组标题与它的各行；`y` 是当前的绘制位置，离开时指向下一行。
+/// 一组标题与它的各行；`y` 是当前的绘制位置（滚动区域的坐标，已减去滚动量）。
+///
+/// 只绘制落在可视区域内（`area`）的部分，行下标按全部行连续编号（命中目标用它找文件）。
 fn draw_group(
     app: &mut App,
     frame: &mut Frame<'_>,
@@ -166,26 +155,22 @@ fn draw_group(
     if rows.is_empty() {
         return;
     }
-    if *y < area.bottom() {
+    let group_h = crate::app::svn::commit::GROUP;
+    let group = Rect::new(area.x, *y, area.w, group_h);
+    if group.bottom() > area.y && group.y < area.bottom() {
         let p = app.palette;
         let text = format!("{title} ({})", rows.len());
-        ui_text_small(
-            frame,
-            app,
-            area.x + LEAD,
-            Rect::new(area.x, *y, area.w, GROUP.min(area.bottom() - *y)),
-            &text,
-            p.text_dim,
-            area,
-        );
+        ui_text_small(frame, app, area.x + LEAD, group, &text, p.text_dim, area);
     }
-    *y += GROUP;
+    *y += group_h;
+    let row_h = crate::app::svn::commit::ROW;
     for row in rows {
-        if *y + ROW > area.bottom() {
-            break;
+        let rect = Rect::new(area.x, *y, area.w, row_h);
+        *y += row_h;
+        if rect.bottom() <= area.y || rect.y >= area.bottom() {
+            continue;
         }
-        draw_row(app, frame, Rect::new(area.x, *y, area.w, ROW), row, *row_index, area);
-        *y += ROW;
+        draw_row(app, frame, rect, row, *row_index, area);
         *row_index += 1;
     }
 }
@@ -212,12 +197,18 @@ fn draw_row(
     }
 
     // 勾选框。
-    let cy = rect.y + ROW / 2.0;
+    let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
     let check = Rect::new(rect.x + LEAD, cy - CHECK / 2.0, CHECK, CHECK);
     frame.rect_clipped(check, p.sidebar_bg, CHECK / 2.0, clip);
     if row.picked {
         frame.rect_clipped(check, p.git_added, CHECK / 2.0, clip);
-        icons::check(frame, (check.x + CHECK / 2.0, check.y + CHECK / 2.0), 8.0, p.sidebar_bg, clip);
+        icons::check(
+            frame,
+            (check.x + CHECK / 2.0, check.y + CHECK / 2.0),
+            8.0,
+            p.sidebar_bg,
+            clip,
+        );
     }
     app.hits.svn_commit.push((check, SvnCommitTarget::Pick(index)));
 
@@ -245,8 +236,23 @@ fn draw_row(
     // 悬停时行尾的操作按钮。
     if hovered {
         let buttons: Vec<(Cow<'_, str>, SvnCommitTarget)> = match row.change {
-            Change::Untracked => vec![(Cow::Borrowed(t!("svn-add")), SvnCommitTarget::Add(index))],
-            Change::Conflicted => Vec::new(),
+            Change::Untracked => {
+                vec![(Cow::Borrowed(t!("svn-add")), SvnCommitTarget::Add(index))]
+            }
+            Change::Conflicted => vec![
+                (
+                    Cow::Borrowed(t!("svn-resolve-mine")),
+                    SvnCommitTarget::Resolve(index, "mine-conflict"),
+                ),
+                (
+                    Cow::Borrowed(t!("svn-resolve-theirs")),
+                    SvnCommitTarget::Resolve(index, "theirs-conflict"),
+                ),
+                (
+                    Cow::Borrowed(t!("svn-resolve-working")),
+                    SvnCommitTarget::Resolve(index, "working"),
+                ),
+            ],
             _ => vec![
                 (Cow::Borrowed(t!("svn-delete")), SvnCommitTarget::Delete(index)),
                 (Cow::Borrowed(t!("svn-revert")), SvnCommitTarget::Revert(index)),
@@ -264,20 +270,23 @@ fn draw_row(
     }
 }
 
-/// 底部提交条：提交信息输入框与提交按钮，返回信息框中光标的矩形（供输入法定位）。
+/// 底部提交条：提交信息输入框（随内容长高，最多四行）与提交按钮，返回信息框中光标的矩形。
+///
+/// 信息按行绘制（换行符分隔），超出框高的行不显示；框内的滚动由滚轮处理（见
+/// [`crate::app::scroll::target::ScrollTarget::SvnCommitMessage`]）。输入框内的光标不随移动键
+/// 变化，只画在文字的末尾。
 fn draw_footer(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect> {
     let p = app.palette;
     let size = app.fonts.ui;
-    // 顶部分隔线。
-    frame.rect(Rect::new(rect.x, rect.y, rect.w, 1.0), p.hover);
+    frame.rect(Rect::new(rect.x, rect.y, rect.w, 1.0), p.separator);
     let focused = app.focus == Focus::CommitMessage && app.svn_message_shown();
-    let label: Cow<str> = Cow::Borrowed(t!("svn-commit-button"));
+    let label: Cow<'_, str> = Cow::Borrowed(t!("svn-commit-button"));
     let button_w = frame.measure(FontKind::Ui, size, &label) + 24.0;
     let field = Rect::new(
         rect.x + LEAD,
         rect.y + 8.0,
         (rect.w - LEAD * 2.0 - button_w - 8.0).max(0.0),
-        FOOTER - 16.0,
+        rect.h - 16.0,
     );
     // 信息框：底色与边框（聚焦时用强调色）。
     frame.rect_clipped(field, p.sidebar_bg, 4.0, rect);
@@ -285,32 +294,49 @@ fn draw_footer(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect>
         frame.rect_clipped(field, p.accent, 4.0, rect);
     }
     let text = app.svn.commit.message.text();
-    let text_w = frame.measure(FontKind::Ui, size, text);
-    ui_text(
-        frame,
-        app,
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_h = crate::app::svn::commit::MESSAGE_ROW;
+    let scroll = app.svn.commit.message.view.scroll;
+    let mut caret = None;
+    let text_clip = Rect::new(
         field.x + 8.0,
-        field,
-        text,
-        p.text,
-        Rect::new(field.x + 8.0, field.y, (field.w - 12.0).max(0.0), field.h),
+        field.y + 6.0,
+        (field.w - 12.0).max(0.0),
+        field.h - 12.0,
     );
+    for (i, line) in lines.iter().enumerate() {
+        let row = Rect::new(
+            text_clip.x,
+            field.y + 6.0 + i as f32 * line_h - scroll,
+            text_clip.w,
+            line_h,
+        );
+        if row.bottom() < field.y || row.y > field.bottom() {
+            continue;
+        }
+        ui_text(frame, app, row.x, row, line, p.text, text_clip);
+        // 光标画在最后一行的文字末尾。
+        if focused && i + 1 == lines.len() {
+            let x = row.x + frame.measure(FontKind::Ui, size, line);
+            caret = Some(Rect::new(x, row.y + 2.0, 1.5, line_h - 4.0));
+        }
+    }
+    if lines.is_empty() && focused {
+        caret = Some(Rect::new(text_clip.x, field.y + 6.0, 1.5, line_h - 4.0));
+    }
     app.hits.svn_commit.push((field, SvnCommitTarget::Message));
-    let caret = focused.then(|| {
-        Rect::new(field.x + 8.0 + text_w, field.y + 6.0, 1.5, field.h - 12.0)
-    });
     // 提交按钮：可以提交时用强调色，否则灰。
     let (count, ok) = svn_commit_count(app);
     let enabled = ok && !app.svn.commit.running;
     let label = match count {
-        Some(n) => Cow::Owned(format!("{label} ({n})")),
-        None => Cow::Borrowed(t!("svn-commit-button")),
+        Some(n) if n > 0 => Cow::Owned(format!("{label} ({n})")),
+        _ => Cow::Borrowed(t!("svn-commit-button")),
     };
     let button = Rect::new(
         rect.right() - LEAD - button_w,
-        rect.y + 8.0,
+        rect.y + (rect.h - (crate::app::svn::commit::FOOTER - 16.0)) / 2.0,
         button_w,
-        FOOTER - 16.0,
+        crate::app::svn::commit::FOOTER - 16.0,
     );
     frame.rect_clipped(button, if enabled { p.git_added } else { p.hover }, 4.0, rect);
     let label_w = frame.measure(FontKind::Ui, size, &label);

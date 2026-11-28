@@ -39,3 +39,7 @@ svn-reverted = 已还原修改
 svn-added = 已加入版本控制
 svn-deleted = 已标记删除
 svn-heading-revision = r{ $revision }
+svn-resolve-mine = 留我
+svn-resolve-theirs = 留TA
+svn-resolve-working = 已解决
+svn-resolved = 冲突已解决
