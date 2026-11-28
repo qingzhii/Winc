@@ -1033,6 +1033,7 @@ fn notices_and_cards_stay_in_the_maximized_terminal() {
         paths: vec![file.clone()],
         rescan: false,
         git: false,
+        svn: false,
     });
     app.run_action(crate::keymap::Action::MaximizeTerminal);
     assert_eq!(app.layout.editor.w, 0.0);

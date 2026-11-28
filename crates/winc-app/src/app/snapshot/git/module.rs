@@ -425,6 +425,7 @@ fn outside_changes_refresh_the_status_unless_git_ignores_them() {
         paths: vec![path],
         rescan: false,
         git: false,
+        svn: false,
     };
 
     // 被忽略目录中的变化和仓库之外的变化不触发状态刷新。
@@ -709,6 +710,7 @@ fn measure_git_costs() {
         paths: paths.clone(),
         rescan: false,
         git: false,
+        svn: false,
     };
     let mut changes = Some(changes);
     time("处理一批 4000 个 target 变化", 1, &mut || {

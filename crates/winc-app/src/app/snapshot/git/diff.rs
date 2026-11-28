@@ -819,6 +819,7 @@ fn diffs_follow_the_file_and_skip_binaries_and_stale_previews() {
         paths: vec![main.clone()],
         rescan: false,
         git: false,
+        svn: false,
     });
     assert_eq!(new_text(&app), "fn main() { run() }\n");
     assert_eq!(app.editor.active().unwrap().id, active);
@@ -831,12 +832,14 @@ fn diffs_follow_the_file_and_skip_binaries_and_stale_previews() {
         paths: vec![root.join(".gitignore")],
         rescan: false,
         git: false,
+        svn: false,
     });
     let generation = app.git.generation;
     app.apply_changes(winc_editor::Changes {
         paths: vec![root.join("target/debug/app")],
         rescan: false,
         git: false,
+        svn: false,
     });
     assert_eq!(app.git.generation, generation);
 
