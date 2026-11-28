@@ -306,8 +306,8 @@ fn draw_footer(
         draw_area_field(app, frame, parts.message, &mut field, wrap, &placeholder, focused)
     });
     app.svn.commit.message = field;
-    // 卡片整体响应点击（点按钮的那一小块由后面的命中目标覆盖）。
-    app.hits.svn_commit.push((parts.card, SvnCommitTarget::Message));
+    // 卡片整体响应点击。命中的查找取第一个匹配的区域，因此提交按钮必须排在整张卡片
+    // 之前，否则点按钮时命中的是卡片（信息框），按钮永远按不到。
 
     // 提交按钮：底行右对齐。可以提交时强调色底 + 强调底上的文字；否则淡强调色。
     let (count, ok) = svn_commit_count(app);
@@ -340,7 +340,9 @@ fn draw_footer(
         ink,
         parts.card,
     );
+    // 提交按钮的命中区域排在整张卡片之前（见上）：点按钮命中按钮，点其余区域命中卡片。
     app.hits.svn_commit.push((button, SvnCommitTarget::Commit));
+    app.hits.svn_commit.push((parts.card, SvnCommitTarget::Message));
     caret
 }
 
