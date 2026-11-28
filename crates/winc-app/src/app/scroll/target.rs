@@ -145,11 +145,7 @@ impl App {
             ScrollTarget::Tabs
         } else if self.svn_commit_shown() {
             let parts = self.svn_commit_parts();
-            if parts.footer.contains(x, y)
-                && parts.footer.y + 8.0 <= y
-                && y < parts.footer.bottom() - 8.0
-                && x < parts.footer.right() - 120.0
-            {
+            if parts.card.contains(x, y) && !parts.button_row.contains(x, y) {
                 ScrollTarget::SvnCommitMessage
             } else if parts.list.contains(x, y) {
                 ScrollTarget::SvnCommit

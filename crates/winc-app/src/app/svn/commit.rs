@@ -11,7 +11,7 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::svn::Operation;
-use crate::app::{App, Focus, UserEvent, MESSAGE_LINE};
+use crate::app::{App, Focus, UserEvent, MESSAGE_LINE, MESSAGE_PAD};
 use crate::field::TextField;
 use winc_render::Rect;
 use crate::theme::{SIDEBAR_HEADER, TOP_BAR_END};
@@ -23,10 +23,19 @@ pub(crate) const TITLE: f32 = 32.0;
 pub(crate) const ROW: f32 = 24.0;
 /// 一组标题行的行高（逻辑像素）。
 pub(crate) const GROUP: f32 = 26.0;
-/// 提交信息框里一行文字的高度（逻辑像素）。
+/// 卡片到面板边缘的留白（逻辑像素），与 git 的提交卡片相同。
+pub(crate) const MARGIN: f32 = 8.0;
+/// 提交信息框里一行文字的高度（逻辑像素），与 git 的提交卡片相同。
 pub(crate) const MESSAGE_ROW: f32 = MESSAGE_LINE;
-/// 提交信息框最多显示的行数（行，取自调参）：更高的信息在框内滚动。
-const MESSAGE_MAX_ROWS: usize = 4;
+/// 卡片里信息区到按钮行的间隔（逻辑像素）。
+pub(crate) const FOOTER_GAP: f32 = 6.0;
+/// 按钮行的行高（逻辑像素）。
+pub(crate) const FOOTER_H: f32 = 24.0;
+/// 按钮行左右到卡片边缘的缩进（逻辑像素）。
+pub(crate) const CARD_INSET: f32 = 6.0;
+/// 提交信息框显示的行数范围（行）：空的信息也有两行高，与 git 相同。
+const MESSAGE_MIN_LINES: usize = 2;
+const MESSAGE_MAX_LINES: usize = 6;
 
 /// 提交视图中的可点击区域，绘制时记录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +76,8 @@ pub(crate) struct SvnCommitState {
     pub running: bool,
     /// 变更列表的滚动位置（逻辑像素，从列表顶端算）；绘制时按内容的高度收紧。
     pub scroll: f32,
+    /// 提交信息折好的行数（上一帧的折行结果）：卡片的高度据此计算。
+    pub message_lines: usize,
 }
 
 /// 提交视图的布局：标题行、变更列表和提交条各自的位置（窗口坐标，逻辑像素）。
@@ -76,8 +87,12 @@ pub(crate) struct SvnCommitParts {
     pub title: Rect,
     /// 变更列表（不含标题行，含组标题）。
     pub list: Rect,
-    /// 底部的提交条。
-    pub footer: Rect,
+    /// 提交卡片：整张卡片就是提交信息的输入框（git 的提交卡片同一形态）。
+    pub card: Rect,
+    /// 卡片中的信息文字区。
+    pub message: Rect,
+    /// 卡片内信息区下方的一行：提交按钮。
+    pub button_row: Rect,
 }
 
 
@@ -284,38 +299,48 @@ impl App {
         self.request_redraw();
     }
 
-    /// 计算提交视图的布局：标题行、变更列表和提交条。
+    /// 计算提交视图的布局：标题行、变更列表和提交卡片。
     ///
-    /// 提交条的高度随提交信息的行数增长（上限 4 行，更高的信息在框内滚动）。
+    /// 卡片就是提交信息的输入框（git 的提交卡片同一形态与间距）：高度按上一帧折好的行数
+    /// （[`crate::view::fields::wrap_area_field`] 写入 `view.rows`）计算，最少两行；下方的
+    /// 一行放提交按钮。
     pub(crate) fn svn_commit_parts(&self) -> SvnCommitParts {
         let s = self.layout.sidebar;
         let panel = Rect::new(s.x, TOP_BAR_END, s.w, (s.bottom() - TOP_BAR_END).max(0.0));
         let header = Rect::new(panel.x, panel.y, panel.w, SIDEBAR_HEADER);
         let title = Rect::new(header.x, header.bottom(), header.w, TITLE);
-        // 信息区的高度按上一帧折好的行数（[`crate::view::fields::wrap_area_field`] 写入
-        // `view.rows`）计算：文字变化后下一帧生效，与 git 的提交卡片相同。
-        let rows = self
+        let inner_x = panel.x + MARGIN;
+        let inner_w = (panel.w - 2.0 * MARGIN).max(0.0);
+        let lines = self
             .svn
             .commit
             .message
             .view
             .rows
             .len()
-            .clamp(1, MESSAGE_MAX_ROWS) as f32;
-        let field_h = MESSAGE_ROW * rows;
-        // 卡片：信息区上方留 8，下面是提交按钮的一行（36），底部再留 8。
-        let footer_h = field_h + 8.0 + 36.0 + 8.0;
-        let footer = Rect::new(panel.x, panel.bottom() - footer_h, panel.w, footer_h);
+            .clamp(MESSAGE_MIN_LINES, MESSAGE_MAX_LINES);
+        let message_h = lines as f32 * MESSAGE_LINE + 2.0 * MESSAGE_PAD;
+        let card_h = message_h + FOOTER_GAP + FOOTER_H + CARD_INSET;
+        let card = Rect::new(inner_x, panel.bottom() - MARGIN - card_h, inner_w, card_h);
+        let message = Rect::new(card.x, card.y, card.w, message_h);
+        let button_row = Rect::new(
+            card.x + CARD_INSET,
+            message.bottom() + FOOTER_GAP,
+            (card.w - 2.0 * CARD_INSET).max(0.0),
+            FOOTER_H,
+        );
         let list = Rect::new(
-            panel.x,
+            title.x,
             title.bottom(),
-            panel.w,
-            (footer.y - title.bottom()).max(0.0),
+            title.w,
+            (card.y - crate::theme::SIDEBAR_LIST_GAP - title.bottom()).max(0.0),
         );
         SvnCommitParts {
             title,
             list,
-            footer,
+            card,
+            message,
+            button_row,
         }
     }
 

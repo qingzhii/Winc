@@ -33,6 +33,7 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
     draw_title(app, frame, parts.title);
 
     // 变更列表：滚动位置按内容的高度收紧，组标题随内容一起滚动。
+    // 列表的下沿在卡片上方留出与组标题相同的间隔。
     let content_high = app.svn_commit_content_high();
     let max_scroll = (content_high - parts.list.h).max(0.0);
     let scroll = app.svn.commit.scroll.min(max_scroll);
@@ -103,8 +104,8 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
         frame.rect(thumb, p.scrollbar);
     }
 
-    // 底部提交条：信息框与提交按钮。
-    draw_footer(app, frame, parts.footer)
+    // 底部的提交卡片：整张卡片就是提交信息的输入框，底行是提交按钮。
+    draw_footer(app, frame, &parts)
 }
 
 /// 标题行：左端「SVN」与修订版本，右端「更新」「清理」按钮。
@@ -275,65 +276,69 @@ fn draw_row(
 /// 信息按行绘制（换行符分隔），超出框高的行不显示；框内的滚动由滚轮处理（见
 /// [`crate::app::scroll::target::ScrollTarget::SvnCommitMessage`]）。输入框内的光标不随移动键
 /// 变化，只画在文字的末尾。
-/// 绘制底部提交条：提交信息的卡片（折行输入框，随内容长高）与提交按钮。
+/// 绘制提交卡片：整张卡片就是提交信息的输入框（折行、组字和光标用 git 提交卡片同一套
+/// 管线），底行右边是提交按钮。返回信息里光标的矩形（供输入法定位候选框）。
 ///
-/// 折行、组字和光标用 git 提交卡片同一套管线（[`wrap_area_field`] + [`draw_area_field`]）；
-/// 卡片底色与聚焦外环用 [`field_box`]。占位文字写明提交的快捷键。
-fn draw_footer(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect> {
+/// 卡片平时铺一层比侧栏深一点的中性色、无边框；聚焦时换成编辑区底色加强调色外环
+/// （[`field_box`]），与搜索框、git 的提交卡片一致。
+fn draw_footer(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    parts: &crate::app::svn::commit::SvnCommitParts,
+) -> Option<Rect> {
     let p = app.palette;
-    frame.rect(Rect::new(rect.x, rect.y, rect.w, 1.0), p.separator);
     let focused = app.focus == Focus::CommitMessage && app.svn_message_shown();
+    field_box(app, frame, parts.card, p.sidebar_bg, focused, false);
 
-    // 信息区：卡片内、提交按钮一行的上方。
-    let field = Rect::new(
-        rect.x + LEAD,
-        rect.y + 8.0,
-        (rect.w - LEAD * 2.0).max(0.0),
-        (rect.h - 8.0 - 36.0 - 8.0).max(0.0),
-    );
-    field_box(app, frame, field, p.sidebar_bg, focused, false);
-
-    // 折行：宽度按信息区的内边距算；折好的行数在下一帧由布局取用（卡片随之长高）。
-    let width = (field.w - 16.0).max(0.0);
-    let mut field_state = std::mem::take(&mut app.svn.commit.message);
-    let wrap = wrap_area_field(app, frame, width, &mut field_state, focused);
-    app.svn.commit.message = field_state;
+    // 折行：宽度按信息文字区的内边距算（与 git 的 `message_area` 相同的内缩）。
+    let side = crate::app::MESSAGE_PAD
+        + (crate::app::svn::commit::MESSAGE_ROW - app.fonts.ui).max(0.0) / 2.0;
+    let width = (parts.message.w - 2.0 * side).max(0.0);
+    let mut field = std::mem::take(&mut app.svn.commit.message);
+    let wrap = wrap_area_field(app, frame, width, &mut field, focused);
+    app.svn.commit.message_lines = wrap.lines();
+    app.svn.commit.message = field;
 
     let key = if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" };
     let placeholder = t!("svn-commit-placeholder", key = key);
-    let area = Rect::new(field.x + 8.0, field.y + 6.0, width, (field.h - 12.0).max(0.0));
-    let mut field_state = std::mem::take(&mut app.svn.commit.message);
-    let caret = frame.within(field, |frame| {
-        draw_area_field(app, frame, area, &mut field_state, wrap, &placeholder, focused)
+    let mut field = std::mem::take(&mut app.svn.commit.message);
+    let caret = frame.within(parts.card, |frame| {
+        draw_area_field(app, frame, parts.message, &mut field, wrap, &placeholder, focused)
     });
-    app.svn.commit.message = field_state;
-    app.hits.svn_commit.push((field, SvnCommitTarget::Message));
+    app.svn.commit.message = field;
+    // 卡片整体响应点击（点按钮的那一小块由后面的命中目标覆盖）。
+    app.hits.svn_commit.push((parts.card, SvnCommitTarget::Message));
 
-    // 提交按钮：卡片内右下的一行；可以提交时用强调色，否则灰。
+    // 提交按钮：底行右对齐。可以提交时强调色底 + 强调底上的文字；否则淡强调色。
     let (count, ok) = svn_commit_count(app);
-    let enabled = ok && !app.svn.commit.running;
+    let ready = ok && !app.svn.commit.running;
     let size = app.fonts.ui;
     let label = match count {
         Some(n) if n > 0 => Cow::Owned(format!("{} ({n})", t!("svn-commit-button"))),
         _ => Cow::Borrowed(t!("svn-commit-button")),
     };
-    let label_w = frame.measure(FontKind::Ui, size, &label) + 24.0;
-    let button_h = 30.0;
+    let w = frame.measure(FontKind::Ui, size, &label) + 24.0;
     let button = Rect::new(
-        rect.right() - LEAD - label_w,
-        rect.bottom() - 8.0 - button_h,
-        label_w,
-        button_h,
+        parts.button_row.right() - w,
+        parts.button_row.y,
+        w,
+        parts.button_row.h,
     );
-    frame.rect_clipped(button, if enabled { p.git_added } else { p.hover }, 4.0, rect);
+    let (fill, ink) = if ready {
+        (p.accent_fill, p.text_on_accent)
+    } else {
+        (p.accent.alpha(0.12), p.accent.alpha(0.6))
+    };
+    frame.rounded(button, fill, crate::theme::RADIUS_ROW);
+    let label_w = frame.measure(FontKind::Ui, size, &label);
     ui_text(
         frame,
         app,
-        button.x + (button.w - label_w + 24.0) / 2.0,
+        button.x + (button.w - label_w) / 2.0,
         button,
         &label,
-        if enabled { p.sidebar_bg } else { p.text_dim },
-        rect,
+        ink,
+        parts.card,
     );
     app.hits.svn_commit.push((button, SvnCommitTarget::Commit));
     caret
