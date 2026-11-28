@@ -699,6 +699,22 @@ impl App {
     /// 打开日志（命令「Git：显示日志」）：在 Git 面板或编辑区的标签中，见
     /// [`App::open_log_document`]；已打开时切换到它。
     pub(in crate::app) fn git_show_log(&mut self) {
+        // SVN 工作副本的日志：没有分支筛选，从当前修订版本往前。
+        let svn_root = self.svn.root.clone().filter(|_| self.git.root.is_none());
+        if let Some(root) = svn_root {
+            let (id, new) = self.open_log_document(log_title());
+            if new {
+                if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
+                    view.restart(Some(root), Vec::new());
+                }
+                self.load_log(id);
+            }
+            self.focus = self.log_focus();
+            self.relayout();
+            self.leave_unshown_panel();
+            self.request_redraw();
+            return;
+        }
         if self.git.root.is_none() {
             self.flash(t!("git-not-a-repository"));
             return;
@@ -775,7 +791,12 @@ impl App {
     /// 打开「转到提交号、分支或标签」对话框。
     pub(in crate::app) fn open_go_to_revision(&mut self) {
         if self.git.root.is_none() {
-            self.flash(t!("git-not-a-repository"));
+            // SVN 的日志分页支持固定的修订版本起点，但「转到提交号」按哈希解析的流程是 git 专属。
+            if self.svn.root.is_some() {
+                self.flash(t!("svn-go-to-revision-unsupported"));
+            } else {
+                self.flash(t!("git-not-a-repository"));
+            }
             return;
         }
         use crate::app::git::form::FormKind;

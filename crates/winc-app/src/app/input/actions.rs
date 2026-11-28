@@ -741,7 +741,12 @@ impl App {
             _ => {}
         }
         match action.module() {
-            Some(crate::keymap::Module::Git) => self.git_enabled(),
+            Some(crate::keymap::Module::Git) => {
+                self.git_enabled()
+                    || (self.svn_enabled()
+                        && self.svn.root.is_some()
+                        && vcs_shared(action))
+            }
             Some(crate::keymap::Module::Svn) => self.svn_enabled(),
             Some(crate::keymap::Module::Terminal) => self.terminal_enabled(),
             Some(crate::keymap::Module::Remote) => self.remote_enabled(),
@@ -787,4 +792,25 @@ impl App {
             SidebarView::Commit => self.commit_view_focus(),
         };
     }
+}
+
+/// 命令是否是 git 与 svn 都提供的通用版本控制命令：SVN 工作副本开着时同样可用。
+///
+/// 只放行两个版本控制系统都有实现的部分；git 专属的命令（推送、储藏、变基、工作树等）仍只
+/// 在 Git 模块下列出。
+fn vcs_shared(action: crate::keymap::Action) -> bool {
+    use crate::keymap::Action::*;
+    matches!(
+        action,
+        GitShowChanges
+            | GitShowAllChanges
+            | GitToggleCombinedDiff
+            | ChangesShowDiff
+            | ChangesOpenSource
+            | ChangesRollback
+            | GitShowLog
+            | GitFileHistory
+            | GitSelectionHistory
+            | GitBlame
+    )
 }

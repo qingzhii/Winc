@@ -201,6 +201,89 @@ pub(super) fn prepare(
     Ok(view)
 }
 
+
+/// 在后台准备 SVN 工作副本中一个文件的差异：左侧是 `BASE` 修订版本中的内容，右侧是编辑器中
+/// 的快照，未打开时读取磁盘。与 [`prepare`] 相同的形态；svn 没有暂存区，只有这一种比较。
+///
+/// `base_revision` 是读取时工作副本所处的修订版本号，用于左侧的标题；`editor_revision` 是右侧
+/// 快照对应的文档版本号，供差异的对比基准变化时判断（与 git 的 `HEAD` 提交号同一角色）。
+pub(super) fn prepare_svn(
+    svn: &winc_editor::svn::Svn,
+    root: &Path,
+    path: &Path,
+    snapshot: Option<Snapshot>,
+    base_revision: Option<String>,
+    links: &FolderLinks,
+) -> Result<DiffView, String> {
+    let name = winc_editor::display_name(path).into_owned();
+    if winc_backend::fs::is_dir(path) {
+        return Err(t!("git-diff-submodule", name = name));
+    }
+    let too_large = |len: usize| len as u64 > LARGE_FILE;
+    let bytes = svn
+        .base_content(root, path, &Cancel::default())
+        .map_err(|e| t!("svn-diff-base-unreadable", name = name.as_str(), error = e))?;
+    if too_large(bytes.len()) {
+        return Err(t!("git-diff-too-large", name = name));
+    }
+    if looks_binary(&bytes) {
+        return Err(t!("git-diff-binary", name = name));
+    }
+    let editor_revision = snapshot.as_ref().map(|s| s.revision);
+    let (new, encoding, title, language) = match snapshot {
+        Some(s) => (
+            Some(s.text.to_string()),
+            Some(s.encoding),
+            worktree_title(s.dirty),
+            s.language,
+        ),
+        None => {
+            let language = winc_syntax::detect(&name);
+            match winc_backend::fs::read(path) {
+                Ok(bytes) if too_large(bytes.len()) => {
+                    return Err(t!("git-diff-too-large", name = name));
+                }
+                Ok(bytes) if looks_binary(&bytes) => {
+                    return Err(t!("git-diff-binary", name = name));
+                }
+                Ok(bytes) => {
+                    let (text, encoding) = decode_unknown(&bytes);
+                    (Some(text), Some(encoding), worktree_title(false), language)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (None, None, t!("git-diff-side-worktree-deleted"), language)
+                }
+                Err(e) => {
+                    let error = e.to_string();
+                    return Err(t!("git-read-file-failed", name = name, error = error));
+                }
+            }
+        }
+    };
+    let old = match encoding {
+        Some(encoding) => decode_known(&bytes, encoding),
+        None => decode_unknown(&bytes).0,
+    };
+    let old_title = t!("svn-diff-side-base", revision = base_revision.as_deref().unwrap_or(""));
+    // 右侧是工作区且文件存在时才可编辑。路径换成文档路径的写法，以便与已打开的标签匹配。
+    let editable = new.is_some().then(|| links.document_path(path));
+    let blame_source = BlameSource {
+        root: root.to_path_buf(),
+        path: path.to_path_buf(),
+        rev: None,
+    };
+    // 左侧的追溯（按修订版本）svn 分派尚未实现，暂不提供；右侧（工作区侧）走
+    // `update_blame_of` 的 svn 分支（`rev` 为空时成立）。
+    let left = DiffSide::new(old_title, &old, None, language).with_missing(false);
+    let right = DiffSide::new(title, new.as_deref().unwrap_or(""), editable, language)
+        .with_missing(new.is_none())
+        .with_blame(blame_source);
+    let mut view = DiffView::new(left, right);
+    view.source = editor_revision;
+    view.repo_path = Some(path.to_path_buf());
+    Ok(view)
+}
+
 /// 返回差异标签的标题：分开显示的两种差异按所在的组注明，与侧栏的组名相同。
 pub(super) fn diff_title(path: &Path, kind: DiffKind) -> String {
     let name = winc_editor::display_name(path);
@@ -348,6 +431,22 @@ impl App {
     ///
     /// 文件在所在的已知仓库中比较（见 [`App::repo_of`]），可以不是当前仓库。
     pub(in crate::app) fn fetch_diff(&mut self, path: &Path, target: Target, kind: DiffKind) {
+        // 文件在 SVN 工作副本中而不在 Git 仓库中时:差异 = `BASE` 修订版本 ↔ 工作区。
+        let svn_root = self
+            .svn
+            .root
+            .clone()
+            .filter(|root| path.starts_with(root))
+            .filter(|_| {
+                self.git
+                    .root
+                    .as_deref()
+                    .is_none_or(|git_root| !path.starts_with(git_root))
+            });
+        if let Some(root) = svn_root {
+            self.fetch_diff_svn(path, target, root);
+            return;
+        }
         let Some((root, path)) = self.repo_of(path) else {
             self.flash(match self.git.root {
                 Some(_) => t!("git-file-outside-repository"),
@@ -383,6 +482,37 @@ impl App {
         });
     }
 
+    /// 在后台准备 SVN 工作副本中 `path` 的差异（`BASE` ↔ 工作区），完成后按 `target` 交给
+    /// 界面线程；与 [`Self::fetch_diff`] 相同的协议，经共用的 `prepared` 通道回传。
+    fn fetch_diff_svn(&mut self, path: &Path, target: Target, root: PathBuf) {
+        let path = path.to_path_buf();
+        let Ok(snapshot) = self.editor_snapshot(&path) else {
+            if !matches!(target, Target::Refresh(_)) {
+                let name = winc_editor::display_name(&path).into_owned();
+                self.flash(t!("git-diff-too-large", name = name));
+            }
+            return;
+        };
+        let revision = self.svn.status.as_ref().and_then(|s| s.revision.clone());
+        let base_revision = revision.clone();
+        let sender = self.git.prepared.0.clone();
+        let links = self.editor.folder_links();
+        self.spawn_svn(UserEvent::GitContent, move |tool| {
+            let view = match tool {
+                Ok(svn) => prepare_svn(&svn, &root, &path, snapshot, base_revision, &links),
+                Err(e) => Err(e),
+            };
+            let _ = sender.send(Prepared {
+                root,
+                path,
+                oid: revision,
+                kind: DiffKind::Whole,
+                target,
+                view,
+            });
+        });
+    }
+
     /// 接收后台准备好的差异，按 [`Target`] 新建标签、替换预览标签的内容或原地更新已打开的标签。
     ///
     /// 仓库已更换、预览请求不是最新的一次或原地更新失败时丢弃结果。
@@ -390,7 +520,8 @@ impl App {
         while let Ok(prepared) = self.git.prepared.1.try_recv() {
             // 等待结果期间更换了目录：文件属于旧目录中的仓库，不在新目录或开始页中打开标签。
             let known = self.git.root.as_ref() == Some(&prepared.root)
-                || self.git.repositories.contains(&prepared.root);
+                || self.git.repositories.contains(&prepared.root)
+                || self.svn.root.as_ref() == Some(&prepared.root);
             if !known {
                 continue;
             }

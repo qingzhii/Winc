@@ -215,6 +215,40 @@ impl App {
 
     /// 打开文件 `path` 的历史标签；`lines` 是只看的行范围（见 [`LogQuery::lines`]）。
     fn open_history(&mut self, path: &Path, lines: Option<(usize, usize)>) {
+        // SVN 工作副本中的文件：按路径筛选的日志（选中的几行的历史依赖 `git log -L`，暂不支持）。
+        let svn_root = self
+            .svn
+            .root
+            .clone()
+            .filter(|root| path.starts_with(root))
+            .filter(|_| {
+                self.git
+                    .root
+                    .as_deref()
+                    .is_none_or(|git_root| !path.starts_with(git_root))
+            });
+        if let Some(root) = svn_root {
+            if lines.is_some() {
+                self.flash(t!("svn-selection-history-unsupported"));
+                return;
+            }
+            let title = history_title(path);
+            let (id, _) = self.open_log_document(&title);
+            if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
+                view.restart(Some(root), Vec::new());
+                view.query.path = Some(path.to_path_buf());
+                set_scroll_line(
+                    self.git.panel.doc_mut(&mut self.editor, id).expect("刚打开的日志标签"),
+                    0.0,
+                );
+            }
+            self.load_log(id);
+            self.sync_log_filter();
+            self.focus = self.log_focus();
+            self.relayout();
+            self.request_redraw();
+            return;
+        }
         // 文件所在的仓库，不一定是当前仓库；切到历史标签时当前仓库跟过去（`git_follow_active`）。
         let Some((root, path)) = self.repo_of(path) else {
             self.flash(match self.git.root {
