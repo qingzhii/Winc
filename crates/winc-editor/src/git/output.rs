@@ -1,8 +1,9 @@
 //! 会改动仓库的 `git` 命令的输出记录。
 //!
 //! 失败提示只显示一行原因，钩子和远端的完整输出保存在这里。命令一开始就记下，输出随到随记，
-//! 开着的输出标签据此实时更新。记录只存在于内存中，进程退出后不再保留；地址中的凭据在写入前
-//! 被替换。
+//! 开着的输出标签据此实时更新。SVN 的更新、提交（`svn update`、`svn commit`）也记进这一份
+//! 记录（[`begin_svn`]），输出标签共用。记录只存在于内存中，进程退出后不再保留；地址中的凭据
+//! 在写入前被替换。
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -91,7 +92,7 @@ pub(super) fn record<S: AsRef<OsStr>>(root: &Path, args: &[S], code: Option<i32>
 }
 
 /// 一条正在运行的命令的记录：输出随到随记，结束时补上退出码。
-pub(super) struct Live {
+pub(crate) struct Live {
     /// 还没有凑成整行的输出。按整行写入：地址中的凭据不会被两次写入从中间分开而漏过替换。
     pending: Vec<u8>,
     /// 这条命令还可以写入的字节数，见 [`TEXT_LIMIT`]。
@@ -102,7 +103,17 @@ pub(super) struct Live {
 
 /// 开始记录在仓库 `root` 中运行的 `git args`：立刻写下仓库和命令两行，返回用于继续写入输出的记录。
 pub(super) fn begin<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Arc<Mutex<Live>> {
-    append(&format!("{}{}", separator(), header(root, args)));
+    begin_as(root, "git", args)
+}
+
+/// 开始记录在仓库 `root` 中运行的 `svn args`：SVN 的更新、提交也记进这一份记录，输出标签共用。
+pub(crate) fn begin_svn<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Arc<Mutex<Live>> {
+    begin_as(root, "svn", args)
+}
+
+/// 开始记录在仓库 `root` 中运行的 `program args`。
+fn begin_as<S: AsRef<OsStr>>(root: &Path, program: &str, args: &[S]) -> Arc<Mutex<Live>> {
+    append(&format!("{}{}", separator(), header(root, program, args)));
     Arc::new(Mutex::new(Live {
         pending: Vec::new(),
         room: TEXT_LIMIT,
@@ -111,7 +122,7 @@ pub(super) fn begin<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> Arc<Mutex<Live>
 }
 
 /// 把命令刚输出的 `bytes` 记下：凑成整行的部分立刻写入，剩下的等后面的输出。
-pub(super) fn feed(live: &Mutex<Live>, bytes: &[u8]) {
+pub(crate) fn feed(live: &Mutex<Live>, bytes: &[u8]) {
     let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
     live.pending.extend_from_slice(bytes);
     // 进度信息用回车覆盖同一行：这里每次更新各占一行。
@@ -146,7 +157,7 @@ fn live_text(live: &mut Live, bytes: &[u8]) -> String {
 
 /// 结束 `live` 这条命令的记录：补上还没写入的输出和退出码，一次写入。`output` 是命令的全部
 /// 输出，运行途中一点都没有取到（在远端运行的命令）时写它的末尾。
-pub(super) fn finish(live: &Mutex<Live>, code: Option<i32>, output: &[u8]) {
+pub(crate) fn finish(live: &Mutex<Live>, code: Option<i32>, output: &[u8]) {
     let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
     let rest = std::mem::take(&mut live.pending);
     let mut text = if live.written || !rest.is_empty() {
@@ -192,11 +203,11 @@ pub fn output_since(written: u64) -> Option<(String, u64)> {
     ))
 }
 
-/// 仓库和命令两行：`root`，然后是 `$ git args`，地址中的凭据已经替换。
-fn header<S: AsRef<OsStr>>(root: &Path, args: &[S]) -> String {
+/// 仓库和命令两行：`root`，然后是 `$ program args`，地址中的凭据已经替换。
+fn header<S: AsRef<OsStr>>(root: &Path, program: &str, args: &[S]) -> String {
     let args: Vec<_> = args.iter().map(|a| a.as_ref().to_string_lossy()).collect();
     let command = redact(&args.join(" "));
-    format!("{}\n$ git {command}\n", root.display())
+    format!("{}\n$ {program} {command}\n", root.display())
 }
 
 /// 退出码一行的文字。
@@ -212,7 +223,7 @@ fn entry<S: AsRef<OsStr>>(root: &Path, args: &[S], code: Option<i32>, output: &s
     // 先替换再截断：截断点落在地址中间时，剩下的凭据前面已经没有 `://`，无法识别。
     let output = redact(output.trim_end());
     let output = tail(&output, TEXT_LIMIT);
-    let mut entry = header(root, args);
+    let mut entry = header(root, "git", args);
     if !output.is_empty() {
         entry.push_str(output);
         entry.push('\n');

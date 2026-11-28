@@ -20,7 +20,7 @@ use winc_editor::svn::{self, Svn, SvnStatus};
 use winc_i18n::t;
 use winc_editor::DocumentId;
 
-use super::{App, UserEvent};
+use super::{App, Focus, UserEvent};
 
 /// SVN 视图可见时补查本地状态的间隔（取自调参，与 Git 的一致）。
 ///
@@ -130,6 +130,9 @@ pub(crate) struct SvnState {
     operating: bool,
     /// 提交视图：勾选、提交信息。
     pub commit: commit::SvnCommitState,
+    /// 开着的 SVN 输出标签已经显示到输出记录的第几个字节（见 `winc_editor::git::output_snapshot`）；
+    /// 标签里是「暂无输出」的说明时为 0。SVN 的更新、提交与 git 记在同一份输出里。
+    pub output_shown: u64,
 }
 
 impl Default for SvnState {
@@ -157,6 +160,7 @@ impl Default for SvnState {
             operations: channel(),
             operating: false,
             commit: Default::default(),
+            output_shown: 0,
         }
     }
 }
@@ -205,7 +209,8 @@ impl App {
         self.spawn_svn(UserEvent::SvnOperation, move |tool| {
             let cancel = Cancel::default();
             let outcome = match tool {
-                // 更新的输出经 `watch` 转发（暂时只收集结果）；两个操作互斥，同一时刻只运行一个。
+                // 更新的输出由 `Svn::update` 自己记进输出记录（供输出标签显示）；两个操作互斥，
+                // 同一时刻只运行一个。
                 Ok(svn) if update => Operation::Updated(svn.update(&root, &cancel, None)),
                 Ok(svn) => Operation::Cleaned(svn.cleanup(&root, &cancel)),
                 Err(e) => {
@@ -234,7 +239,12 @@ impl App {
                         };
                         self.notify(crate::app::NoticeKind::Info, message);
                     }
-                    Err(error) => self.notify(crate::app::NoticeKind::Error, error),
+                    // 完整输出已记下：提示条带「查看输出」按钮，与 git 的失败提示相同。
+                    Err(error) => self.notify_with(
+                        crate::app::NoticeKind::Error,
+                        error,
+                        crate::app::NoticeAction::SvnOutput,
+                    ),
                 },
                 Operation::Cleaned(result) => {
                     if let Err(error) = result {
@@ -250,6 +260,50 @@ impl App {
             }
             self.svn_refresh();
         }
+        self.request_redraw();
+    }
+
+    /// 在只读标签中显示 SVN 的输出记录；标签开着时内容实时更新（[`App::refresh_svn_output`]）。
+    ///
+    /// SVN 的更新、提交与 git 记在同一份输出里（`winc_editor::git::output_snapshot`），标签的
+    /// 标题注明 SVN（[`App::show_git_output`] 是 git 自己的标签）。
+    pub(crate) fn show_svn_output(&mut self) {
+        let (text, written) = winc_editor::git::output_snapshot();
+        let shown = if text.is_empty() {
+            t!("svn-output-empty").to_owned()
+        } else {
+            text
+        };
+        self.editor.show_output(t!("svn-output-title"), &shown);
+        self.svn.output_shown = written;
+        self.focus = Focus::Editor;
+        self.relayout();
+        self.ensure_caret_visible();
+        self.request_redraw();
+    }
+
+    /// SVN 输出的标签开着时，把新写入的内容接在末尾：更新、提交一开始、输出每到一行都看得到。
+    ///
+    /// 标签没开着时不做事；不抢焦点、不切换标签，正在看的位置不动。与
+    /// [`App::refresh_git_output`] 各记各的显示进度。
+    pub(crate) fn refresh_svn_output(&mut self) {
+        let title = t!("svn-output-title");
+        // 标签里是「暂无输出」的说明，或者接不上（最早的内容已被丢弃）：整篇换掉。
+        let (more, text, written) = match winc_editor::git::output_since(self.svn.output_shown) {
+            Some((more, written)) => (Some(more), String::new(), written),
+            None => {
+                let (text, written) = winc_editor::git::output_snapshot();
+                (None, text, written)
+            }
+        };
+        if written == self.svn.output_shown {
+            return;
+        }
+        if !self.editor.refresh_output(title, more.as_deref(), &text) {
+            return;
+        }
+        self.svn.output_shown = written;
+        self.relayout();
         self.request_redraw();
     }
 

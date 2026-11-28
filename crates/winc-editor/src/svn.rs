@@ -22,7 +22,8 @@ pub use discover::{find_repositories, find_root, scan_repositories};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use winc_core::diff::{self, LineHunk};
@@ -444,8 +445,9 @@ impl Svn {
 
     /// 更新工作副本到最新修订版本（`svn update`），流式地把输出交给 `watch`。
     ///
-    /// 返回更新到的修订版本号（输出里认不出时为 `None`）；有冲突时 `svn` 退出码非零，错误里
-    /// 列出冲突的文件。
+    /// 输出同时记进与 git 共用的输出记录（`crate::git::output`），开着的输出标签随新输出实时
+    /// 更新。返回更新到的修订版本号（输出里认不出时为 `None`）；有冲突时 `svn` 退出码非零，
+    /// 错误里列出冲突的文件。
     ///
     /// # Errors
     ///
@@ -458,8 +460,14 @@ impl Svn {
     ) -> Result<Option<String>, String> {
         let mut command = self.command(root);
         command.args(["update"]);
-        let output = process::run_watched(&mut command, Vec::new(), NETWORK_TIMEOUT, cancel, watch)
-            .map_err(|e| failure(e, t!("svn-update-failed")))?;
+        let output = self.run_recorded(
+            &["update"],
+            &mut command,
+            NETWORK_TIMEOUT,
+            cancel,
+            watch,
+            t!("svn-update-failed"),
+        )?;
         if !output.status.success() {
             return Err(stderr_message(&output.stderr, t!("svn-update-failed")));
         }
@@ -468,7 +476,9 @@ impl Svn {
 
     /// 提交选中的文件（`svn commit -m <message> -- <paths>`），流式地把输出交给 `watch`。
     ///
-    /// 返回提交后的修订版本号（输出里认不出时为 `None`）。未纳入版本控制的文件要先 [`Svn::add`]。
+    /// 输出同时记进与 git 共用的输出记录（`crate::git::output`），见 [`Svn::update`]。
+    /// 返回提交后的修订版本号（输出里认不出时为 `None`）。未纳入版本控制的文件要先
+    /// [`Svn::add`]。
     ///
     /// # Errors
     ///
@@ -486,8 +496,14 @@ impl Svn {
         for path in paths {
             command.arg(slash(root, path)?);
         }
-        let output = process::run_watched(&mut command, Vec::new(), NETWORK_TIMEOUT, cancel, watch)
-            .map_err(|e| failure(e, t!("svn-run-failed")))?;
+        let output = self.run_recorded(
+            &["commit"],
+            &mut command,
+            NETWORK_TIMEOUT,
+            cancel,
+            watch,
+            t!("svn-run-failed"),
+        )?;
         if !output.status.success() {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
@@ -591,6 +607,55 @@ impl Svn {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
+    }
+
+    /// 运行会访问仓库的 `svn` 命令：输出记进与 git 共用的输出记录（开着的输出标签随新输出实时
+    /// 更新），同时流式地交给 `watch`。`args` 只用于记录（写成 `$ svn args`），命令行以
+    /// `command` 为准；`fallback` 是命令未能运行时的失败说明。与 git 的
+    /// [`crate::git::Git::run_prepared`] 相同的形态。
+    fn run_recorded(
+        &self,
+        args: &[&str],
+        command: &mut Command,
+        timeout: Duration,
+        cancel: &Cancel,
+        watch: Option<Watch>,
+        fallback: &'static str,
+    ) -> Result<process::Output, String> {
+        command.stderr(Stdio::piped());
+        // 记录里的仓库根目录取自命令的工作目录（`Svn::command` 把它设成了根目录）。
+        let root = command.get_current_dir().unwrap_or(Path::new("."));
+        // 命令一开始就记下，输出随到随记：开着的输出标签不用等命令结束。调用方也传了 `watch`
+        // 时两边都喂：先记进记录，再交给调用方。
+        let live = crate::git::output::begin_svn(root, args);
+        let recorder: Watch = {
+            let live = Arc::clone(&live);
+            Arc::new(move |bytes: &[u8]| crate::git::output::feed(&live, bytes))
+        };
+        let watch = match watch {
+            Some(watch) => {
+                let recorder = Arc::clone(&recorder);
+                Arc::new(move |bytes: &[u8]| {
+                    recorder(bytes);
+                    watch(bytes);
+                }) as Watch
+            }
+            None => recorder,
+        };
+        match process::run_watched(command, Vec::new(), timeout, cancel, Some(watch)) {
+            Ok(output) => {
+                // 进度写在标准错误里，结论（更新、提交到的修订版本号）在标准输出里：都记下。
+                let mut text = output.stderr.clone();
+                text.extend_from_slice(&output.stdout);
+                crate::git::output::finish(&live, output.status.code(), &text);
+                Ok(output)
+            }
+            Err(e) => {
+                let reason = failure(e, fallback);
+                crate::git::output::finish(&live, None, reason.as_bytes());
+                Err(reason)
+            }
+        }
     }
 }
 

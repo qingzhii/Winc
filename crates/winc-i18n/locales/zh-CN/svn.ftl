@@ -13,7 +13,7 @@ svn-update-failed = 更新失败
 svn-update-done = 已更新到 r{ $revision }
 svn-diff-side-base = BASE · r{$revision}
 svn-diff-base-unreadable = 无法读取「{$name}」在 BASE 中的内容：{$error}
-svn-go-to-revision-unsupported = SVN 工作副本暂不支持按提交号跳转，请直接滚动或筛选日志
+svn-go-to-invalid = 请输入修订版本号，如 r123 或 123
 svn-selection-history-unsupported = SVN 工作副本暂不支持按选中的行查看历史
 ## 提交视图与文件操作
 
@@ -44,3 +44,8 @@ svn-resolve-theirs = 留TA
 svn-resolve-working = 已解决
 svn-resolved = 冲突已解决
 svn-commit-placeholder = 填写提交说明…（{ $key } 提交）
+
+## 输出记录
+
+svn-output-title = SVN 输出
+svn-output-empty = 尚未运行任何 SVN 操作

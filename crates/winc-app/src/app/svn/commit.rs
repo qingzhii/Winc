@@ -238,7 +238,12 @@ impl App {
                 self.svn.commit.message = TextField::default();
                 self.notify(crate::app::NoticeKind::Info, t!("svn-committed"));
             }
-            Err(error) => self.notify(crate::app::NoticeKind::Error, error),
+            // 完整输出已记下：提示条带「查看输出」按钮，与 git 的失败提示相同。
+            Err(error) => self.notify_with(
+                crate::app::NoticeKind::Error,
+                error,
+                crate::app::NoticeAction::SvnOutput,
+            ),
         }
         self.svn_refresh();
         self.request_redraw();

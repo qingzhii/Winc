@@ -17,6 +17,8 @@ pub enum NoticeAction {
     FormatSettings,
     /// 「查看输出」：在只读标签中打开 Git 操作的输出。
     GitOutput,
+    /// 「查看输出」：在只读标签中打开 SVN 操作的输出（与 Git 记在同一份输出里）。
+    SvnOutput,
     /// 「信任此仓库…」：操作因这个仓库的配置不可信而被拒绝，再次询问是否信任。
     TrustGitRepository(PathBuf),
     /// 「重新连接」：重新连接远端主机并回到其上的目录。
@@ -74,7 +76,7 @@ impl NoticeAction {
     /// 按钮上显示的文字。
     pub fn label(&self) -> &'static str {
         match self {
-            NoticeAction::ShowOutput(_) | NoticeAction::GitOutput => {
+            NoticeAction::ShowOutput(_) | NoticeAction::GitOutput | NoticeAction::SvnOutput => {
                 t!("workspace-notice-show-output")
             }
             NoticeAction::Install { .. } => t!("workspace-notice-install"),
@@ -218,6 +220,7 @@ impl App {
                 self.settings_show_page(SettingsPage::Format);
             }
             NoticeAction::GitOutput => self.show_git_output(),
+            NoticeAction::SvnOutput => self.show_svn_output(),
             NoticeAction::TrustGitRepository(root) => self.review_git_trust(&root),
             NoticeAction::Reconnect(folder) => {
                 self.reopen_remote(&folder);

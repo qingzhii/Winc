@@ -747,11 +747,18 @@ impl App {
     /// 读取，读取到后选中。
     ///
     /// `pin` 为真时把该提交固定在列表最前面（见 `LogQuery::pin`），用于任何分支都走不到、
-    /// 因而不在日志中的提交。
+    /// 因而不在日志中的提交；SVN 工作副本的日志从固定的修订版本开始往前读取
+    /// （[`winc_editor::svn::LogFilter::pin`]），见 [`load_log`](Self::load_log) 的 SVN 分支。
     fn show_log_commit(&mut self, oid: &str, pin: bool) {
-        if self.git.root.is_none() {
+        // SVN 工作副本没有按哈希解析的流程：提交号即修订版本号（「转到修订版本」传入）。
+        let root = self
+            .git
+            .root
+            .clone()
+            .or_else(|| self.svn.root.clone().filter(|_| self.git.root.is_none()));
+        let Some(root) = root else {
             return;
-        }
+        };
         let (id, new) = self.open_log_document(log_title());
         self.focus = self.log_focus();
         self.clear_log_compare();
@@ -762,9 +769,8 @@ impl App {
         match row {
             Some(row) if !new => self.select_log_row(row),
             _ => {
-                let root = self.git.root.clone();
                 if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
-                    view.root = root;
+                    view.root = Some(root);
                     view.query = LogQuery {
                         pin: pin.then(|| oid.to_owned()),
                         ..LogQuery::default()
@@ -788,15 +794,10 @@ impl App {
         self.request_redraw();
     }
 
-    /// 打开「转到提交号、分支或标签」对话框。
+    /// 打开「转到提交号、分支或标签」对话框；SVN 工作副本中输入修订版本号（`r123` 或 `123`）。
     pub(in crate::app) fn open_go_to_revision(&mut self) {
-        if self.git.root.is_none() {
-            // SVN 的日志分页支持固定的修订版本起点，但「转到提交号」按哈希解析的流程是 git 专属。
-            if self.svn.root.is_some() {
-                self.flash(t!("svn-go-to-revision-unsupported"));
-            } else {
-                self.flash(t!("git-not-a-repository"));
-            }
+        if self.git.root.is_none() && self.svn.root.is_none() {
+            self.flash(t!("git-not-a-repository"));
             return;
         }
         use crate::app::git::form::FormKind;
@@ -825,6 +826,18 @@ impl App {
         });
     }
 
+    /// 在 SVN 工作副本的日志中转到修订版本 `revision`（`r123` 或 `123`）：从该修订版本开始
+    /// 往前读取日志（见 [`winc_editor::svn::LogFilter::pin`]），修订版本号即提交号，读取到后
+    /// 选中它。
+    pub(in crate::app) fn go_to_svn_revision(&mut self, revision: String) {
+        // 去掉 `r` 前缀：列表里的提交号是修订版本号的十进制写法（不带前缀）。
+        let revision = revision
+            .strip_prefix(['r', 'R'])
+            .unwrap_or(&revision)
+            .to_owned();
+        self.show_log_commit(&revision, true);
+    }
+
     /// 是否显示着日志：面板模式下 Git 面板显示着，编辑区模式下当前标签是日志。
     pub(crate) fn log_active(&self) -> bool {
         match self.git.panel.docked {
@@ -838,6 +851,15 @@ impl App {
     /// 文件历史的仓库记在打开时的 `LogView.root`，嵌套时各自跟随。
     fn log_is_svn(&self, root: &Path) -> bool {
         self.git.root.as_deref() != Some(root) && self.svn.root.as_deref() == Some(root)
+    }
+
+    /// 「转到提交号、分支或标签」的目标是否为 SVN 工作副本：当前日志的仓库是 SVN 工作副本；
+    /// 还没有日志时看当前仓库本身（SVN 工作副本的日志与 git 的打开方式相同）。
+    pub(in crate::app) fn go_to_is_svn(&self) -> bool {
+        match self.active_log_root() {
+            Some(root) => self.log_is_svn(root),
+            None => self.git.root.is_none() && self.svn.root.is_some(),
+        }
     }
 
     /// 修订版本号（十进制写法）的前一个；读不出时为 `None`。

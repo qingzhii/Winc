@@ -13,7 +13,7 @@ svn-update-failed = Update failed
 svn-update-done = Updated to r{ $revision }
 svn-diff-side-base = BASE · r{$revision}
 svn-diff-base-unreadable = Could not read “{$name}” as of BASE: {$error}
-svn-go-to-revision-unsupported = Going to a revision is not supported in SVN working copies yet; scroll or filter the log instead
+svn-go-to-invalid = Enter a revision number, such as r123 or 123
 svn-selection-history-unsupported = History of selected lines is not supported in SVN working copies yet
 ## Commit view and file operations
 
@@ -44,3 +44,8 @@ svn-resolve-theirs = Theirs
 svn-resolve-working = Resolved
 svn-resolved = Conflict resolved
 svn-commit-placeholder = Enter a commit message… ({ $key } to commit)
+
+## Output record
+
+svn-output-title = SVN Output
+svn-output-empty = No SVN operations have run yet

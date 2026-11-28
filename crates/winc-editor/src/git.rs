@@ -11,7 +11,7 @@ pub mod recent;
 
 mod branch;
 mod commit;
-mod output;
+pub(crate) mod output;
 mod parse;
 mod pathspec;
 mod pending;

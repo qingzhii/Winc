@@ -690,6 +690,43 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
         right = start - (start - right) * share;
     }
 
+    // 打开的目录在 SVN 工作副本（不是 Git 仓库）中时，分支名的位置显示工作副本的修订版本号：
+    // 点击打开提交视图。出现、消失的方式与分支名相同（`App::track_modules`），消失途中沿用最后
+    // 绘制的修订版本号；同一个目录极少同时是 Git 仓库和 SVN 工作副本，两个标签互斥。
+    let live = if app.svn_vcs_active() {
+        app.svn
+            .status
+            .as_ref()
+            .and_then(|s| s.revision.as_deref())
+            .map(|revision| t!("svn-heading-revision", revision = revision).to_string())
+    } else {
+        None
+    };
+    let share = app.motion.module_fx.svn_revision.share(live.is_some());
+    let opacity = app.motion.module_fx.svn_revision.opacity(live.is_some());
+    if live.is_some() {
+        app.motion.module_fx.svn_revision_label.clone_from(&live);
+    }
+    if let Some(label) = live.or_else(|| app.motion.module_fx.svn_revision_label.clone())
+        && share > 0.0
+    {
+        let start = right;
+        let items = vec![(StatusKey::SvnRevision, label, Some(StatusItem::SvnRevision))];
+        draw_group(
+            frame,
+            app,
+            &mut motion,
+            animate,
+            &[StatusKey::SvnRevision],
+            items,
+            opacity,
+            bar,
+            &mut right,
+            &mut status_hits,
+        );
+        right = start - (start - right) * share;
+    }
+
     let left = Rect::new(bar.x, bar.y, (right - 16.0 - bar.x).max(0.0), bar.h);
     let mut x = bar.x + 14.0;
     let mut hits = Vec::new();

@@ -34,6 +34,7 @@ mod remote;
 mod settings;
 mod shots;
 mod status;
+mod svn_commit;
 mod table;
 #[cfg(unix)]
 mod terminal;

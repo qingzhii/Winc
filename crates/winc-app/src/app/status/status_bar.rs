@@ -1,7 +1,7 @@
-//! 状态栏右侧可点击的项：缩进、行尾、编码、语言、工作树、分支、终端开关和设置。
+//! 状态栏右侧可点击的项：缩进、行尾、编码、语言、工作树、分支、修订版本、终端开关和设置。
 //!
 //! 点击缩进、行尾、编码、语言、工作树、分支时，在该项处弹出系统菜单；文档的几项由
-//! [`App::run_status_command`] 执行。
+//! [`App::run_status_command`] 执行；点修订版本打开提交视图。
 
 use winc_core::{Indent, LineEnding};
 use winc_editor::encoding::CHOICES;
@@ -30,6 +30,8 @@ pub enum StatusItem {
     Worktree,
     /// Git 的当前分支：点击弹出系统菜单切换。
     Branch,
+    /// SVN 工作副本的修订版本号（分支名的位置，二者互斥）：点击打开提交视图。
+    SvnRevision,
     /// 终端面板的开关（终端模块开着时在设置按钮左边）。
     Terminal,
     /// Git 面板的开关（日志在 Git 面板中时在终端开关左边）。
@@ -73,6 +75,9 @@ impl App {
         if item == StatusItem::Branch {
             return self.open_branch_picker(crate::app::GitAnchor::Status);
         }
+        if item == StatusItem::SvnRevision {
+            return self.show_commit();
+        }
         if item == StatusItem::Settings {
             return self.open_settings();
         }
@@ -101,6 +106,7 @@ impl App {
             (
                 StatusItem::Position
                 | StatusItem::Branch
+                | StatusItem::SvnRevision
                 | StatusItem::Terminal
                 | StatusItem::GitPanel
                 | StatusItem::Remote

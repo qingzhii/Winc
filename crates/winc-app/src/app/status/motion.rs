@@ -28,6 +28,8 @@ pub enum StatusKey {
     Worktree,
     /// Git 分支名，以及领先、落后的提交数。
     Branch,
+    /// SVN 工作副本的修订版本号（Git 分支名的位置，二者互斥）。
+    SvnRevision,
     /// SVG 中未能绘制的特性。
     PictureMissing,
     /// 图片尺寸（像素）。

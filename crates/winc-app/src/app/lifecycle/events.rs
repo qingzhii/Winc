@@ -563,7 +563,11 @@ impl App {
             UserEvent::GitCommitTodo(ok) => self.todo_confirmed(ok),
             UserEvent::GitPushConfirmed(intent, never) => self.push_confirmed(intent, never),
             UserEvent::GitShowLog => self.git_show_log(),
-            UserEvent::GitOutput => self.refresh_git_output(),
+            UserEvent::GitOutput => {
+                // SVN 的更新、提交记在同一份输出里：两个标签各记各的显示进度。
+                self.refresh_git_output();
+                self.refresh_svn_output();
+            }
             UserEvent::GitCommitAndPush => self.git_commit_and_push(),
             UserEvent::GitCommitAndSync => self.git_commit_and_sync(),
             UserEvent::GitUndoCommit => self.undo_last_commit(),

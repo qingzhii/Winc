@@ -427,10 +427,23 @@ impl App {
             FormKind::Transfer(form) => self.transfer_plan(dialog, form),
             FormKind::GoToRevision | FormKind::CompareRevision { .. } => {
                 let revision = dialog.name.text().trim();
-                // 提交号、分支名和标签名都不含空白，也不以 `-` 开头。
-                let problem = revision.starts_with('-') || revision.contains(char::is_whitespace);
+                let svn = matches!(dialog.kind, FormKind::GoToRevision) && self.go_to_is_svn();
+                // 提交号、分支名和标签名都不含空白，也不以 `-` 开头；SVN 的修订版本号是十进制
+                // 数字，可以带 `r` 前缀（如 `r123` 或 `123`）。
+                let problem = if svn {
+                    let digits = revision.strip_prefix(['r', 'R']).unwrap_or(revision);
+                    digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit())
+                } else {
+                    revision.starts_with('-') || revision.contains(char::is_whitespace)
+                };
                 FormPlan {
-                    problem: problem.then(|| t!("git-go-to-invalid").to_owned()),
+                    problem: problem.then(|| {
+                        if svn {
+                            t!("svn-go-to-invalid").to_owned()
+                        } else {
+                            t!("git-go-to-invalid").to_owned()
+                        }
+                    }),
                     confirm: if matches!(dialog.kind, FormKind::GoToRevision) {
                         t!("git-go-to-button")
                     } else {
@@ -645,7 +658,12 @@ impl App {
         if matches!(dialog.kind, FormKind::GoToRevision) {
             let revision = dialog.name.text().trim().to_owned();
             self.close_form_dialog();
-            self.go_to_log_revision(revision);
+            // SVN 工作副本的日志按修订版本号定位；git 的按哈希、分支或标签解析。
+            if self.go_to_is_svn() {
+                self.go_to_svn_revision(revision);
+            } else {
+                self.go_to_log_revision(revision);
+            }
             return;
         }
         if let FormKind::CompareRevision { commit } = &dialog.kind {

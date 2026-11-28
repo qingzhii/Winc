@@ -1,7 +1,7 @@
 //! 随 Git、终端模块开关或切换标签而出现、消失的界面元素及其动画。
 //!
 //! 涉及侧栏视图切换中的「提交」一段、状态栏右端的终端开关和设置分类栏中的「终端」一项、状态栏
-//! 左侧的分支名，以及标签栏右端「源代码 / 分栏 / 预览」三个按钮（仅可预览的文件显示）。触发
+//! 左侧的分支名和 SVN 修订版本号，以及标签栏右端「源代码 / 分栏 / 预览」三个按钮（仅可预览的文件显示）。触发
 //! 变化的来源很多（开关模块、切换目录、仓库状态读取完成、切换标签），因此
 //! [`App::track_modules`] 在每帧绘制前与上一帧比较：新出现的元素淡入并展开，消失的元素淡出并
 //! 收起，相邻元素随之滑动。
@@ -94,6 +94,10 @@ pub struct ModuleFx {
     pub branch: Presence,
     /// 最近一帧画的分支名：分支名消失（模块关了、仓库状态清掉了）以后淡出用。
     pub branch_label: Option<String>,
+    /// 状态栏的 SVN 修订版本号：Git 分支名的位置，二者互斥。
+    pub svn_revision: Presence,
+    /// 最近一帧画的修订版本号：修订版本号消失以后淡出用。
+    pub svn_revision_label: Option<String>,
     /// 标签栏右端「源代码 / 分栏 / 预览」三个按钮的显示状态。
     pub preview: Presence,
     /// 最近一帧绘制时三个按钮中选中的模式，供切换到不可预览的文件后按钮收起的动画使用。
@@ -111,14 +115,15 @@ impl ModuleFx {
             || self.git_panel.moving()
             || self.git.moving()
             || self.branch.moving()
+            || self.svn_revision.moving()
             || self.preview.moving()
             || self.browser.moving()
     }
 }
 
 impl App {
-    /// 每帧绘制前调用：与上一帧比较「提交」一段、终端开关、分支名、预览切换和「在浏览器中打开」
-    /// 是否出现或消失。
+    /// 每帧绘制前调用：与上一帧比较「提交」一段、终端开关、分支名、修订版本号、预览切换和
+    /// 「在浏览器中打开」是否出现或消失。
     pub(in crate::app) fn track_modules(&mut self) {
         let commit = self.git.root.is_some();
         let terminal = self.terminal_enabled();
@@ -126,6 +131,8 @@ impl App {
         let git = self.git_enabled();
         let git_panel = self.git_panel_button();
         let branch = self.git.status.as_ref().is_some_and(|s| s.head.is_some());
+        let svn_revision =
+            self.svn_vcs_active() && self.svn.status.as_ref().is_some_and(|s| s.revision.is_some());
         let preview = self.editor.active().is_some_and(|d| d.can_preview());
         let browser = self.browser_page().is_some();
         let fx = &self.motion.module_fx;
@@ -135,6 +142,7 @@ impl App {
             || fx.git_panel.shown != git_panel
             || fx.git.shown != git
             || fx.branch.shown != branch
+            || fx.svn_revision.shown != svn_revision
             || fx.preview.shown != preview
             || fx.browser.shown != browser;
         // 同一帧变了的几样（开关 Git 模块时「提交」一段和分支名）共用一个时钟。
@@ -153,6 +161,10 @@ impl App {
         fx.branch.track(branch, clock);
         if !branch && !fx.branch.moving() {
             fx.branch_label = None;
+        }
+        fx.svn_revision.track(svn_revision, clock);
+        if !svn_revision && !fx.svn_revision.moving() {
+            fx.svn_revision_label = None;
         }
         fx.preview.track(preview, clock);
         fx.browser.track(browser, clock);
