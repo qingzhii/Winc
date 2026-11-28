@@ -1096,10 +1096,17 @@ impl Default for CommitState {
 }
 
 impl App {
-    /// 当前能用的侧栏视图：文件、搜索，Git 模块开着且目录在仓库里时再加提交。
+    /// 当前目录是否是一个可用的版本控制工作副本：Git 仓库或 SVN 工作副本（SVN 模块开着）。
+    ///
+    /// 不含侧栏视图的检查——提交视图的入口（这里的侧栏标签）恰恰依赖它。
+    pub(crate) fn svn_vcs_active(&self) -> bool {
+        self.svn_enabled() && self.svn.root.is_some() && self.git.root.is_none()
+    }
+
+    /// 当前能用的侧栏视图：文件、搜索，Git 或 SVN 可用时再加提交。
     pub(crate) fn sidebar_views(&self) -> Vec<crate::layout::SidebarView> {
         let mut views = crate::layout::BASE_VIEWS.to_vec();
-        if self.git.root.is_some() {
+        if self.git.root.is_some() || self.svn_vcs_active() {
             views.push(crate::layout::SidebarView::Commit);
         }
         views
@@ -1128,7 +1135,7 @@ impl App {
                 .motion
                 .module_fx
                 .commit_tab
-                .share(self.git.root.is_some()),
+                .share(self.git.root.is_some() || self.svn_vcs_active()),
             _ => 1.0,
         }
     }
@@ -1140,13 +1147,21 @@ impl App {
                 .motion
                 .module_fx
                 .commit_tab
-                .opacity(self.git.root.is_some()),
+                .opacity(self.git.root.is_some() || self.svn_vcs_active()),
             _ => 1.0,
         }
     }
 
     /// 「提交」视图图标角上的改动文件数；没有改动、还没读到状态时为 `None`。
     pub(crate) fn commit_count_text(&self) -> Option<String> {
+        if self.svn_vcs_active() {
+            let n = self.svn.status.as_ref()?.entries.len();
+            return match n {
+                0 => None,
+                1..=99 => Some(n.to_string()),
+                _ => Some("99+".to_owned()),
+            };
+        }
         let n = self.git.status.as_ref()?.entries.len();
         match n {
             0 => None,

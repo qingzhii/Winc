@@ -117,9 +117,7 @@ impl App {
     pub(crate) fn svn_commit_shown(&self) -> bool {
         self.panels.sidebar.view == crate::layout::SidebarView::Commit
             && self.layout.sidebar.right() > 0.0
-            && self.svn_enabled()
-            && self.svn.root.is_some()
-            && self.git.root.is_none()
+            && self.svn_vcs_active()
     }
 
     /// 提交视图的各行，分三组：冲突、更改、未纳入版本控制。按工作副本的树序排列；

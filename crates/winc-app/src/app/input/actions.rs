@@ -803,6 +803,7 @@ fn vcs_shared(action: crate::keymap::Action) -> bool {
     matches!(
         action,
         GitShowChanges
+            | ShowCommit
             | GitShowAllChanges
             | GitToggleCombinedDiff
             | ChangesShowDiff
