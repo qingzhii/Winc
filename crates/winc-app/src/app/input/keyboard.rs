@@ -174,6 +174,8 @@ impl App {
                 self.on_key_svn_message(event, &base, cmd)
             }
             Focus::CommitMessage => self.on_key_commit_message(event, &base, cmd),
+            // SVN 的提交视图与 git 的共用焦点：按键按当前显示的视图分派。
+            Focus::CommitList if self.svn_commit_shown() => self.on_key_svn_commit_list(event),
             Focus::CommitList => self.on_key_commit_list(event),
             Focus::Outline => self.outline_key(&event.logical_key),
             Focus::LogFilter => self.on_key_log_filter(event, &base, cmd),

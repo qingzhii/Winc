@@ -1235,6 +1235,31 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             };
             Some((rect, label))
         }
+        // SVN 提交视图：冲突文件行尾的「解决」按钮写明执行后文件内容的变化；冲突组标题行的
+        // 「上一处」「下一处」与 git 的合并卡片同一画法。
+        Hover::SvnCommit(target) => {
+            use crate::app::svn::commit::SvnCommitTarget;
+            let rect = app.hits.svn_commit.iter().find(|(_, t)| *t == target)?.0;
+            let label = match target {
+                SvnCommitTarget::Resolve(_, "mine-conflict") => {
+                    t!("svn-tip-resolve-mine").to_owned()
+                }
+                SvnCommitTarget::Resolve(_, "theirs-conflict") => {
+                    t!("svn-tip-resolve-theirs").to_owned()
+                }
+                SvnCommitTarget::Resolve(_, "working") => t!("svn-tip-resolve-working").to_owned(),
+                SvnCommitTarget::PrevConflict => with_key(
+                    t!("workspace-tip-previous-conflict"),
+                    Some(Action::PreviousDifference),
+                ),
+                SvnCommitTarget::NextConflict => with_key(
+                    t!("workspace-tip-next-conflict"),
+                    Some(Action::NextDifference),
+                ),
+                _ => return None,
+            };
+            Some((rect, label))
+        }
         // 附属工作树：写明是哪个仓库的工作树、在哪里（项目名写的是工作树自己的目录名）。
         Hover::ProjectName => {
             let main = app.git.main_worktree()?;

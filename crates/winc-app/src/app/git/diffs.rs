@@ -284,9 +284,102 @@ pub(super) fn prepare_svn(
     Ok(view)
 }
 
+/// 在后台准备两个修订版本之间一个文件的差异（「上次提交」的「查看」）：两侧都从仓库读取，
+/// 与 [`prepare_svn`] 相同的形态；不经工作副本，未打开的文件也能比较。文件在 `to` 里没有
+/// （该提交删除的文件）时右侧缺失、不可编辑。
+pub(in crate::app) fn prepare_svn_revisions(
+    svn: &winc_editor::svn::Svn,
+    root: &Path,
+    path: &Path,
+    from: &str,
+    to: &str,
+) -> Result<DiffView, String> {
+    let name = winc_editor::display_name(path).into_owned();
+    if winc_backend::fs::is_dir(path) {
+        return Err(t!("git-diff-submodule", name = name));
+    }
+    let too_large = |len: usize| len as u64 > LARGE_FILE;
+    let read = |revision: &str| {
+        svn.content_at(root, path, revision, &Cancel::default())
+            .map_err(|e| t!("svn-diff-base-unreadable", name = name.as_str(), error = e))
+    };
+    let old_bytes = read(from)?;
+    let new_bytes = read(to).ok();
+    if too_large(old_bytes.len())
+        || new_bytes.as_ref().is_some_and(|bytes| too_large(bytes.len()))
+    {
+        return Err(t!("git-diff-too-large", name = name));
+    }
+    if looks_binary(&old_bytes) || new_bytes.as_ref().is_some_and(|bytes| looks_binary(bytes)) {
+        return Err(t!("git-diff-binary", name = name));
+    }
+    let (old, _) = decode_unknown(&old_bytes);
+    // 两侧按各自读到的字节解码（同一个文件的编码在两次修订版本之间极少变化）。
+    let new = new_bytes.map(|bytes| decode_unknown(&bytes).0);
+    let language = winc_syntax::detect(&name);
+    // 两侧都是仓库里的修订版本：只读，不对应编辑器中的文档。
+    let left = DiffSide::new(format!("r{from}"), &old, None, language);
+    let right = DiffSide::new(format!("r{to}"), new.as_deref().unwrap_or(""), None, language)
+        .with_missing(new.is_none());
+    let mut view = DiffView::new(left, right);
+    view.repo_path = Some(path.to_path_buf());
+    Ok(view)
+}
+
+impl App {
+    /// 打开 SVN 修订版本 `to`（与它的上一个修订版本 `from` 比）里改动的各文件的差异：「上次提交」
+    /// 的「查看」用，每个文件一个标签，与文件行的「打开差异」同一形态。
+    ///
+    /// `url`、`repository` 是工作副本的仓库地址与仓库根地址（[`crate::app::svn`] 的状态里的字段），
+    /// 改动的文件列表按它们取。
+    pub(in crate::app) fn svn_show_revision_diff(
+        &mut self,
+        root: PathBuf,
+        url: String,
+        repository: String,
+        from: String,
+        to: String,
+    ) {
+        let sender = self.git.prepared.0.clone();
+        self.spawn_svn(UserEvent::GitContent, move |tool| {
+            let cancel = Cancel::default();
+            let outcome = tool.and_then(|svn| {
+                svn.commit_files(&root, &url, &repository, &to, &cancel)
+                    .map(|files| (svn, files))
+            });
+            match outcome {
+                Ok((svn, files)) => {
+                    for file in files {
+                        let view = prepare_svn_revisions(&svn, &root, &file.path, &from, &to);
+                        let _ = sender.send(Prepared {
+                            root: root.clone(),
+                            path: file.path.clone(),
+                            oid: Some(to.clone()),
+                            kind: DiffKind::Whole,
+                            target: Target::Open,
+                            view,
+                        });
+                    }
+                }
+                Err(e) => {
+                    // 文件列表取不到：提示一次（`poll_git_content` 收到后提示），不开标签。
+                    let _ = sender.send(Prepared {
+                        root: root.clone(),
+                        path: root.clone(),
+                        oid: None,
+                        kind: DiffKind::Whole,
+                        target: Target::Open,
+                        view: Err(e),
+                    });
+                }
+            }
+        });
+        self.request_redraw();
+    }
+}
+
 /// 返回差异标签的标题：分开显示的两种差异按所在的组注明，与侧栏的组名相同。
-pub(super) fn diff_title(path: &Path, kind: DiffKind) -> String {
-    let name = winc_editor::display_name(path);
+pub(super) fn diff_title(path: &Path, kind: DiffKind) -> String {    let name = winc_editor::display_name(path);
     match kind {
         DiffKind::Whole => t!("git-diff-title", name = name),
         DiffKind::Unstaged => t!("git-diff-title-changes", name = name),

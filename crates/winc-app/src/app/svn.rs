@@ -5,6 +5,7 @@
 //! 相同的形态；提交视图、差异、日志、追溯按需实现，不共用 [`super::git::GitState`]。
 
 pub(crate) mod commit;
+pub(crate) mod merge;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -70,8 +71,11 @@ pub(crate) enum Operation {
     Updated(Result<Option<String>, String>),
     /// 清理完成或失败原因。
     Cleaned(Result<(), String>),
-    /// 提交完成或失败原因；成功时由提交视图收尾（清空信息、记入历史）。
-    Committed(Result<(), String>),
+    /// 提交完成或失败原因；成功时带提交到的修订版本号（输出里认不出时为 `None`），由提交视图
+    /// 收尾（记下「上次提交」、清空信息、记入历史）。
+    Committed(Result<Option<String>, String>),
+    /// 撤销上一次提交完成：反向合并已应用到工作副本，改动留在工作副本里等用户检查后提交。
+    UndoLast(Result<(), String>),
     /// 还原完成或失败原因。
     Reverted(Result<(), String>),
     /// 加入版本管理完成或失败原因。
@@ -127,9 +131,11 @@ pub(crate) struct SvnState {
     /// 更新、清理等操作的结果通道。
     operations: (Sender<Operation>, Receiver<Operation>),
     /// 正在运行的操作（更新、清理、提交和文件操作）：同一时刻最多一个。
-    operating: bool,
+    pub(crate) operating: bool,
     /// 提交视图：勾选、提交信息。
     pub commit: commit::SvnCommitState,
+    /// 冲突标记的识别与跳转（[`merge`]）。
+    pub merge: merge::SvnMergeState,
     /// 开着的 SVN 输出标签已经显示到输出记录的第几个字节（见 `winc_editor::git::output_snapshot`）；
     /// 标签里是「暂无输出」的说明时为 0。SVN 的更新、提交与 git 记在同一份输出里。
     pub output_shown: u64,
@@ -160,6 +166,7 @@ impl Default for SvnState {
             operations: channel(),
             operating: false,
             commit: Default::default(),
+            merge: Default::default(),
             output_shown: 0,
         }
     }
@@ -252,6 +259,24 @@ impl App {
                     }
                 }
                 Operation::Committed(result) => self.svn_commit_finished(result),
+                Operation::UndoLast(result) => match result {
+                    Ok(()) => {
+                        // 撤销的改动留在工作副本里，由用户检查后本地提交；这一行不再提供
+                        // 撤销（再按一次会反向合并两遍）。
+                        if let Some(last) = self.svn.commit.last.take() {
+                            self.notify(
+                                crate::app::NoticeKind::Info,
+                                t!("svn-undone", revision = last.revision.as_str()),
+                            );
+                        }
+                    }
+                    // 完整输出已记下：提示条带「查看输出」按钮，与提交的失败提示相同。
+                    Err(error) => self.notify_with(
+                        crate::app::NoticeKind::Error,
+                        error,
+                        crate::app::NoticeAction::SvnOutput,
+                    ),
+                },
                 Operation::Reverted(result) => self.notify_operation(result, t!("svn-reverted")),
                 Operation::Added(result) => self.notify_operation(result, t!("svn-added")),
                 Operation::Deleted(result) => self.notify_operation(result, t!("svn-deleted")),
@@ -458,6 +483,25 @@ impl App {
         self.svn.edits.removed.iter().any(|r| r == root)
     }
 
+    /// 当前工作副本的提交或更新、清理是否正在后台运行（「上次提交」一行的状态文字与
+    /// 「更新」按钮的加载圆弧据此显示）。
+    pub(crate) fn svn_running(&self) -> bool {
+        self.svn.commit.running || self.svn.operating
+    }
+
+    /// 运行中的操作在提交按钮行左端显示的文案：提交中、更新或清理中；没有时为 `None`。
+    ///
+    /// 行内淡色文字，不用右上角的通知条；结束即清除。
+    pub(crate) fn svn_progress_text(&self) -> Option<String> {
+        if self.svn.commit.running {
+            Some(t!("svn-committing").to_owned())
+        } else if self.svn_running() {
+            Some(t!("svn-updating").to_owned())
+        } else {
+            None
+        }
+    }
+
     /// 将当前工作副本切换为 `root`；没有变化时不做任何操作。
     pub(in crate::app) fn svn_set_root(&mut self, root: Option<PathBuf>) {
         if self.svn.root == root {
@@ -467,6 +511,10 @@ impl App {
         self.svn.status = None;
         self.svn.decorations.clear();
         self.svn.ignored_paths.clear();
+        // 收起的目录按相对路径记（见 `SvnCommitState`），换了工作副本一并清掉；
+        // 「上次提交」记的是这个副本的修订版本，同样清掉。
+        self.svn.commit.clear_folded();
+        self.svn.commit.last = None;
         self.svn.generation += 1;
         self.svn_refresh();
         self.request_redraw();

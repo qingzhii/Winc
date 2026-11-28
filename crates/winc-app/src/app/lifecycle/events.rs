@@ -506,6 +506,7 @@ impl App {
                     Err(e) => crate::app::svn::Operation::Failed(e),
                 })
             }
+            UserEvent::SvnUndoLast => self.svn_undo_last_commit(),
             #[cfg(all(unix, not(target_os = "macos")))]
             UserEvent::PickFailed(kind, error) => self.pick_failed(kind, error.as_deref()),
             UserEvent::Searched => self.poll_global(),

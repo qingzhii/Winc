@@ -395,6 +395,17 @@ pub enum MenuCommand {
     GitStashFiles,
     /// 提交视图：把未跟踪的文件按给定的范围加入 `.gitignore`。
     GitIgnore(crate::app::git::commit::IgnoreKind),
+    /// SVN 提交视图里的文件：打开它和 `BASE` 的差异。
+    SvnShowDiff,
+    /// SVN 提交视图里的文件：还原未提交的修改（先确认）。
+    SvnRevertFile,
+    /// SVN 提交视图里的文件：标记删除（先确认，磁盘上的文件同时删除）。
+    SvnDeleteFile,
+    /// SVN 提交视图里的文件：把未纳入版本控制的文件加入版本管理。
+    SvnAddFile,
+    /// SVN 提交视图里的冲突文件：按 `accept`（`mine-conflict`、`theirs-conflict` 或
+    /// `working`）解决。
+    SvnResolve(&'static str),
     /// 提交视图里多选时：勾上（`true`）或勾掉选中的各个文件。
     CommitCheck(bool),
     /// 差异里的文字：把光标处的一处改动换回 `HEAD` 的样子。
@@ -708,6 +719,16 @@ impl MenuCommand {
             MenuCommand::GitRollbackFile => t!("menu-git-roll-back"),
             MenuCommand::GitStashFiles => t!("menu-git-stash-files"),
             MenuCommand::GitIgnore(kind) => kind.label(),
+            // SVN 的提交视图与 git 的共用「显示差异」的说法；其余项与文件行的悬停按钮同一文案。
+            MenuCommand::SvnShowDiff => t!("menu-git-show-diff"),
+            MenuCommand::SvnRevertFile => t!("svn-revert"),
+            MenuCommand::SvnDeleteFile => t!("svn-delete"),
+            MenuCommand::SvnAddFile => t!("svn-add"),
+            MenuCommand::SvnResolve(accept) => match accept {
+                "mine-conflict" => t!("svn-resolve-mine"),
+                "theirs-conflict" => t!("svn-resolve-theirs"),
+                _ => t!("svn-resolve-working"),
+            },
             MenuCommand::GitRevertHunk => t!("menu-git-roll-back-change"),
             MenuCommand::FileHistory => t!("menu-git-file-history"),
             MenuCommand::LogCheckout => t!("menu-log-checkout"),
@@ -1155,6 +1176,9 @@ pub enum MenuTarget {
     TerminalShells,
     /// 提交视图改动列表里的一个文件。
     CommitFile(PathBuf),
+    /// SVN 提交视图改动列表里的一个文件：状态条目的下标（菜单项按它查变化，命令经
+    /// [`crate::app::svn::commit::SvnCommitTarget`] 复用文件行的处理）。
+    SvnCommitFile(usize),
     /// 新建工作树对话框的「基于」。
     FormBase,
     /// 推送对话框的远程。

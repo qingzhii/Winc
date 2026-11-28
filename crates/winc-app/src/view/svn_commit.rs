@@ -1,11 +1,14 @@
 //! 侧栏的 SVN 提交视图：标题行（修订版本与更新、清理按钮）、按「冲突、更改、未纳入版本控制」
-//! 分组的变更列表（可滚动），以及底部的提交信息框（随内容长高，最多四行）和提交按钮。
+//! 分组、组内按目录排成树（可折叠）的变更列表（可滚动），以及底部的提交信息框（随内容长高，
+//! 最多四行）和提交按钮。
 //!
-//! 与 Git 的提交视图（[`crate::view::git::commit`]）同一位置的界面：每个文件占一行，左端勾选框
-//! （默认勾选），其后状态字母与文件名；悬停时行尾出现该文件可用的操作按钮。布局由
+//! 与 Git 的提交视图（[`crate::view::git::commit`]）同一位置的界面：目录行是折叠箭头、目录里
+//! 最显眼的变化字母与目录名，点击折叠或展开；文件行左端勾选框（默认勾选），其后状态字母、
+//! 文件图标与文件名；悬停时行尾出现该文件可用的操作按钮。布局由
 //! [`crate::app::svn::commit::SvnCommitParts`] 给出，绘制与滚轮共用同一份坐标。坐标均为逻辑像素。
 
 use std::borrow::Cow;
+use std::f32::consts::FRAC_PI_2;
 use std::path::PathBuf;
 
 use winc_editor::git::Change;
@@ -24,6 +27,15 @@ const CHECK: f32 = 12.0;
 const LEAD: f32 = 10.0;
 /// 勾选框与状态字母之间的间隔（逻辑像素）。
 const GAP: f32 = 8.0;
+/// 每深一层目录的缩进（逻辑像素），与 git 的提交列表、文件树的树缩进相同。
+const INDENT: f32 = crate::theme::TREE_INDENT;
+/// 目录行折叠箭头的边长（逻辑像素）：与 git 的提交列表的箭头相同。
+const ARROW: f32 = 6.0;
+/// 冲突组标题行「上一处」「下一处」按钮的边长（逻辑像素）：比组标题行（26）矮一圈，与
+/// git 的合并卡片的箭头按钮（`BUTTON_SMALL`，24）同一形态。
+const CONFLICT_JUMP: f32 = 20.0;
+/// 「更新」按钮运行中加载圆弧占的列宽（逻辑像素）：圆弧直径 8（半径 4），左右各留 2。
+const SPIN_ICON: f32 = 12.0;
 
 /// 绘制 SVN 提交视图，返回提交信息里光标的矩形（供输入法定位候选框）。
 pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> Option<Rect> {
@@ -70,6 +82,19 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
         &unversioned,
         &mut row_index,
     );
+    // 冲突组的标题行（列表顶端的第一行）右端在当前文件里有冲突标记时提供上一处、下一处
+    // 跳转（见 [`crate::app::svn::merge`]）。
+    if !conflicted.is_empty() {
+        let group = Rect::new(
+            rows_area.x,
+            rows_area.y - scroll,
+            rows_area.w,
+            crate::app::svn::commit::GROUP,
+        );
+        if group.bottom() > rows_area.y && group.y < rows_area.bottom() {
+            draw_conflict_jumps(app, frame, group, rows_area);
+        }
+    }
     if total == 0 && app.svn.status.is_some() {
         ui_text_small(
             frame,
@@ -104,8 +129,55 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
         frame.rect(thumb, p.scrollbar);
     }
 
+    // 「上次提交」一行：撤销、查看上次提交，画在提交卡片的上方。
+    draw_last_commit(app, frame, &parts);
+
     // 底部的提交卡片：整张卡片就是提交信息的输入框，底行是提交按钮。
     draw_footer(app, frame, &parts)
+}
+
+/// 「上次提交」一行：左边「已提交 r123 · 说明首行」，右边「撤销」「查看」两个文字按钮。
+///
+/// 画法模仿 git 的撤销一行（[`crate::view::git::commit::header`] 的 `draw_undo`）：说明用
+/// 次要色，按钮平时次要色、悬停时铺底色并换成正文色。
+fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::svn::commit::SvnCommitParts) {
+    let Some(rect) = parts.last else {
+        return;
+    };
+    let Some(last) = app.svn.commit.last.as_ref() else {
+        return;
+    };
+    let p = app.palette;
+    let size = app.fonts.ui;
+    let text = format!(
+        "{} · {}",
+        t!("svn-last-committed", revision = last.revision.as_str()),
+        last.subject
+    );
+    // 右端先排两个按钮，文字写到第一个按钮左边为止，放不下在截断处淡出（与文件名同一画法）。
+    let mut right = rect.right();
+    let mut buttons = Vec::new();
+    for (target, key) in [
+        (SvnCommitTarget::UndoLast, t!("svn-undo")),
+        (SvnCommitTarget::ViewLast, t!("svn-view")),
+    ] {
+        let w = frame.measure(FontKind::Ui, size, key) + 12.0;
+        let button = Rect::new(right - w, rect.y, w, rect.h);
+        buttons.push((button, target, key));
+        right = button.x - 6.0;
+    }
+    let room = (right - 8.0 - rect.x).max(0.0);
+    // 放不下时从尾部截短、写「…」，与 git 的撤销一行同一画法。
+    let shown = fit(frame, &text, size, room, false);
+    ui_text(frame, app, rect.x, rect, &shown, p.text_dim, rect);
+    for (button, target, key) in buttons {
+        let hovered = app.pointer.hover == Hover::SvnCommit(target);
+        draw_button(frame, p, button, rect, hovered, false);
+        let ink = if hovered { p.text } else { p.text_muted };
+        let w = frame.measure(FontKind::Ui, size, key);
+        ui_text(frame, app, button.x + (button.w - w) / 2.0, rect, key, ink, rect);
+        app.hits.svn_commit.push((button, target));
+    }
 }
 
 /// 标题行：左端「SVN」与修订版本，右端「更新」「清理」按钮。
@@ -118,22 +190,36 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
     if let Some(revision) = app.svn_commit_revision_text() {
         ui_text(frame, app, x, rect, &revision, p.text_dim, rect);
     }
-    // 右端的两个文字按钮：更新、清理；操作进行中时「更新」淡显。
+    // 右端的两个文字按钮：更新、清理；操作进行中（提交、更新或清理）时「更新」淡显，前面
+    // 画转动的加载圆弧——git 标题行的刷新图标同一做法，转速统一（`icons::spin_turn`）。
+    let running = app.svn_running();
     let mut right = rect.right() - LEAD;
     for (key, target) in [
         (t!("svn-cleanup").to_owned(), SvnCommitTarget::Cleanup),
         (t!("svn-update").to_owned(), SvnCommitTarget::Update),
     ] {
-        let w = frame.measure(FontKind::Ui, size, &key) + 12.0;
+        let spinning = running && target == SvnCommitTarget::Update;
+        let icon = spinning.then_some(SPIN_ICON);
+        let w = frame.measure(FontKind::Ui, size, &key) + 12.0 + icon.unwrap_or(0.0);
         let button = Rect::new(right - w, rect.y + (rect.h - 26.0) / 2.0, w, 26.0);
-        let dim = app.svn.commit.running && target == SvnCommitTarget::Update;
+        if let Some(icon) = icon {
+            let cy = button.y + button.h / 2.0;
+            icons::spinner(
+                frame,
+                (button.x + 6.0 + icon / 2.0, cy),
+                4.0,
+                icons::spin_turn(),
+                p.text_dim,
+                rect,
+            );
+        }
         ui_text(
             frame,
             app,
-            button.x + 6.0,
+            button.x + 6.0 + icon.unwrap_or(0.0),
             rect,
             &key,
-            if dim { p.text_dim } else { p.text },
+            if spinning { p.text_dim } else { p.text },
             rect,
         );
         app.hits.svn_commit.push((button, target));
@@ -143,7 +229,8 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
 
 /// 一组标题与它的各行；`y` 是当前的绘制位置（滚动区域的坐标，已减去滚动量）。
 ///
-/// 只绘制落在可视区域内（`area`）的部分，行下标按全部行连续编号（命中目标用它找文件）。
+/// 只绘制落在可视区域内（`area`）的部分，行下标按全部行连续编号（折叠目标用它找目录）。
+/// 标题里的数目只数文件：目录只是归拢它们的。
 fn draw_group(
     app: &mut App,
     frame: &mut Frame<'_>,
@@ -160,7 +247,11 @@ fn draw_group(
     let group = Rect::new(area.x, *y, area.w, group_h);
     if group.bottom() > area.y && group.y < area.bottom() {
         let p = app.palette;
-        let text = format!("{title} ({})", rows.len());
+        let files = rows
+            .iter()
+            .filter(|row| matches!(row, SvnCommitRow::File { .. }))
+            .count();
+        let text = format!("{title} ({files})");
         ui_text_small(frame, app, area.x + LEAD, group, &text, p.text_dim, area);
     }
     *y += group_h;
@@ -171,13 +262,56 @@ fn draw_group(
         if rect.bottom() <= area.y || rect.y >= area.bottom() {
             continue;
         }
-        draw_row(app, frame, rect, row, *row_index, area);
+        match row {
+            SvnCommitRow::Dir { .. } => draw_dir_row(app, frame, rect, row, *row_index, area),
+            SvnCommitRow::File { .. } => draw_row(app, frame, rect, row, area),
+        }
         *row_index += 1;
     }
 }
 
-/// 一行文件：勾选框、状态字母、文件名；悬停时行尾显示该文件可用的操作。
-fn draw_row(
+/// 冲突组标题行右端的「上一处」「下一处」按钮：当前文件里有冲突标记时才有。画法与 git 的
+/// 合并卡片的箭头按钮（[`crate::view::git::merge`]）相同：无底色的图标按钮，悬停时铺底色。
+fn draw_conflict_jumps(app: &mut App, frame: &mut Frame<'_>, group: Rect, clip: Rect) {
+    // 只有当前打开的文件里有冲突标记时才提供跳转：没有标记可跳的两个按钮只添乱。
+    let marked = app
+        .editor
+        .active
+        .is_some_and(|index| !app.svn_conflicts(index).is_empty());
+    if !marked {
+        return;
+    }
+    let p = app.palette;
+    let buttons = [
+        (SvnCommitTarget::PrevConflict, icons::Direction::Up),
+        (SvnCommitTarget::NextConflict, icons::Direction::Down),
+    ];
+    let mut right = group.right() - LEAD;
+    for (target, direction) in buttons {
+        let rect = Rect::new(
+            right - CONFLICT_JUMP,
+            group.y + (group.h - CONFLICT_JUMP) / 2.0,
+            CONFLICT_JUMP,
+            CONFLICT_JUMP,
+        );
+        let hovered = app.pointer.hover == Hover::SvnCommit(target);
+        draw_button(frame, p, rect, clip, hovered, false);
+        icons::chevron(
+            frame,
+            center(rect),
+            7.0,
+            direction,
+            if hovered { p.text } else { p.text_muted },
+            clip,
+        );
+        app.hits.svn_commit.push((rect, target));
+        right = rect.x - 4.0;
+    }
+}
+
+/// 一行目录：折叠箭头（展开朝下、收起朝右）、目录里最显眼的变化字母（与文件行的状态字母
+/// 同一画法，颜色见 [`git_color`]）、目录图标与名字；点击折叠或展开。
+fn draw_dir_row(
     app: &mut App,
     frame: &mut Frame<'_>,
     rect: Rect,
@@ -185,23 +319,94 @@ fn draw_row(
     index: usize,
     clip: Rect,
 ) {
+    let SvnCommitRow::Dir {
+        dir, label, depth, change, ..
+    } = row
+    else {
+        return;
+    };
     let p = app.palette;
     let size = app.fonts.ui;
-    let hovered = matches!(
-        app.pointer.hover,
-        Hover::SvnCommit(SvnCommitTarget::OpenFile(i)) | Hover::SvnCommit(SvnCommitTarget::Pick(i))
-            if i == index
-    );
-
+    let hovered =
+        matches!(app.pointer.hover, Hover::SvnCommit(SvnCommitTarget::Fold(i)) if i == index);
     if hovered {
         frame.rect_clipped(rect, p.hover, 0.0, clip);
     }
-
-    // 勾选框。
+    let open = !app.svn.commit.dir_collapsed(dir);
     let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
-    let check = Rect::new(rect.x + LEAD, cy - CHECK / 2.0, CHECK, CHECK);
+    let indent = rect.x + LEAD + *depth as f32 * INDENT;
+    let angle = if open { FRAC_PI_2 } else { 0.0 };
+    icons::chevron_turned(frame, (indent + ARROW, cy), ARROW, angle, p.text_dim, clip);
+    // 最显眼的变化：字母与文件行的状态字母同一列画法。
+    let letter = change.letter().to_string();
+    let letter_x = indent + 2.0 * ARROW + GAP;
+    let letter_w = frame.measure(FontKind::Ui, size, &letter);
+    ui_text(frame, app, letter_x, rect, &letter, git_color(p, *change), clip);
+    let icon_x = letter_x + letter_w + GAP;
+    icons::folder(frame, (icon_x, (cy - 6.0).round()), open, p.folder, clip);
+    let name_x = icon_x + icons::FOLDER_WIDTH + GAP;
+    let name_w = (rect.right() - name_x - 4.0).max(0.0);
+    ui_text(
+        frame,
+        app,
+        name_x,
+        rect,
+        label,
+        p.text,
+        Rect::new(name_x, rect.y, name_w, rect.h),
+    );
+    // 整行名字可点击（折叠、展开）。
+    let fold = Rect::new(rect.x, rect.y, (name_x + name_w - rect.x).max(0.0), rect.h);
+    app.hits.svn_commit.push((fold, SvnCommitTarget::Fold(index)));
+}
+
+/// 一行文件：勾选框、状态字母、文件图标与文件名；悬停时行尾显示该文件可用的操作。
+///
+/// 文件行按 `Status::entries` 的下标命中（目录折叠后行号会变，下标不变），与 git 的提交
+/// 列表相同。
+fn draw_row(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    row: &SvnCommitRow,
+    clip: Rect,
+) {
+    let SvnCommitRow::File { index, depth } = row else {
+        return;
+    };
+    let Some(entry) = app.svn.status.as_ref().and_then(|s| s.entries.get(*index)) else {
+        return;
+    };
+    let Some(change) = entry.unstaged else {
+        return;
+    };
+    let p = app.palette;
+    let size = app.fonts.ui;
+    let picked = app.svn.commit.picked(&entry.path);
+    let hovered = matches!(
+        app.pointer.hover,
+        Hover::SvnCommit(
+            SvnCommitTarget::OpenFile(i)
+                | SvnCommitTarget::Pick(i)
+                | SvnCommitTarget::Revert(i)
+                | SvnCommitTarget::Delete(i)
+                | SvnCommitTarget::Add(i)
+                | SvnCommitTarget::Resolve(i, _)
+        ) if i == *index
+    );
+    // 键盘（或右键）选中的行铺选中色，悬停的行铺浅色；与 git 的改动列表（[`row_color`]）
+    // 同一画法，选中在焦点不在列表上时减半。
+    let selected = app.svn.commit.selected.as_deref() == Some(entry.path.as_path());
+    if let Some(color) = row_color(p, selected, app.focus == Focus::CommitList, hovered) {
+        frame.rect_clipped(rect, color, 0.0, clip);
+    }
+
+    // 勾选框：比所在目录的箭头再缩进一层。
+    let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
+    let indent = rect.x + LEAD + *depth as f32 * INDENT;
+    let check = Rect::new(indent, cy - CHECK / 2.0, CHECK, CHECK);
     frame.rect_clipped(check, p.sidebar_bg, CHECK / 2.0, clip);
-    if row.picked {
+    if picked {
         frame.rect_clipped(check, p.git_added, CHECK / 2.0, clip);
         icons::check(
             frame,
@@ -211,15 +416,19 @@ fn draw_row(
             clip,
         );
     }
-    app.hits.svn_commit.push((check, SvnCommitTarget::Pick(index)));
+    app.hits
+        .svn_commit
+        .push((check, SvnCommitTarget::Pick(*index)));
 
-    // 状态字母与文件名。
+    // 状态字母、文件图标与文件名。
     let letter_x = check.right() + GAP;
-    let letter = row.change.letter().to_string();
+    let letter = change.letter().to_string();
     let letter_w = frame.measure(FontKind::Ui, size, &letter);
-    ui_text(frame, app, letter_x, rect, &letter, git_color(p, row.change), clip);
-    let name = winc_editor::display_name(&row.path);
-    let name_x = letter_x + letter_w + GAP;
+    ui_text(frame, app, letter_x, rect, &letter, git_color(p, change), clip);
+    let name = winc_editor::display_name(&entry.path);
+    let icon_x = letter_x + letter_w + GAP;
+    let icon_right = draw_file_icon(frame, p, (icon_x, cy), &name, clip);
+    let name_x = icon_right + GAP;
     let name_w = (rect.right() - name_x - 4.0).max(0.0);
     ui_text(
         frame,
@@ -232,31 +441,33 @@ fn draw_row(
     );
     // 名字与整行的可点击区域（打开差异）。
     let open = Rect::new(rect.x, rect.y, (name_x + name_w - rect.x).max(0.0), rect.h);
-    app.hits.svn_commit.push((open, SvnCommitTarget::OpenFile(index)));
+    app.hits
+        .svn_commit
+        .push((open, SvnCommitTarget::OpenFile(*index)));
 
     // 悬停时行尾的操作按钮。
     if hovered {
-        let buttons: Vec<(Cow<'_, str>, SvnCommitTarget)> = match row.change {
+        let buttons: Vec<(Cow<'_, str>, SvnCommitTarget)> = match change {
             Change::Untracked => {
-                vec![(Cow::Borrowed(t!("svn-add")), SvnCommitTarget::Add(index))]
+                vec![(Cow::Borrowed(t!("svn-add")), SvnCommitTarget::Add(*index))]
             }
             Change::Conflicted => vec![
                 (
                     Cow::Borrowed(t!("svn-resolve-mine")),
-                    SvnCommitTarget::Resolve(index, "mine-conflict"),
+                    SvnCommitTarget::Resolve(*index, "mine-conflict"),
                 ),
                 (
                     Cow::Borrowed(t!("svn-resolve-theirs")),
-                    SvnCommitTarget::Resolve(index, "theirs-conflict"),
+                    SvnCommitTarget::Resolve(*index, "theirs-conflict"),
                 ),
                 (
                     Cow::Borrowed(t!("svn-resolve-working")),
-                    SvnCommitTarget::Resolve(index, "working"),
+                    SvnCommitTarget::Resolve(*index, "working"),
                 ),
             ],
             _ => vec![
-                (Cow::Borrowed(t!("svn-delete")), SvnCommitTarget::Delete(index)),
-                (Cow::Borrowed(t!("svn-revert")), SvnCommitTarget::Revert(index)),
+                (Cow::Borrowed(t!("svn-delete")), SvnCommitTarget::Delete(*index)),
+                (Cow::Borrowed(t!("svn-revert")), SvnCommitTarget::Revert(*index)),
             ],
         };
         let mut right = rect.right() - 8.0;
@@ -308,6 +519,20 @@ fn draw_footer(
     app.svn.commit.message = field;
     // 卡片整体响应点击。命中的查找取第一个匹配的区域，因此提交按钮必须排在整张卡片
     // 之前，否则点按钮时命中的是卡片（信息框），按钮永远按不到。
+
+    // 按钮行左端的运行状态：提交或更新、清理进行中时淡色显示，结束清除（不用右上角的
+    // 通知条；清理与更新共用一句，见 `SvnState::operating`）。
+    if let Some(status) = app.svn_progress_text() {
+        ui_text_small(
+            frame,
+            app,
+            parts.button_row.x,
+            parts.button_row,
+            &status,
+            p.text_dim,
+            parts.card,
+        );
+    }
 
     // 提交按钮：底行右对齐。可以提交时强调色底 + 强调底上的文字；否则淡强调色。
     let (count, ok) = svn_commit_count(app);

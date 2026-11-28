@@ -48,6 +48,7 @@ impl App {
             MenuTarget::Tree(path) => self.run_tree_command(command, path),
             MenuTarget::Tab(id) => self.run_tab_command(command, id),
             MenuTarget::CommitFile(path) => self.run_commit_file_command(command, path),
+            MenuTarget::SvnCommitFile(index) => self.run_svn_commit_file_command(command, index),
             // 提交上的分支子菜单：分支按弹出菜单时的列表解释。
             MenuTarget::LogCommit(_) | MenuTarget::HistoryCommit(_)
                 if let MenuCommand::GitBranch(op, i) = command =>

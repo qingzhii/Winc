@@ -5,10 +5,13 @@
 //! 用户取消勾选的记下来。绘制见 [`crate::view::svn_commit`]。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
+
+use winc_editor::git::Change;
 
 use crate::app::svn::Operation;
 use crate::app::{App, Focus, UserEvent, MESSAGE_LINE, MESSAGE_PAD};
@@ -33,6 +36,10 @@ pub(crate) const FOOTER_GAP: f32 = 6.0;
 pub(crate) const FOOTER_H: f32 = 24.0;
 /// 按钮行左右到卡片边缘的缩进（逻辑像素）。
 pub(crate) const CARD_INSET: f32 = 6.0;
+/// 「上次提交」一行的行高（逻辑像素），与按钮行相同。
+pub(crate) const LAST_H: f32 = FOOTER_H;
+/// 「上次提交」一行与提交卡片的间隔（逻辑像素），与卡片内信息区和按钮行的间隔相同。
+pub(crate) const LAST_GAP: f32 = FOOTER_GAP;
 /// 提交信息框显示的行数范围（行）：空的信息也有两行高，与 git 相同。
 const MESSAGE_MIN_LINES: usize = 2;
 const MESSAGE_MAX_LINES: usize = 6;
@@ -55,6 +62,20 @@ pub(crate) enum SvnCommitTarget {
     /// 冲突行行尾的「解决」按钮：按 `accept`（`mine-conflict`、`theirs-conflict` 或
     /// `working`）解决该行（列表中的下标）的冲突。
     Resolve(usize, &'static str),
+    /// 一个目录行（变更列表中的下标）：折叠或展开该目录。
+    ///
+    /// 与 git 的提交视图一样用行号而不是路径：`Hover` 要求可以按值复制。
+    Fold(usize),
+    /// 冲突组标题行的「上一处冲突」：跳到当前文件中的上一段冲突标记（见
+    /// [`crate::app::svn::merge`]）。
+    PrevConflict,
+    /// 冲突组标题行的「下一处冲突」：跳到当前文件中的下一段冲突标记。
+    NextConflict,
+    /// 「上次提交」一行的「撤销」：把该提交反向合并到工作副本（先确认），改动留在工作副本
+    /// 里由用户检查后本地提交。
+    UndoLast,
+    /// 「上次提交」一行的「查看」：打开该提交（两侧修订版本）里各文件的差异。
+    ViewLast,
     /// 底部的提交按钮：提交勾选的文件。
     Commit,
     /// 标题行的「更新」：更新工作副本到最新修订版本。
@@ -65,11 +86,29 @@ pub(crate) enum SvnCommitTarget {
     Message,
 }
 
+/// 上一次提交（「上次提交」一行）：修订版本号与说明的首行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SvnLastCommit {
+    /// 提交到的修订版本号（不带 `r` 前缀，与状态里的一致）。
+    pub revision: String,
+    /// 提交说明的首行。
+    pub subject: String,
+}
+
 /// 提交视图的状态。
 #[derive(Default)]
 pub(crate) struct SvnCommitState {
     /// 用户取消勾选的文件：列表默认全部勾选，只记去掉的（新文件出现时自动是勾上的）。
     unpicked: HashSet<PathBuf>,
+    /// 收起的目录（相对工作副本根的路径）：目录行点击时记下，再次点击展开；新出现的目录
+    /// 默认展开。与 git 的收起目录（[`crate::app::git::commit::CommitState`]）同一形态。
+    collapsed: HashSet<PathBuf>,
+    /// 键盘（或右键）选中的文件：上下键在文件行之间移动，空格切换它的勾选，`⌘↓` 打开它
+    /// 的差异；鼠标点文件行时同样记下。与 git 的选中（[`crate::app::git::commit`] 的
+    /// `selected`）同一形态，记路径而不是行号：目录折叠后行号会变。
+    pub selected: Option<PathBuf>,
+    /// 上一次提交（提交成功后记下）：「上次提交」一行据此提供撤销、查看。换了工作副本清掉。
+    pub last: Option<SvnLastCommit>,
     /// 提交信息。
     pub message: TextField,
     /// 提交正在后台运行：完成前按钮不可再点，列表不响应勾选。
@@ -93,18 +132,28 @@ pub(crate) struct SvnCommitParts {
     pub message: Rect,
     /// 卡片内信息区下方的一行：提交按钮。
     pub button_row: Rect,
+    /// 「上次提交」一行（卡片的上方）：提交成功后记下了修订版本号时才有。
+    pub last: Option<Rect>,
 }
 
 
 
-/// 变更列表的一行：文件与它的状态（提交视图按行绘制、按行命中）。
-pub(crate) struct SvnCommitRow {
-    /// 文件的绝对路径。
-    pub path: PathBuf,
-    /// 该文件的变化。
-    pub change: winc_editor::git::Change,
-    /// 是否已勾选。
-    pub picked: bool,
+/// 变更列表的一行：目录（可折叠）或文件；文件行按 `Status::entries` 的下标命中（目录折叠后
+/// 行号会变，下标不变），与 git 的提交列表相同。
+#[derive(Debug)]
+pub(crate) enum SvnCommitRow {
+    /// 一个目录：相对工作副本根的目录（折叠状态记它的键、绘制时按它查折叠状态）、显示的
+    /// 名字（只有一个子目录、没有文件的几级合成一行，如「src/core」）、缩进的层数（组下面
+    /// 第一层是 0），以及目录里最显眼的变化（按 [`Change`] 的顺序，冲突最显眼；与文件树的
+    /// 状态装饰 [`winc_editor::svn::SvnStatus::decorations`] 同一语义）。
+    Dir {
+        dir: PathBuf,
+        label: String,
+        depth: usize,
+        change: Change,
+    },
+    /// 一个文件：它在 `SvnStatus::entries` 里的下标、缩进的层数。
+    File { index: usize, depth: usize },
 }
 
 impl SvnCommitState {
@@ -119,6 +168,104 @@ impl SvnCommitState {
             self.unpicked.insert(path.clone());
         }
     }
+
+    /// 目录 `dir`（相对工作副本根）是否收起；与 git 的 [`crate::app::git::commit`] 的
+    /// 目录收起判断同一形态。
+    pub(crate) fn dir_collapsed(&self, dir: &Path) -> bool {
+        self.collapsed.contains(dir)
+    }
+
+    /// 折叠或展开目录 `dir`（相对工作副本根）。
+    pub(crate) fn toggle_fold(&mut self, dir: &Path) {
+        if !self.collapsed.remove(dir) {
+            self.collapsed.insert(dir.to_path_buf());
+        }
+    }
+
+    /// 清除收起的目录记录（换了工作副本，它们是旧副本的相对路径）。
+    pub(in crate::app) fn clear_folded(&mut self) {
+        self.collapsed.clear();
+    }
+}
+
+/// 排树时一层的文件：状态条目的下标、变化、相对所在目录的路径。
+type Item<'a> = (usize, Change, &'a Path);
+
+/// 把一层的文件（状态条目的下标、变化、相对 `dir` 的路径）排成树：先是目录，再是文件，行的
+/// 顺序保持工作副本的树序；只有一个子目录、没有文件的几级合成一行（git 的提交列表同一规则）。
+/// 收起的目录只记一行，下面的文件不再展开；追加到 `rows` 末尾。
+fn push_level(
+    items: Vec<Item<'_>>,
+    dir: &Path,
+    depth: usize,
+    collapsed: &HashSet<PathBuf>,
+    rows: &mut Vec<SvnCommitRow>,
+) {
+    let mut files = Vec::new();
+    let mut dirs: Vec<(OsString, Vec<Item<'_>>)> = Vec::new();
+    for (index, change, path) in items {
+        let mut parts = path.components();
+        match (parts.next(), parts.as_path()) {
+            (Some(first), rest) if !rest.as_os_str().is_empty() => {
+                let name = first.as_os_str().to_os_string();
+                match dirs.iter_mut().find(|(seen, _)| *seen == name) {
+                    Some((_, sub)) => sub.push((index, change, rest)),
+                    None => dirs.push((name, vec![(index, change, rest)])),
+                }
+            }
+            _ => files.push((index, change)),
+        }
+    }
+    for (name, sub) in dirs {
+        // 只有一个子目录、没有文件：按子目录合成一行（「src/core」），与 git 的提交列表相同。
+        let mut label = PathBuf::from(name);
+        let mut rest = sub;
+        while let Some(next) = only_subdir(&rest) {
+            label.push(next);
+            for (_, _, path) in &mut rest {
+                *path = path.strip_prefix(next).unwrap_or(Path::new(""));
+            }
+        }
+        let full = dir.join(&label);
+        let open = !collapsed.contains(&full);
+        // 目录行取其中最显眼的变化（按 `Change` 的顺序，冲突最显眼）：与文件树的状态装饰
+        // （`SvnStatus::decorations`）同一语义。
+        let change = rest
+            .iter()
+            .map(|&(_, change, _)| change)
+            .max()
+            .unwrap_or(Change::Deleted);
+        let label = label.to_string_lossy().into_owned();
+        rows.push(SvnCommitRow::Dir {
+            dir: full.clone(),
+            label,
+            depth,
+            change,
+        });
+        if open {
+            push_level(rest, &full, depth + 1, collapsed, rows);
+        }
+    }
+    rows.extend(
+        files
+            .into_iter()
+            .map(|(index, _)| SvnCommitRow::File { index, depth }),
+    );
+}
+
+/// 一层的 `items` 都在同一个子目录里、没有直接落在这一层的文件时，返回那个子目录的名字：
+/// 只有子目录没有文件的几级合成一行。
+fn only_subdir<'a>(items: &[Item<'a>]) -> Option<&'a OsStr> {
+    let first = |path: &'a Path| {
+        let mut parts = path.components();
+        let first = parts.next()?.as_os_str();
+        (!parts.as_path().as_os_str().is_empty()).then_some(first)
+    };
+    let next = first(items.first()?.2)?;
+    items
+        .iter()
+        .all(|&(_, _, path)| first(path) == Some(next))
+        .then_some(next)
 }
 
 impl App {
@@ -133,8 +280,9 @@ impl App {
             && self.svn_vcs_active()
     }
 
-    /// 提交视图的各行，分三组：冲突、更改、未纳入版本控制。按工作副本的树序排列；
-    /// 状态还没读到时各组为空（绘制「正在读取」）。
+    /// 提交视图的各行，分三组：冲突、更改、未纳入版本控制。组内按目录排成树（先是目录，
+    /// 再是文件；只有一个子目录、没有文件的几级合成一行），收起的目录只记一行；行的顺序
+    /// 仍按工作副本的树序。状态还没读到时各组为空（绘制「正在读取」）。
     pub(crate) fn svn_commit_rows(
         &self,
     ) -> (
@@ -142,26 +290,35 @@ impl App {
         Vec<SvnCommitRow>,
         Vec<SvnCommitRow>,
     ) {
-        let mut conflicted = Vec::new();
-        let mut changed = Vec::new();
-        let mut unversioned = Vec::new();
+        let mut groups: [Vec<Item<'_>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         if let Some(status) = &self.svn.status {
-            for entry in &status.entries {
+            for (index, entry) in status.entries.iter().enumerate() {
                 let Some(change) = entry.unstaged else {
                     continue;
                 };
-                let row = SvnCommitRow {
-                    path: entry.path.clone(),
-                    change,
-                    picked: self.svn.commit.picked(&entry.path),
+                let group = match change {
+                    Change::Conflicted => 0,
+                    Change::Untracked => 2,
+                    _ => 1,
                 };
-                match change {
-                    winc_editor::git::Change::Conflicted => conflicted.push(row),
-                    winc_editor::git::Change::Untracked => unversioned.push(row),
-                    _ => changed.push(row),
-                }
+                // 目录按相对工作副本根的路径折叠（换工作副本时整组清掉），与 git 的提交列表相同。
+                let rel = self
+                    .svn
+                    .root
+                    .as_deref()
+                    .and_then(|root| entry.path.strip_prefix(root).ok())
+                    .unwrap_or(&entry.path);
+                groups[group].push((index, change, rel));
             }
         }
+        let collapsed = &self.svn.commit.collapsed;
+        let mut outs: [Vec<SvnCommitRow>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (items, rows) in groups.into_iter().zip(outs.iter_mut()) {
+            if !items.is_empty() {
+                push_level(items, Path::new(""), 0, collapsed, rows);
+            }
+        }
+        let [conflicted, changed, unversioned] = outs;
         (conflicted, changed, unversioned)
     }
 
@@ -215,7 +372,7 @@ impl App {
                 // 未纳入版本控制的文件先加入，失败时中止；再提交勾选的全部文件。
                 Ok(svn) => match svn.add(&root, &unversioned, &cancel) {
                     Ok(()) => {
-                        Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None).map(|_| ()))
+                        Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None))
                     }
                     Err(e) => Operation::Committed(Err(e)),
                 },
@@ -226,14 +383,23 @@ impl App {
         self.request_redraw();
     }
 
-    /// 提交完成后收尾：提示、清空信息、记入历史、刷新状态。
-    pub(super) fn svn_commit_finished(&mut self, result: Result<(), String>) {
+    /// 提交完成后收尾：记下「上次提交」（说明的首行）、提示、清空信息、记入历史、刷新状态。
+    pub(in crate::app) fn svn_commit_finished(&mut self, result: Result<Option<String>, String>) {
         self.svn.commit.running = false;
         match result {
-            Ok(()) => {
+            Ok(revision) => {
                 let message = self.svn.commit.message.text().trim().to_owned();
+                let subject =
+                    message.lines().next().filter(|line| !line.is_empty()).map(str::to_owned);
                 if !message.is_empty() {
                     self.update_state(move |state| state.remember_commit_message(&message));
+                }
+                // 记下这次提交供「上次提交」一行撤销、查看；输出里认不出修订版本号时不记
+                // （撤销、查看都要用它）。
+                if let Some(revision) = revision
+                    && let Some(subject) = subject
+                {
+                    self.svn.commit.last = Some(SvnLastCommit { revision, subject });
                 }
                 self.svn.commit.message = TextField::default();
                 self.notify(crate::app::NoticeKind::Info, t!("svn-committed"));
@@ -247,6 +413,76 @@ impl App {
         }
         self.svn_refresh();
         self.request_redraw();
+    }
+
+    /// 撤销上一次提交：先确认（反向合并会改动工作副本里的一批文件）。
+    pub(in crate::app) fn svn_undo_last_ask(&mut self) {
+        let Some(last) = self.svn.commit.last.clone() else {
+            return;
+        };
+        self.show_confirm(
+            &t!("svn-undo-confirm-title", revision = last.revision.as_str()),
+            &t!("svn-undo-confirm-detail", subject = last.subject.as_str()),
+            t!("svn-undo"),
+            move |confirmed| confirmed.then_some(UserEvent::SvnUndoLast),
+        );
+    }
+
+    /// 确认后撤销上一次提交：反向合并到工作副本（`svn merge -c -<rev> .`，输出进输出记录）。
+    ///
+    /// 反向合并的改动留在工作副本里，由用户检查后本地提交（与 git 的撤销同一形态：改动留在
+    /// 工作副本，说明由用户自己写）；成功的提示在 [`App::poll_svn_operation`]。
+    pub(in crate::app) fn svn_undo_last_commit(&mut self) {
+        let Some(last) = self.svn.commit.last.clone() else {
+            return;
+        };
+        let Some(root) = self.svn.root.clone() else {
+            return;
+        };
+        if !self.svn_enabled() || self.svn.operating {
+            return;
+        }
+        self.svn.operating = true;
+        let sender = self.svn.operations.0.clone();
+        self.spawn_svn(UserEvent::SvnOperation, move |tool| {
+            let cancel = winc_editor::format::Cancel::default();
+            let outcome = match tool {
+                Ok(svn) => match svn.undo_commit(&root, &last.revision, &cancel, None) {
+                    Ok(()) => Operation::UndoLast(Ok(())),
+                    Err(e) => Operation::Failed(e),
+                },
+                Err(e) => Operation::Failed(e),
+            };
+            let _ = sender.send(outcome);
+        });
+        self.request_redraw();
+    }
+
+    /// 「上次提交」的「查看」：打开该提交（两侧修订版本 r<N-1> ↔ r<N>）里各文件的差异。
+    pub(in crate::app) fn svn_view_last_commit(&mut self) {
+        let Some(last) = self.svn.commit.last.clone() else {
+            return;
+        };
+        let Some(root) = self.svn.root.clone() else {
+            return;
+        };
+        let Some(status) = self.svn.status.clone() else {
+            return;
+        };
+        let (Some(url), Some(repository)) = (status.url, status.repository) else {
+            return;
+        };
+        // 两侧修订版本：SVN 的修订版本是整个仓库的序列，N-1 就是这次提交之前的状态。
+        let from = last
+            .revision
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .map(|n| n.to_string());
+        let Some(from) = from else {
+            return;
+        };
+        self.svn_show_revision_diff(root, url, repository, from, last.revision);
     }
 
     /// 还原文件 `path` 的未提交修改：先确认（不可恢复）。
@@ -334,11 +570,19 @@ impl App {
             (card.w - 2.0 * CARD_INSET).max(0.0),
             FOOTER_H,
         );
+        // 「上次提交」一行在卡片的上方，有上一次提交（撤销、查看都靠它的修订版本号）时才有。
+        let last = self
+            .svn
+            .commit
+            .last
+            .is_some()
+            .then(|| Rect::new(inner_x, card.y - LAST_GAP - LAST_H, inner_w, LAST_H));
         let list = Rect::new(
             title.x,
             title.bottom(),
             title.w,
-            (card.y - crate::theme::SIDEBAR_LIST_GAP - title.bottom()).max(0.0),
+            (last.map_or(card.y, |row| row.y) - crate::theme::SIDEBAR_LIST_GAP - title.bottom())
+                .max(0.0),
         );
         SvnCommitParts {
             title,
@@ -346,10 +590,11 @@ impl App {
             card,
             message,
             button_row,
+            last,
         }
     }
 
-    /// 变更列表的内容高度（逻辑像素）：三组的组标题与各文件行。
+    /// 变更列表的内容高度（逻辑像素）：三组的组标题与各行（目录行、文件行各占一行）。
     pub(crate) fn svn_commit_content_high(&self) -> f32 {
         let (conflicted, changed, unversioned) = self.svn_commit_rows();
         let groups = [conflicted, changed, unversioned];
@@ -383,12 +628,15 @@ impl App {
         match target {
             SvnCommitTarget::Pick(row) => {
                 if let Some(path) = self.svn_commit_row_at(row) {
+                    self.focus = Focus::CommitList;
+                    self.svn.commit.selected = Some(path.clone());
                     self.svn_commit_toggle(&path);
                 }
             }
             SvnCommitTarget::OpenFile(row) => {
                 if let Some(path) = self.svn_commit_row_at(row) {
-                    self.focus = Focus::Editor;
+                    self.focus = Focus::CommitList;
+                    self.svn.commit.selected = Some(path.clone());
                     self.fetch_changes(&path, crate::app::git::Target::Open);
                 }
             }
@@ -418,6 +666,19 @@ impl App {
                     });
                 }
             }
+            SvnCommitTarget::Fold(row) => {
+                if let Some(SvnCommitRow::Dir { dir, .. }) = self.svn_commit_display_row(row) {
+                    self.svn.commit.toggle_fold(&dir);
+                }
+            }
+            SvnCommitTarget::PrevConflict => {
+                self.svn_jump_conflict(false);
+            }
+            SvnCommitTarget::NextConflict => {
+                self.svn_jump_conflict(true);
+            }
+            SvnCommitTarget::UndoLast => self.svn_undo_last_ask(),
+            SvnCommitTarget::ViewLast => self.svn_view_last_commit(),
             SvnCommitTarget::Commit => self.svn_commit_submit(),
             SvnCommitTarget::Update => self.svn_update(),
             SvnCommitTarget::Cleanup => self.svn_cleanup(),
@@ -426,13 +687,147 @@ impl App {
         self.request_redraw();
     }
 
-    /// 列表第 `row` 行（按下标，冲突、更改、未纳入版本控制依次排）的文件路径。
-    pub(crate) fn svn_commit_row_at(&self, row: usize) -> Option<PathBuf> {
+    /// 变更列表第 `row` 行（按下标，冲突、更改、未纳入版本控制依次排）：目录行用它响应折叠。
+    pub(crate) fn svn_commit_display_row(&self, row: usize) -> Option<SvnCommitRow> {
         let (conflicted, changed, unversioned) = self.svn_commit_rows();
         let mut all = conflicted;
         all.extend(changed);
         all.extend(unversioned);
-        all.into_iter().nth(row).map(|r| r.path)
+        all.into_iter().nth(row)
+    }
+
+    /// 状态第 `index` 条的文件路径（文件行按状态条目的下标命中，与 git 的提交列表相同）。
+    pub(crate) fn svn_commit_row_at(&self, index: usize) -> Option<PathBuf> {
+        self.svn
+            .status
+            .as_ref()?
+            .entries
+            .get(index)
+            .map(|entry| entry.path.clone())
+    }
+
+    /// 菜单里对 SVN 提交视图文件 `index`（状态条目的下标）选中的命令：经 [`SvnCommitTarget`]
+    /// 复用文件行的处理（还原、删除先确认；见 [`crate::view::svn_commit`]）。
+    pub(in crate::app) fn run_svn_commit_file_command(
+        &mut self,
+        command: crate::app::input::context_menu::MenuCommand,
+        index: usize,
+    ) {
+        use crate::app::input::context_menu::MenuCommand;
+        let target = match command {
+            MenuCommand::SvnShowDiff => SvnCommitTarget::OpenFile(index),
+            MenuCommand::SvnRevertFile => SvnCommitTarget::Revert(index),
+            MenuCommand::SvnDeleteFile => SvnCommitTarget::Delete(index),
+            MenuCommand::SvnAddFile => SvnCommitTarget::Add(index),
+            MenuCommand::SvnResolve(accept) => SvnCommitTarget::Resolve(index, accept),
+            _ => return,
+        };
+        self.press_svn_commit(target);
+    }
+
+    /// 变更列表中各文件行：(内容坐标的纵向位置（组标题、目录、文件各占一格，逻辑像素，与
+    /// [`crate::view::svn_commit`] 的绘制一致）、状态条目的下标、路径）。收起的目录下的文件
+    /// 不在其中。
+    fn svn_commit_file_slots(&self) -> Vec<(f32, usize, PathBuf)> {
+        let (conflicted, changed, unversioned) = self.svn_commit_rows();
+        let mut slots = Vec::new();
+        let mut y = 0.0;
+        for rows in [&conflicted, &changed, &unversioned] {
+            if rows.is_empty() {
+                continue;
+            }
+            y += crate::app::svn::commit::GROUP;
+            for row in rows {
+                match row {
+                    SvnCommitRow::Dir { .. } => y += crate::app::svn::commit::ROW,
+                    SvnCommitRow::File { index, .. } => {
+                        if let Some(path) = self.svn_commit_row_at(*index) {
+                            slots.push((y, *index, path));
+                        }
+                        y += crate::app::svn::commit::ROW;
+                    }
+                }
+            }
+        }
+        slots
+    }
+
+    /// 处理改动列表中的按键：`↑` `↓` `Home` `End` 在文件行之间移动选中，空格切换选中文件的
+    /// 勾选，`Esc` 回编辑区；`⌘↓` 在 [`App::on_key_svn_commit_list`] 里打开差异。
+    pub(in crate::app) fn svn_commit_list_key(&mut self, key: &Key) {
+        let slots = self.svn_commit_file_slots();
+        if slots.is_empty() {
+            return;
+        }
+        let last = slots.len() - 1;
+        // 选中文件在文件行中的位置；没有选中或被折叠看不见时为 `None`。
+        let at = self.svn.commit.selected.as_ref().and_then(|selected| {
+            slots
+                .iter()
+                .position(|(_, _, path)| path.as_path() == selected.as_path())
+        });
+        // 没有可见的选中：`↓` 从第一个文件开始，`↑` 从最后一个文件开始。
+        let moved = match key {
+            Key::Named(NamedKey::ArrowDown) => Some(at.map_or(0, |i| (i + 1).min(last))),
+            Key::Named(NamedKey::ArrowUp) => Some(at.map_or(last, |i| i.saturating_sub(1))),
+            Key::Named(NamedKey::Home) => Some(0),
+            Key::Named(NamedKey::End) => Some(last),
+            _ => None,
+        };
+        if let Some(next) = moved {
+            let (_, _, path) = &slots[next];
+            self.svn.commit.selected = Some(path.clone());
+            self.svn_reveal_selection(next, &slots);
+        }
+        match key {
+            Key::Named(NamedKey::Space) => {
+                if let Some(i) = at {
+                    let path = slots[i].2.clone();
+                    self.svn_commit_toggle(&path);
+                }
+            }
+            Key::Named(NamedKey::Escape) if self.editor.active.is_some() => {
+                self.focus = Focus::Editor;
+            }
+            _ => {}
+        }
+        self.request_redraw();
+    }
+
+    /// 处理改动列表中的按键；`⌘↓`（Windows、Linux 的 `Ctrl+↓`）打开选中文件的差异，与点
+    /// 文件行（[`SvnCommitTarget::OpenFile`]）相同。
+    pub(in crate::app) fn on_key_svn_commit_list(&mut self, event: &KeyEvent) {
+        // 修饰键在指针状态里（键盘的 `ModifiersChanged` 先到），见 `crate::app::input::keyboard`。
+        if event.state == winit::event::ElementState::Pressed
+            && event.logical_key == Key::Named(NamedKey::ArrowDown)
+            && self.pointer.modifiers.super_key()
+        {
+            self.svn_open_selected_diff();
+            return;
+        }
+        self.svn_commit_list_key(&event.logical_key);
+    }
+
+    /// `⌘↓`：打开选中文件的差异；没有选中的文件时不动。
+    pub(in crate::app) fn svn_open_selected_diff(&mut self) {
+        if let Some(path) = self.svn.commit.selected.clone() {
+            self.fetch_changes(&path, crate::app::git::Target::Open);
+        }
+        self.request_redraw();
+    }
+
+    /// 让文件行 `next`（[`App::svn_commit_file_slots`] 的下标）进入可视区域：选中的行在视口
+    /// 上方时滚到它的上一行，在下方时滚到视口内，与 git 的改动列表同一取舍。
+    fn svn_reveal_selection(&mut self, next: usize, slots: &[(f32, usize, PathBuf)]) {
+        let (y, ..) = slots[next];
+        let parts = self.svn_commit_parts();
+        let max = (self.svn_commit_content_high() - parts.list.h).max(0.0);
+        if y < self.svn.commit.scroll {
+            self.svn.commit.scroll = (y - crate::app::svn::commit::ROW).max(0.0);
+        } else if y + crate::app::svn::commit::ROW > self.svn.commit.scroll + parts.list.h {
+            self.svn.commit.scroll =
+                (y + crate::app::svn::commit::ROW - parts.list.h).min(max);
+        }
     }
 
     /// SVN 提交信息里的按键：⌘↩ 提交、↩ 换行、`Esc` 回编辑器，其余交给输入框的通用处理。

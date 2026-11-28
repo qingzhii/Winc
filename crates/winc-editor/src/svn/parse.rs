@@ -257,6 +257,67 @@ pub(super) fn message(xml: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 正在读的 `Index:` 一节：路径、增删行数、是否二进制、是否在属性一节。
+struct Section {
+    path: PathBuf,
+    added: usize,
+    removed: usize,
+    binary: bool,
+    property: bool,
+}
+
+/// 解析 `svn diff -c <revision> --internal-diff` 的输出：改动的各文件及其增删行数，按输出的
+/// 顺序；路径相对 diff 的目标（工作副本根），按 `root` 换成绝对路径；二进制文件为 `None`。
+///
+/// 输出按 `Index: <路径>` 分节。一节里 `@@` 块内的 `+`/`-` 行是增删（块外只有 `---`/`+++`
+/// 这样的文件头，内容行都带一个前缀字符，不会被认成新的一节）；`Property changes on:` 一节
+/// 是属性变化（块头是 `##`），不计内容行；写着 `Cannot display: file marked as a binary
+/// type.` 的一节是二进制。没有块的文本文件（加进来的空文件、只改属性的文件）按 0 增 0 删算。
+pub(super) fn diffstat(output: &[u8], root: &Path) -> Vec<(PathBuf, Option<(usize, usize)>)> {
+    let text = String::from_utf8_lossy(output);
+    let mut stats = Vec::new();
+    let mut section: Option<Section> = None;
+    let mut in_hunk = false;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("Index: ") {
+            if let Some(section) = section.take() {
+                let lines = (!section.binary).then_some((section.added, section.removed));
+                stats.push((section.path, lines));
+            }
+            in_hunk = false;
+            section = Some(Section {
+                path: root.join(relative(path)),
+                added: 0,
+                removed: 0,
+                binary: false,
+                property: false,
+            });
+            continue;
+        }
+        let Some(section) = section.as_mut() else {
+            continue;
+        };
+        if line.starts_with("Cannot display") {
+            section.binary = true;
+        } else if line.starts_with("Property changes on:") {
+            section.property = true;
+        } else if !section.property && line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && !section.property {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                section.added += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                section.removed += 1;
+            }
+        }
+    }
+    if let Some(section) = section.take() {
+        let lines = (!section.binary).then_some((section.added, section.removed));
+        stats.push((section.path, lines));
+    }
+    stats
+}
+
 /// 解析 `svn annotate --xml` 的输出。
 ///
 /// 输出里每行有修订版本号、作者和日期；说明没有，由 [`super::Svn::blame`] 批量补齐。

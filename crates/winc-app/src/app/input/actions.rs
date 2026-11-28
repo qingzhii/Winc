@@ -512,6 +512,8 @@ impl App {
                     self.jump_difference(forward);
                 } else if self.jump_conflict(forward) {
                     // 有合并冲突的文件里先在冲突之间跳。
+                } else if self.svn_jump_conflict(forward) {
+                    // SVN 的冲突文件里同样在冲突标记之间跳（见 `crate::app::svn::merge`）。
                 } else if !self.jump_change(forward) {
                     return false;
                 }

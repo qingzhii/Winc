@@ -604,6 +604,9 @@ impl App {
                 || self.commit_refreshing()
                 || self.git.commit.generating.running())
                 && self.commit_shown())
+            // SVN 的提交与更新、清理运行中：「更新」按钮的加载圆弧在转（见
+            // `crate::view::svn_commit`）。
+            || (self.svn_running() && self.svn_commit_shown())
     }
 }
 

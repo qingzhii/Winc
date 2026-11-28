@@ -75,6 +75,9 @@ pub struct SvnStatus {
     pub truncated: bool,
 }
 
+/// 增删统计里的一个文件：路径与（加了几行，删了几行）；二进制文件为 `None`。
+pub type DiffCount = (PathBuf, Option<(usize, usize)>);
+
 impl SvnStatus {
     /// 文件树使用的各路径状态：文件本身加上中间各级目录，目录取其中最显眼的变化。
     ///
@@ -381,6 +384,32 @@ impl Svn {
         Ok(parse::log_files(&output.stdout, root, url, repository))
     }
 
+    /// 修订版本 `revision`（`120` 这样不带 `r` 前缀的编号）改动的各文件及其增删行数，按 diff
+    /// 输出的顺序；二进制文件为 `None`（git 的 [`crate::git::CommitFile::lines`] 同款语义）。
+    ///
+    /// `svn diff -c <revision> --internal-diff` 对整个工作副本树一次取齐，不逐个文件往返；
+    /// 输出的解析见 [`parse::diffstat`]。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Svn::status`]。
+    pub fn diffstat(
+        &self,
+        root: &Path,
+        revision: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<DiffCount>, String> {
+        let mut command = self.command(root);
+        command.args(["diff", "-c", "--internal-diff", "--"]);
+        command.arg(revision);
+        let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
+            .map_err(|e| failure(e, t!("svn-run-failed")))?;
+        if !output.status.success() {
+            return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
+        }
+        Ok(parse::diffstat(&output.stdout, root))
+    }
+
     /// 逐行追溯：每一行最后一次由哪个修订版本改动。
     ///
     /// `contents` 是编辑器中的当前内容（含未保存的修改），与 [`crate::git::Git::blame`] 相同的
@@ -508,6 +537,41 @@ impl Svn {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(parse::committed_revision(&output.stdout))
+    }
+
+    /// 撤销修订版本 `revision` 的提交（反向合并到工作副本：`svn merge -c -<revision> .`），
+    /// 流式地把输出交给 `watch`，与 [`Svn::commit`] 相同的形态。
+    ///
+    /// 反向合并的改动留在工作副本里，由用户检查后本地提交；合并出冲突时 `svn` 退出码非零，
+    /// 错误里列出冲突的文件。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Svn::update`]。
+    pub fn undo_commit(
+        &self,
+        root: &Path,
+        revision: &str,
+        cancel: &Cancel,
+        watch: Option<Watch>,
+    ) -> Result<(), String> {
+        let mut command = self.command(root);
+        command.args(["merge", "-c"]);
+        command.arg(format!("-{revision}"));
+        command.args(["--depth", "infinity", "--"]);
+        command.arg(".");
+        let output = self.run_recorded(
+            &["merge"],
+            &mut command,
+            NETWORK_TIMEOUT,
+            cancel,
+            watch,
+            t!("svn-run-failed"),
+        )?;
+        if !output.status.success() {
+            return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
+        }
+        Ok(())
     }
 
     /// 把未纳入版本控制的文件加入版本管理（`svn add --force`），目录含其中的全部文件。

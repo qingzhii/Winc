@@ -1124,7 +1124,8 @@ impl App {
         let view = self.log_document(id).and_then(|d| d.log.as_deref());
         let rewritten = view.is_some_and(|v| v.query.rewrites_parents());
         let sender = self.git.log.results.0.clone();
-        // SVN 的详情：完整说明和改动的文件各取一次；改动的文件没有逐行统计。
+        // SVN 的详情：完整说明和改动的文件各取一次，再对整个修订版本取一次增删统计填进各
+        // 个文件（一次往返，不逐个文件）；结果随详情缓存，同一提交不重复计算。
         if self.log_is_svn(&root)
             && let Some(status) = self.svn.status.clone()
             && let (Some(url), Some(repository)) = (status.url, status.repository)
@@ -1134,6 +1135,20 @@ impl App {
                 let (message, files) = match tool {
                     Ok(svn) => {
                         let files = svn.commit_files(&root, &url, &repository, &oid, &cancel);
+                        let files = match (files, svn.diffstat(&root, &oid, &cancel)) {
+                            (Ok(mut files), Ok(stats)) => {
+                                let counts: HashMap<&Path, Option<(usize, usize)>> = stats
+                                    .iter()
+                                    .map(|(path, lines)| (path.as_path(), *lines))
+                                    .collect();
+                                for file in &mut files {
+                                    file.lines = counts.get(file.path.as_path()).copied().flatten();
+                                }
+                                Ok(files)
+                            }
+                            // 统计取不到（网络断、`svn` 太旧）时文件列表照常显示，只是没有行数。
+                            (files, _) => files,
+                        };
                         (svn.commit_message(&root, &oid, &cancel), files)
                     }
                     Err(e) => (None, Err(e)),

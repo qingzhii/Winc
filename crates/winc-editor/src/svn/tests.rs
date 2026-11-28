@@ -200,6 +200,66 @@ fn log_files_strip_url_prefix() {
     );
 }
 
+/// `svn diff -c --internal-diff` 的解析：文本文件数 `@@` 块里的 `+`/`-` 行，二进制为 `None`，
+/// 属性一节与 `---`/`+++` 文件头、被删的块外内容不计。
+#[test]
+fn diffstat_counts_added_and_removed_lines() {
+    let diff = "\
+Index: src/main.rs
+===================================================================
+--- src/main.rs\t(revision 119)
++++ src/main.rs\t(revision 120)
+@@ -1,4 +1,5 @@
+ line 1
++added line
+ context
+-old line
++new line
+@@ -20,2 +21,1 @@
+-gone
+ kept
+Index: data.bin
+===================================================================
+Cannot display: file marked as a binary type.
+svn:mime-type = application/octet-stream
+Index: empty.txt
+===================================================================
+--- empty.txt\t(revision 0)
++++ empty.txt\t(revision 120)
+Index: props.rs
+===================================================================
+Property changes on: props.rs
+___________________________________________________________________
+Deleted: svn:mergeinfo
+## -1,1 +0,0 ##
+-/branches/other:1-100
+Index: deleted.rs
+===================================================================
+--- deleted.rs\t(revision 119)
++++ deleted.rs\t(nonexistent)
+@@ -1,2 +0,0 @@
+-line one
+-line two
+";
+    let root = PathBuf::from("C:/wc");
+    let stats = parse::diffstat(diff.as_bytes(), &root);
+    let shown: Vec<(String, Option<(usize, usize)>)> = stats
+        .iter()
+        .map(|(path, lines)| (path.to_string_lossy().replace('\\', "/"), *lines))
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("C:/wc/src/main.rs".to_owned(), Some((2, 2))),
+            ("C:/wc/data.bin".to_owned(), None),
+            // 加进来的空文件、只改属性的文件：没有块，按 0 增 0 删算。
+            ("C:/wc/empty.txt".to_owned(), Some((0, 0))),
+            ("C:/wc/props.rs".to_owned(), Some((0, 0))),
+            ("C:/wc/deleted.rs".to_owned(), Some((0, 2))),
+        ]
+    );
+}
+
 /// 追溯的解析：各行的修订版本、未提交的行（修订版本 0）排最前。
 #[test]
 fn blame_lines_and_commits() {

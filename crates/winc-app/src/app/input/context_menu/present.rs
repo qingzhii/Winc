@@ -3,6 +3,8 @@
 use winc_editor::git::Ref;
 use winc_i18n::t;
 
+use crate::app::svn::commit::SvnCommitTarget;
+
 use super::*;
 
 /// 菜单中一项需要的数据，由 `Prepared` 持有，弹出菜单时借给系统菜单。
@@ -143,6 +145,8 @@ impl App {
             MenuTarget::HistoryCommit(oid)
         } else if let Some(path) = self.commit_context_target(x, y) {
             MenuTarget::CommitFile(path)
+        } else if let Some(index) = self.svn_commit_context_target(x, y) {
+            MenuTarget::SvnCommitFile(index)
         } else if self.in_commit_overflow(x, y) {
             // 改动行伸出侧栏的一段遮挡下方；其中的按钮没有菜单，右键点击不传给下方。
             return;
@@ -175,6 +179,26 @@ impl App {
         };
 
         self.open_context_menu(target, (x, y));
+    }
+
+    /// 右键点在 SVN 提交视图的一个文件行上：选中它（焦点给列表），返回状态条目的下标。
+    fn svn_commit_context_target(&mut self, x: f32, y: f32) -> Option<usize> {
+        if !self.svn_commit_shown() {
+            return None;
+        }
+        let index = match hit(&self.hits.svn_commit, x, y)? {
+            SvnCommitTarget::OpenFile(i)
+            | SvnCommitTarget::Pick(i)
+            | SvnCommitTarget::Revert(i)
+            | SvnCommitTarget::Delete(i)
+            | SvnCommitTarget::Add(i)
+            | SvnCommitTarget::Resolve(i, _) => i,
+            _ => return None,
+        };
+        self.svn.status.as_ref()?.entries.get(index)?;
+        self.focus = Focus::CommitList;
+        self.svn.commit.selected = self.svn_commit_row_at(index);
+        Some(index)
     }
 
     /// 右键点在搜索面板的一个结果行上（含写全名时伸出侧栏的一段）：选中这一行，焦点给结果
@@ -769,6 +793,35 @@ impl App {
                     menu.splice(at..at, stage);
                 }
                 menu
+            }
+            // SVN 提交视图：菜单项按该文件的变化过滤（冲突三项解决、未跟踪加入、其余还原、
+            // 标记删除）；命令经 `press_svn_commit` 复用文件行的处理。
+            MenuTarget::SvnCommitFile(index) => {
+                let change = self
+                    .svn
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.entries.get(*index))
+                    .and_then(|e| e.unstaged);
+                use MenuCommand::SvnResolve;
+                use winc_editor::git::Change;
+                match change {
+                    Some(Change::Conflicted) => vec![
+                        MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                        MenuEntry::Separator,
+                        MenuEntry::Item(SvnResolve("mine-conflict"), true),
+                        MenuEntry::Item(SvnResolve("theirs-conflict"), true),
+                        MenuEntry::Item(SvnResolve("working"), true),
+                    ],
+                    Some(Change::Untracked) => vec![MenuEntry::Item(MenuCommand::SvnAddFile, true)],
+                    Some(_) => vec![
+                        MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                        MenuEntry::Separator,
+                        MenuEntry::Item(MenuCommand::SvnRevertFile, true),
+                        MenuEntry::Item(MenuCommand::SvnDeleteFile, true),
+                    ],
+                    None => vec![],
+                }
             }
             MenuTarget::SearchResult(path, m) => {
                 let g = &self.panels.global;
