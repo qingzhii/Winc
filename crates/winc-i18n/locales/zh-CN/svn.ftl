@@ -43,4 +43,4 @@ svn-resolve-mine = 留我
 svn-resolve-theirs = 留TA
 svn-resolve-working = 已解决
 svn-resolved = 冲突已解决
-svn-commit-placeholder = 填写提交说明
+svn-commit-placeholder = 填写提交说明…（{ $key } 提交）

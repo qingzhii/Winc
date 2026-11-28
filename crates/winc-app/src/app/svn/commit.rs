@@ -23,8 +23,6 @@ pub(crate) const TITLE: f32 = 32.0;
 pub(crate) const ROW: f32 = 24.0;
 /// 一组标题行的行高（逻辑像素）。
 pub(crate) const GROUP: f32 = 26.0;
-/// 提交条的最低高度（逻辑像素）；信息框随行数长高时更高。
-pub(crate) const FOOTER: f32 = 40.0;
 /// 提交信息框里一行文字的高度（逻辑像素）。
 pub(crate) const MESSAGE_ROW: f32 = MESSAGE_LINE;
 /// 提交信息框最多显示的行数（行，取自调参）：更高的信息在框内滚动。
@@ -294,16 +292,19 @@ impl App {
         let panel = Rect::new(s.x, TOP_BAR_END, s.w, (s.bottom() - TOP_BAR_END).max(0.0));
         let header = Rect::new(panel.x, panel.y, panel.w, SIDEBAR_HEADER);
         let title = Rect::new(header.x, header.bottom(), header.w, TITLE);
-        let lines = self
+        // 信息区的高度按上一帧折好的行数（[`crate::view::fields::wrap_area_field`] 写入
+        // `view.rows`）计算：文字变化后下一帧生效，与 git 的提交卡片相同。
+        let rows = self
             .svn
             .commit
             .message
-            .text()
-            .lines()
-            .count()
+            .view
+            .rows
+            .len()
             .clamp(1, MESSAGE_MAX_ROWS) as f32;
-        let field_h = MESSAGE_ROW * lines;
-        let footer_h = (field_h + 16.0).max(FOOTER);
+        let field_h = MESSAGE_ROW * rows;
+        // 卡片：信息区上方留 8，下面是提交按钮的一行（36），底部再留 8。
+        let footer_h = field_h + 8.0 + 36.0 + 8.0;
         let footer = Rect::new(panel.x, panel.bottom() - footer_h, panel.w, footer_h);
         let list = Rect::new(
             panel.x,
