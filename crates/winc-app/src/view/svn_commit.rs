@@ -190,15 +190,18 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
     if let Some(revision) = app.svn_commit_revision_text() {
         ui_text(frame, app, x, rect, &revision, p.text_dim, rect);
     }
-    // 右端的两个文字按钮：更新、清理；操作进行中（提交、更新或清理）时「更新」淡显，前面
-    // 画转动的加载圆弧——git 标题行的刷新图标同一做法，转速统一（`icons::spin_turn`）。
-    let running = app.svn_running();
+    // 右端的两个文字按钮：更新、清理。转圈画在真正在跑的那个操作的按钮上（更新或清理），
+    // 提交的进行中状态在按钮行的文案里——不把别的操作的圆弧画在「更新」上，否则看起来
+    // 像点了提交或清理却触发了更新。
+    let updating = app.svn.operating_update == Some(true);
+    let cleaning = app.svn.operating_update == Some(false);
     let mut right = rect.right() - LEAD;
     for (key, target) in [
         (t!("svn-cleanup").to_owned(), SvnCommitTarget::Cleanup),
         (t!("svn-update").to_owned(), SvnCommitTarget::Update),
     ] {
-        let spinning = running && target == SvnCommitTarget::Update;
+        let spinning = (updating && target == SvnCommitTarget::Update)
+            || (cleaning && target == SvnCommitTarget::Cleanup);
         let icon = spinning.then_some(SPIN_ICON);
         let w = frame.measure(FontKind::Ui, size, &key) + 12.0 + icon.unwrap_or(0.0);
         let button = Rect::new(right - w, rect.y + (rect.h - 26.0) / 2.0, w, 26.0);

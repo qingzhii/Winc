@@ -369,13 +369,15 @@ impl App {
         self.spawn_svn(UserEvent::SvnOperation, move |tool| {
             let cancel = winc_editor::format::Cancel::default();
             let outcome = match tool {
-                // 未纳入版本控制的文件先加入，失败时中止；再提交勾选的全部文件。
-                Ok(svn) => match svn.add(&root, &unversioned, &cancel) {
+                // 有未纳入版本控制的勾选文件时先加入(空列表的 `svn add` 不带路径会直接
+                // 报错,把提交整个挡住),失败时中止;再提交勾选的全部文件。
+                Ok(svn) if !unversioned.is_empty() => match svn.add(&root, &unversioned, &cancel) {
                     Ok(()) => {
                         Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None))
                     }
                     Err(e) => Operation::Committed(Err(e)),
                 },
+                Ok(svn) => Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None)),
                 Err(e) => Operation::Committed(Err(e)),
             };
             let _ = sender.send(outcome);

@@ -60,3 +60,4 @@ svn-commit-placeholder = Enter a commit message… ({ $key } to commit)
 
 svn-output-title = SVN Output
 svn-output-empty = No SVN operations have run yet
+svn-cleaning = Cleaning up…

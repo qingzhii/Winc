@@ -132,6 +132,9 @@ pub(crate) struct SvnState {
     operations: (Sender<Operation>, Receiver<Operation>),
     /// 正在运行的操作（更新、清理、提交和文件操作）：同一时刻最多一个。
     pub(crate) operating: bool,
+    /// 正在运行的仓库操作是哪一种：`Some(true)` 是更新、`Some(false)` 是清理；提交不在其中
+    /// （它由 `commit.running` 单独标记）。没有操作运行时为 `None`。
+    pub(crate) operating_update: Option<bool>,
     /// 提交视图：勾选、提交信息。
     pub commit: commit::SvnCommitState,
     /// 冲突标记的识别与跳转（[`merge`]）。
@@ -165,6 +168,7 @@ impl Default for SvnState {
             receiver,
             operations: channel(),
             operating: false,
+            operating_update: None,
             commit: Default::default(),
             merge: Default::default(),
             output_shown: 0,
@@ -212,6 +216,7 @@ impl App {
             return;
         };
         self.svn.operating = true;
+        self.svn.operating_update = Some(update);
         let sender = self.svn.operations.0.clone();
         self.spawn_svn(UserEvent::SvnOperation, move |tool| {
             let cancel = Cancel::default();
@@ -237,6 +242,7 @@ impl App {
     pub(super) fn poll_svn_operation(&mut self) {
         while let Ok(operation) = self.svn.operations.1.try_recv() {
             self.svn.operating = false;
+            self.svn.operating_update = None;
             match operation {
                 Operation::Updated(result) => match result {
                     Ok(revision) => {
@@ -495,8 +501,10 @@ impl App {
     pub(crate) fn svn_progress_text(&self) -> Option<String> {
         if self.svn.commit.running {
             Some(t!("svn-committing").to_owned())
-        } else if self.svn_running() {
+        } else if self.svn.operating_update == Some(true) {
             Some(t!("svn-updating").to_owned())
+        } else if self.svn.operating_update == Some(false) {
+            Some(t!("svn-cleaning").to_owned())
         } else {
             None
         }

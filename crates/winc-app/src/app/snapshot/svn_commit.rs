@@ -382,17 +382,27 @@ fn running_operations_show_progress() {
     );
     assert!(app.animating());
 
-    // 更新、清理运行中（提交已结束）：显示「正在更新…」。
+    // 更新运行中（提交已结束）：显示「正在更新…」。
     app.svn.commit.running = false;
     app.svn.operating = true;
+    app.svn.operating_update = Some(true);
     assert_eq!(
         app.svn_progress_text().as_deref(),
         Some(t!("svn-updating").as_ref())
     );
     assert!(app.animating());
 
+    // 清理运行中：显示「正在清理…」——三种操作各说各的，不把更新和清理混成一个文案。
+    app.svn.operating_update = Some(false);
+    assert_eq!(
+        app.svn_progress_text().as_deref(),
+        Some(t!("svn-cleaning").as_ref())
+    );
+    assert!(app.animating());
+
     // 结束：文案清除，帧调度停止。
     app.svn.operating = false;
+    app.svn.operating_update = None;
     assert_eq!(app.svn_progress_text(), None);
     assert!(!app.animating());
     let _ = std::fs::remove_dir_all(&dir);
