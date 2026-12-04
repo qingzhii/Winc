@@ -270,11 +270,12 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .0;
     right_click(&mut app, (conflicted.x + 20.0, conflicted.y + conflicted.h / 2.0));
     let commands = menu_commands(&app);
-    assert_eq!(commands.len(), 4, "冲突行应有一项差异和三项解决");
+    assert_eq!(commands.len(), 5, "冲突行应有一项差异、一项注解和三项解决");
     assert_eq!(commands[0].0, MenuCommand::SvnShowDiff);
-    assert_eq!(commands[1].0, MenuCommand::SvnResolve("mine-conflict"));
-    assert_eq!(commands[2].0, MenuCommand::SvnResolve("theirs-conflict"));
-    assert_eq!(commands[3].0, MenuCommand::SvnResolve("working"));
+    assert_eq!(commands[1].0, MenuCommand::SvnAnnotate);
+    assert_eq!(commands[2].0, MenuCommand::SvnResolve("mine-conflict"));
+    assert_eq!(commands[3].0, MenuCommand::SvnResolve("theirs-conflict"));
+    assert_eq!(commands[4].0, MenuCommand::SvnResolve("working"));
     // 「留我」复用文件行的处理：就地发起解决（测试中后台任务就地执行，不 panic 即通过）。
     app.run_menu_command(MenuCommand::SvnResolve("mine-conflict"));
 
@@ -301,10 +302,11 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .0;
     right_click(&mut app, (changed.x + 20.0, changed.y + changed.h / 2.0));
     let commands = menu_commands(&app);
-    assert_eq!(commands.len(), 3, "已跟踪的文件应有差异、还原、标记删除");
+    assert_eq!(commands.len(), 4, "已跟踪的文件应有差异、注解、还原、标记删除");
     assert_eq!(commands[0].0, MenuCommand::SvnShowDiff);
-    assert_eq!(commands[1].0, MenuCommand::SvnRevertFile);
-    assert_eq!(commands[2].0, MenuCommand::SvnDeleteFile);
+    assert_eq!(commands[1].0, MenuCommand::SvnAnnotate);
+    assert_eq!(commands[2].0, MenuCommand::SvnRevertFile);
+    assert_eq!(commands[3].0, MenuCommand::SvnDeleteFile);
     // 「还原修改」复用文件行的处理：弹出确认框，确认后发起。
     app.run_menu_command(MenuCommand::SvnRevertFile);
     let _ = std::fs::remove_dir_all(&dir);

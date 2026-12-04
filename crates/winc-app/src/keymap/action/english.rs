@@ -234,6 +234,7 @@ impl Action {
             ToggleDiffLayout => "Toggle Inline Diff",
             SvnUpdate => "SVN: Update Working Copy",
             SvnCleanup => "SVN: Clean Up Working Copy",
+            SvnAnnotate => "SVN: Show Annotate",
             GitShowChanges => "Git: Open Changes",
             GitShowAllChanges => "Git: Show Uncommitted Changes",
             GitToggleCombinedDiff => "Git: Toggle Combined Diff View",

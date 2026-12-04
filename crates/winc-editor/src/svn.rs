@@ -657,6 +657,22 @@ impl Svn {
         Ok(())
     }
 
+    /// 逐行注解（Annotate）的全文：工作副本在磁盘上的当前内容，每行前缀
+    /// `r<修订版本> <作者> <日期> |`，列宽按本文件的实际数据取齐；未提交的行修订版本记
+    /// 作 `-`。与 `TortoiseSVN` 的 `Annotate` 同一形态。
+    ///
+    /// 注解基于磁盘上的内容：编辑器未保存的修改不在其中（那部分由编辑器行号栏的追溯显示）。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Svn::blame`]；磁盘文件读不到时返回已本地化的原因。
+    pub fn annotate(&self, root: &Path, path: &Path, cancel: &Cancel) -> Result<String, String> {
+        let disk = winc_backend::fs::read(path)
+            .map_err(|e| t!("svn-annotate-unreadable", error = e.to_string()))?;
+        let blame = self.blame(root, path, &disk, cancel)?;
+        Ok(annotate_text(&String::from_utf8_lossy(&disk), &blame))
+    }
+
     /// 清理工作副本（`svn cleanup`）：清掉残留的锁和过时的临时文件。
     ///
     /// # Errors
@@ -772,6 +788,53 @@ fn map_blame_lines(blame: &mut Blame, disk: &str, contents: &str) {
     }
     blame.lines = mapped;
 }
+
+/// 由磁盘内容与追溯结果拼出逐行注解的全文。
+///
+/// 每行前缀 `r<修订版本> <作者> <日期> |`：修订版本右对齐取最长者的宽度，作者左对齐截到
+/// [`ANNOTATE_AUTHOR`]，日期取本地写法的前 10 位（年月日）；未提交的行修订版本记作 `-`。
+/// 追溯的行数与内容的行数不一致时（不该发生）原样返回内容，宁可比错行少标。
+fn annotate_text(disk: &str, blame: &Blame) -> String {
+    let lines: Vec<&str> = disk.lines().collect();
+    if lines.len() != blame.lines.len() {
+        return disk.to_owned();
+    }
+    let rev_w = blame
+        .commits
+        .iter()
+        .map(|commit| commit.oid.len() + 1)
+        .max()
+        .unwrap_or(1)
+        .clamp(2, 8);
+    let author_w = blame
+        .commits
+        .iter()
+        .map(|commit| commit.author.chars().count())
+        .max()
+        .unwrap_or(1)
+        .clamp(1, ANNOTATE_AUTHOR);
+    let mut out = String::with_capacity(disk.len() + lines.len() * (rev_w + ANNOTATE_AUTHOR + 16));
+    for (line, &commit) in lines.iter().zip(&blame.lines) {
+        let commit = &blame.commits[commit as usize];
+        let rev = if commit.uncommitted {
+            "-".to_owned()
+        } else {
+            format!("r{}", commit.oid)
+        };
+        let date = time::local_text(commit.time, commit.offset)
+            .get(..10)
+            .unwrap_or("")
+            .to_owned();
+        let author = commit.author.chars().take(ANNOTATE_AUTHOR).collect::<String>();
+        out.push_str(&format!(
+            "{rev:>rev_w$} {author:<author_w$} {date} | {line}\n",
+        ));
+    }
+    out
+}
+
+/// 注解里作者列的最大宽度（字符，取自调参）：更长的名字截断，注解列不至于过宽。
+const ANNOTATE_AUTHOR: usize = 14;
 
 /// 相对仓库根目录的路径写法（`/` 分隔的字节串）：`svn` 命令行的参数。
 ///

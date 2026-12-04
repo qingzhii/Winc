@@ -61,3 +61,6 @@ svn-commit-placeholder = 填写提交说明…（{ $key } 提交）
 svn-output-title = SVN 输出
 svn-output-empty = 尚未运行任何 SVN 操作
 svn-cleaning = 正在清理…
+svn-annotate = 查看 Annotate
+svn-annotate-unreadable = 无法读取文件:{ $error }
+svn-file-outside-working-copy = 文件不在 SVN 工作副本中

@@ -494,6 +494,7 @@ impl App {
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
             UserEvent::SvnStatus => self.poll_svn(),
             UserEvent::SvnOperation => self.poll_svn_operation(),
+            UserEvent::SvnAnnotateDone => self.svn_take_annotate(),
             UserEvent::SvnRevert(paths) => {
                 self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.revert(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Reverted(Ok(())),

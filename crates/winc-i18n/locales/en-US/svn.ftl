@@ -61,3 +61,6 @@ svn-commit-placeholder = Enter a commit message… ({ $key } to commit)
 svn-output-title = SVN Output
 svn-output-empty = No SVN operations have run yet
 svn-cleaning = Cleaning up…
+svn-annotate = Show Annotate
+svn-annotate-unreadable = Could not read the file: { $error }
+svn-file-outside-working-copy = File is not in an SVN working copy

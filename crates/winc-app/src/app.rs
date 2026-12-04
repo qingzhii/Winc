@@ -268,6 +268,8 @@ pub enum UserEvent {
     SvnRevert(Vec<PathBuf>),
     /// 确认框中确认标记删除 SVN 文件。
     SvnDelete(Vec<PathBuf>),
+    /// 后台的 SVN 逐行注解（Annotate）已生成，待打开只读视图。
+    SvnAnnotateDone,
     /// 确认框中确认撤销 SVN 的上一次提交（反向合并到工作副本）。
     SvnUndoLast,
     /// 后台已取得某个文件在 Git 中的版本，可以打开差异。

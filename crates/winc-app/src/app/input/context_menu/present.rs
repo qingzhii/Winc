@@ -808,6 +808,7 @@ impl App {
                 match change {
                     Some(Change::Conflicted) => vec![
                         MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                        MenuEntry::Item(MenuCommand::SvnAnnotate, true),
                         MenuEntry::Separator,
                         MenuEntry::Item(SvnResolve("mine-conflict"), true),
                         MenuEntry::Item(SvnResolve("theirs-conflict"), true),
@@ -816,6 +817,7 @@ impl App {
                     Some(Change::Untracked) => vec![MenuEntry::Item(MenuCommand::SvnAddFile, true)],
                     Some(_) => vec![
                         MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                        MenuEntry::Item(MenuCommand::SvnAnnotate, true),
                         MenuEntry::Separator,
                         MenuEntry::Item(MenuCommand::SvnRevertFile, true),
                         MenuEntry::Item(MenuCommand::SvnDeleteFile, true),

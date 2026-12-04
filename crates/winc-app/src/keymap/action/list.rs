@@ -234,6 +234,7 @@ pub const ACTIONS: &[Action] = {
         ShowCommit,
         SvnUpdate,
         SvnCleanup,
+        SvnAnnotate,
         GitShowChanges,
         GitShowAllChanges,
         GitToggleCombinedDiff,

@@ -522,6 +522,29 @@ impl Editor {
         index
     }
 
+    /// 打开（或切换到）标题为 `title` 的只读文本文档（如逐行注解的全文），内容为 `text`。
+    ///
+    /// 已有同题、同样没有路径的文档时切换过去（内容不更新），返回（标签序号，是否新开）。
+    /// 带标题的文档自身就是只读的（见 [`Document::readonly_reason`]）。
+    pub fn show_text_view(&mut self, title: &str, text: &str) -> (usize, bool) {
+        if let Some(index) = self.documents.iter().position(|d| {
+            d.path.is_none()
+                && d.log.is_none()
+                && d.diff.is_none()
+                && d.title.as_deref() == Some(title)
+        }) {
+            let index = self.bring(index);
+            self.active = Some(index);
+            return (index, false);
+        }
+        let id = self.allocate_id();
+        let mut document = Document::from_text(id, text);
+        document.title = Some(title.to_owned());
+        let index = self.insert_tab(document);
+        self.active = Some(index);
+        (index, true)
+    }
+
     /// 把新文档作为前台窗格的最后一个标签，沿用窗口的只读状态，返回它的标签序号（从 0 起）。
     fn insert_tab(&mut self, mut document: Document) -> usize {
         document.set_all_locked(self.all_locked);
