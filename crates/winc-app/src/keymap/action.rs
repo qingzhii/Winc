@@ -301,8 +301,6 @@ pub enum Action {
     SvnUpdate,
     /// 清理 SVN 工作副本（`svn cleanup`）。
     SvnCleanup,
-    /// 查看当前文件的逐行注解（SVN 的 Annotate）。
-    SvnAnnotate,
     /// 打开当前文件的差异（Git 或 SVN，按文件所在的工作副本决定）。
     GitShowChanges,
     /// 打开「未提交的更改」标签：所有未提交的更改按文件依次排在一个标签里。
@@ -720,7 +718,6 @@ impl Action {
             ToggleDiffLayout => t!("cmd-toggle-diff-layout"),
             SvnUpdate => t!("cmd-svn-update"),
             SvnCleanup => t!("cmd-svn-cleanup"),
-            SvnAnnotate => t!("cmd-svn-annotate"),
             GitShowChanges => t!("cmd-git-show-changes"),
             GitShowAllChanges => t!("cmd-git-show-all-changes"),
             GitToggleCombinedDiff => t!("cmd-git-toggle-combined-diff"),
@@ -1003,7 +1000,6 @@ impl Action {
             | ToggleDiffLayout
             | SvnUpdate
             | SvnCleanup
-            | SvnAnnotate
             | GitShowChanges
             | GitShowAllChanges
             | GitToggleCombinedDiff
@@ -1258,7 +1254,7 @@ impl Action {
             | Action::GitBlame
             | Action::ShowCommit
             | Action::GitRevertChange => Some(Module::Git),
-            Action::SvnUpdate | Action::SvnCleanup | Action::SvnAnnotate => Some(Module::Svn),
+            Action::SvnUpdate | Action::SvnCleanup => Some(Module::Svn),
             Action::ToggleTerminal
             | Action::ToggleTerminalPanel
             | Action::RunConfiguration

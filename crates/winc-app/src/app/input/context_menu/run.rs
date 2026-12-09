@@ -650,7 +650,6 @@ impl App {
             return;
         }
         match command {
-            MenuCommand::SvnAnnotateActive => self.svn_annotate_active(),
             MenuCommand::ToggleBlame => self.toggle_blame(),
             MenuCommand::GitAction(action) => {
                 self.run_action(action);

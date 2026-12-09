@@ -382,4 +382,3 @@ cmd-group-edit = Edit
 cmd-group-find = Find
 cmd-group-tree = File Tree
 cmd-group-view = View
-cmd-svn-annotate = SVN: Show Annotate

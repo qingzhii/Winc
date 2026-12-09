@@ -535,7 +535,6 @@ impl App {
             }
             SvnUpdate => self.svn_update(),
             SvnCleanup => self.svn_cleanup(),
-            SvnAnnotate => self.svn_annotate_active(),
             GitShowChanges => self.git_show_changes(),
             GitShowAllChanges => self.open_combined(None),
             GitToggleCombinedDiff => self.toggle_combined_diff(),

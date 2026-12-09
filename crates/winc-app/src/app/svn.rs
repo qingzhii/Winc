@@ -91,9 +91,6 @@ pub(crate) enum Operation {
 /// 后台深层查找的结果：（查找的目录，找到的工作副本）。
 type ScannedRepositories = (PathBuf, Vec<PathBuf>);
 
-/// 后台注解的结果：（请求时的文件路径，注解全文或原因）。
-type Annotated = (PathBuf, Result<String, String>);
-
 /// SVN 模块的状态。
 pub(crate) struct SvnState {
     /// 当前工作副本的根目录；模块关闭或目录中没有工作副本时为 `None`。
@@ -138,8 +135,6 @@ pub(crate) struct SvnState {
     /// 正在运行的仓库操作是哪一种：`Some(true)` 是更新、`Some(false)` 是清理；提交不在其中
     /// （它由 `commit.running` 单独标记）。没有操作运行时为 `None`。
     pub(crate) operating_update: Option<bool>,
-    /// 后台注解的结果：请求时的（文件路径，注解全文或原因）。只收最后一次。
-    annotated: Arc<Mutex<Option<Annotated>>>,
     /// 提交视图：勾选、提交信息。
     pub commit: commit::SvnCommitState,
     /// 冲突标记的识别与跳转（[`merge`]）。
@@ -174,7 +169,6 @@ impl Default for SvnState {
             operations: channel(),
             operating: false,
             operating_update: None,
-            annotated: Arc::default(),
             commit: Default::default(),
             merge: Default::default(),
             output_shown: 0,
@@ -514,67 +508,6 @@ impl App {
         } else {
             None
         }
-    }
-
-    /// 打开文件 `path` 的逐行注解（Annotate）视图：在后台对磁盘内容做追溯，完成后以只读
-    /// 标签打开全文（每行前缀 r<修订版本> <作者> <日期>）。
-    pub(in crate::app) fn svn_annotate_view(&mut self, path: PathBuf) {
-        if !self.svn_enabled() {
-            return;
-        }
-        let Some(root) = self.svn.root.clone() else {
-            return;
-        };
-        let slot = Arc::clone(&self.svn.annotated);
-        self.spawn_svn(UserEvent::SvnAnnotateDone, move |tool| {
-            let cancel = winc_editor::format::Cancel::default();
-            let result = match tool {
-                Ok(svn) => svn.annotate(&root, &path, &cancel),
-                Err(e) => Err(e),
-            };
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, result));
-        });
-    }
-
-    /// 收下后台注解的结果：以只读标签打开注解全文，失败时提示。
-    pub(super) fn svn_take_annotate(&mut self) {
-        let taken = self
-            .svn
-            .annotated
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some((path, result)) = taken else {
-            return;
-        };
-        match result {
-            Ok(text) => {
-                let name = winc_editor::display_name(&path);
-                let title = format!("{name} · Annotate");
-                self.editor.show_text_view(&title, &text);
-                self.relayout();
-                self.focus = crate::app::Focus::Editor;
-            }
-            Err(error) => self.notify(crate::app::NoticeKind::Error, error),
-        }
-        self.request_redraw();
-    }
-
-    /// 对当前编辑器中的文件打开注解视图（命令「SVN:查看 Annotate」）。
-    pub(crate) fn svn_annotate_active(&mut self) {
-        let Some(doc) = self.editor.active() else {
-            self.flash(t!("git-no-file-in-tab"));
-            return;
-        };
-        let Some(path) = doc.path.as_deref().map(Path::to_path_buf) else {
-            self.flash(t!("git-no-file-in-tab"));
-            return;
-        };
-        if !path.starts_with(self.svn.root.as_deref().unwrap_or(std::path::Path::new(""))) {
-            self.flash(t!("svn-file-outside-working-copy"));
-            return;
-        }
-        self.svn_annotate_view(path);
     }
 
     /// 将当前工作副本切换为 `root`；没有变化时不做任何操作。

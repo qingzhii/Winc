@@ -62,8 +62,6 @@ pub(crate) enum SvnCommitTarget {
     /// 冲突行行尾的「解决」按钮：按 `accept`（`mine-conflict`、`theirs-conflict` 或
     /// `working`）解决该行（列表中的下标）的冲突。
     Resolve(usize, &'static str),
-    /// 右键菜单的「查看 Annotate」：打开该行（列表中的下标）文件的逐行注解视图。
-    Annotate(usize),
     /// 一个目录行（变更列表中的下标）：折叠或展开该目录。
     ///
     /// 与 git 的提交视图一样用行号而不是路径：`Hover` 要求可以按值复制。
@@ -683,11 +681,6 @@ impl App {
             }
             SvnCommitTarget::UndoLast => self.svn_undo_last_ask(),
             SvnCommitTarget::ViewLast => self.svn_view_last_commit(),
-            SvnCommitTarget::Annotate(row) => {
-                if let Some(path) = self.svn_commit_row_at(row) {
-                    self.svn_annotate_view(path);
-                }
-            }
             SvnCommitTarget::Commit => self.svn_commit_submit(),
             SvnCommitTarget::Update => self.svn_update(),
             SvnCommitTarget::Cleanup => self.svn_cleanup(),
@@ -728,7 +721,6 @@ impl App {
             MenuCommand::SvnRevertFile => SvnCommitTarget::Revert(index),
             MenuCommand::SvnDeleteFile => SvnCommitTarget::Delete(index),
             MenuCommand::SvnAddFile => SvnCommitTarget::Add(index),
-            MenuCommand::SvnAnnotate => SvnCommitTarget::Annotate(index),
             MenuCommand::SvnResolve(accept) => SvnCommitTarget::Resolve(index, accept),
             _ => return,
         };
