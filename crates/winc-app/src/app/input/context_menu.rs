@@ -405,6 +405,8 @@ pub enum MenuCommand {
     SvnAddFile,
     /// 查看 SVN 文件的逐行注解（Annotate）。
     SvnAnnotate,
+    /// 对当前编辑器中的文件打开 SVN 的逐行注解视图。
+    SvnAnnotateActive,
     /// SVN 提交视图里的冲突文件：按 `accept`（`mine-conflict`、`theirs-conflict` 或
     /// `working`）解决。
     SvnResolve(&'static str),
@@ -727,6 +729,7 @@ impl MenuCommand {
             MenuCommand::SvnDeleteFile => t!("svn-delete"),
             MenuCommand::SvnAddFile => t!("svn-add"),
             MenuCommand::SvnAnnotate => t!("svn-annotate"),
+            MenuCommand::SvnAnnotateActive => t!("svn-annotate"),
             MenuCommand::SvnResolve(accept) => match accept {
                 "mine-conflict" => t!("svn-resolve-mine"),
                 "theirs-conflict" => t!("svn-resolve-theirs"),

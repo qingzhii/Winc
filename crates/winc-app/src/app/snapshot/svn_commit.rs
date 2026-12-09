@@ -554,3 +554,49 @@ fn file_tree_clicks_survive_the_svn_commit_view() {
     assert!(app.editor.workspace.as_ref().unwrap().is_selected(other));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 编辑器里右键 SVN 文件：菜单有「逐行追溯」开关和「查看 Annotate」，没有 git 专属的
+/// 「所选代码的历史」。防止 SVN 文件的版本控制菜单项整体缺失的回归（入口曾只挂在 git 上）。
+#[test]
+fn the_editor_menu_offers_blame_and_annotate_for_svn_files() {
+    let (mut app, dir) = svn_commit_app_with("svn-editor-menu", |root| {
+        vec![Entry {
+            path: root.join("src/util.py"),
+            from: None,
+            staged: None,
+            unstaged: Some(Change::Modified),
+            is_dir: false,
+        }]
+    });
+    let file = dir.join("src").join("util.py");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "def f():
+    return 1
+").unwrap();
+    app.open_path(&file);
+    paint(&mut app);
+
+    let text = app.layout.text;
+    let line = app.fonts.line_height;
+    right_click(&mut app, (text.x + 120.0, text.y + 2.0 * line));
+    let commands = menu_commands(&app);
+    assert!(
+        commands
+            .iter()
+            .any(|(c, _)| matches!(c, MenuCommand::ToggleBlame)),
+        "SVN 文件的编辑器菜单应有「逐行追溯」开关"
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|(c, _)| matches!(c, MenuCommand::SvnAnnotateActive)),
+        "SVN 文件的编辑器菜单应有「查看 Annotate」"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|(c, _)| matches!(c, MenuCommand::GitAction(_))),
+        "SVN 文件不应出现 git 专属的「所选代码的历史」"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

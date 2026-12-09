@@ -516,13 +516,23 @@ impl App {
                 if self.link_at_caret().is_some() {
                     menu.insert(0, MenuEntry::Item(MenuCommand::OpenLink, true));
                 }
-                // Git 模块开着、文件在仓库里：最后是所选代码的历史和「逐行追溯」开关。
-                if doc.path.as_deref().is_some_and(|p| self.in_repo(p)) {
+                // Git 仓库：最后是所选代码的历史和「逐行追溯」开关。
+                // SVN 工作副本（SVN 模块开着）：「逐行追溯」开关和「查看 Annotate」——注解
+                // 全文按磁盘内容生成，与 git 的开关共用同一套追溯管线。
+                let in_git = doc.path.as_deref().is_some_and(|p| self.in_repo(p));
+                let in_svn = doc.path.as_deref().is_some_and(|p| self.svn_in_working_copy(p));
+                if in_git {
                     let history = Action::GitSelectionHistory;
                     menu.extend([
                         MenuEntry::Separator,
                         MenuEntry::Item(MenuCommand::GitAction(history), true),
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
+                    ]);
+                } else if in_svn {
+                    menu.extend([
+                        MenuEntry::Separator,
+                        MenuEntry::Item(MenuCommand::ToggleBlame, true),
+                        MenuEntry::Item(MenuCommand::SvnAnnotateActive, true),
                     ]);
                 }
                 menu

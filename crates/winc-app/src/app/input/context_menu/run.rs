@@ -650,6 +650,7 @@ impl App {
             return;
         }
         match command {
+            MenuCommand::SvnAnnotateActive => self.svn_annotate_active(),
             MenuCommand::ToggleBlame => self.toggle_blame(),
             MenuCommand::GitAction(action) => {
                 self.run_action(action);
@@ -842,6 +843,17 @@ impl App {
     /// Git 模块开着、`path` 在某个已知仓库里（见 [`App::repo_of`]），不一定是当前仓库。
     pub(super) fn in_repo(&self, path: &Path) -> bool {
         self.repo_of(path).is_some()
+    }
+
+    /// `path` 是否在当前开启的 SVN 工作副本中（SVN 模块开着且不在 Git 仓库里）。
+    pub(super) fn svn_in_working_copy(&self, path: &Path) -> bool {
+        self.svn_enabled()
+            && self.git.root.as_deref().is_none_or(|git_root| !path.starts_with(git_root))
+            && self
+                .svn
+                .root
+                .as_deref()
+                .is_some_and(|root| path.starts_with(root))
     }
 
     /// 返回 `path` 相对于它所在的目录（打开的目录或附加的目录）的路径；不在这些目录内或就是

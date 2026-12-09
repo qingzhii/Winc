@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>PROTOTYPE · Winc SVN 提交视图 UI 原型</title>
+<!--
+  原型说明(用完即弃):
+  "Winc 的 SVN 版本控制 UI 应该长什么样?" —— 三个结构性不同的变体,底部悬浮条或 ←/→ 切换,
+  也可用 URL 参数 ?variant=A/B/C。
+  A 经典精修侧栏 —— 现有形态的彻底精修:图标工具栏 + 工作副本信息行 + 树形列表 + git 式提交卡片
+  B 双栏检查器   —— 左列表右差异预览(TortoiseSVN 检查器形态),提交条横贯底部
+  C 工作副本仪表盘 —— 全面板同步视图:本地修改 vs 远端新提交,顶部工作副本摘要卡
+  纯静态演示,无持久化;双击即可在浏览器打开。
+-->
+<style>
+:root{
+  --bg:#161b22; --panel:#1a2028; --panel2:#20262e; --card:#222a33;
+  --line:#2d3640; --text:#d6dde4; --dim:#8a94a0; --faint:#5a636e;
+  --accent:#3fb27f; --accent-dim:#2b5a46; --accent-text:#0e1417;
+  --blue:#4a9edb; --red:#d6705c; --yellow:#d0a35c; --purple:#a08ad0;
+  --sel:#2a3540; --hover:#232b34;
+}
+*{box-sizing:border-box;margin:0;padding:0;user-select:none}
+body{background:#0f1318;color:var(--text);font:13px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;
+     display:flex;justify-content:center;align-items:center;min-height:100vh;padding:24px}
+.app{width:1180px;height:760px;background:var(--bg);border-radius:10px;display:flex;flex-direction:column;
+     overflow:hidden;box-shadow:0 12px 48px rgba(0,0,0,.6);position:relative}
+
+/* ===== 窗口框架(所有变体共用的宿主环境) ===== */
+.tabs{height:38px;background:var(--panel);display:flex;align-items:center;gap:4px;padding:0 12px;border-bottom:1px solid var(--line)}
+.tab{padding:5px 12px;border-radius:6px;color:var(--dim);font-size:12px;display:flex;gap:6px;align-items:center}
+.tab.active{background:var(--panel2);color:var(--text)}
+.tab .ic{width:14px;text-align:center;opacity:.8}
+.body{flex:1;display:flex;min-height:0}
+.sidebar{width:400px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.sidebar.full{width:560px}
+.main{flex:1;background:var(--bg);padding:24px;color:var(--faint);font-size:12px}
+.statusbar{height:26px;background:var(--panel);border-top:1px solid var(--line);display:flex;align-items:center;
+           padding:0 12px;gap:14px;font-size:11px;color:var(--dim)}
+.statusbar .right{margin-left:auto;display:flex;gap:12px}
+.crumbs{color:var(--dim)} .crumbs b{color:var(--text);font-weight:600}
+
+/* ===== 通用小件 ===== */
+.badge{display:inline-block;min-width:18px;text-align:center;padding:1px 5px;border-radius:4px;font-size:11px;font-weight:600}
+.badge.m{background:#2b4a3a;color:#6fd0a0}.badge.d{background:#4a2e2e;color:#e08a7a}
+.badge.a{background:#2b3d4a;color:#7ab8e0}.badge.c{background:#4a3030;color:#e07a6a;font-weight:700}
+.badge.u{background:#3a3550;color:#b0a0e0}
+.rev{background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:1px 7px;color:var(--blue);font-weight:600;font-size:12px}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:6px;padding:4px 12px;
+     font-size:12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text);font-weight:600}
+.btn.primary.disabled{background:var(--accent-dim);color:#7a9a8a;cursor:default}
+.btn.ghost{border:none;background:transparent;color:var(--dim)}
+.btn.ghost:hover{color:var(--text);background:var(--hover)}
+.iconbtn{width:26px;height:26px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;
+         color:var(--dim);cursor:pointer;font-size:13px}
+.iconbtn:hover{background:var(--hover);color:var(--text)}
+.filter{background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--dim);
+        padding:4px 10px;font-size:12px;width:150px;outline:none}
+.spacer{flex:1}
+.row{display:flex;align-items:center}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spin{display:inline-block;animation:spin 1s linear infinite}
+@keyframes pulse{50%{opacity:.4}}
+.working{color:var(--dim);animation:pulse 1.2s ease-in-out infinite}
+
+/* ===== 树形列表共用 ===== */
+.tree{overflow-y:auto;flex:1;min-height:0}
+.trow{display:flex;align-items:center;height:26px;padding:0 10px;gap:7px;cursor:pointer;position:relative}
+.trow:hover{background:var(--hover)}
+.trow.sel{background:var(--sel)}
+.trow .chev{width:12px;color:var(--faint);font-size:10px;flex:none}
+.trow .fic{width:16px;text-align:center;flex:none;font-size:11px;opacity:.85}
+.trow .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trow .name.dir{font-weight:600}
+.trow .name .sub{color:var(--faint);font-size:11px;margin-left:6px}
+.trow .stat{flex:none}
+.trow.conflict{background:#2a1d1d}
+.trow .actions{display:none;gap:2px}
+.trow:hover .actions{display:flex}
+.trow:hover .stat.hide-on-hover{display:none}
+.act{padding:2px 8px;border-radius:4px;font-size:11px;color:var(--dim);background:var(--panel2)}
+.act:hover{color:var(--text);background:#313b46}
+.act.danger:hover{color:#e08a7a}
+.group{display:flex;align-items:center;height:28px;padding:0 10px;color:var(--dim);font-size:12px;gap:6px}
+.group .n{color:var(--faint)}
+.indent1{padding-left:28px}.indent2{padding-left:46px}.indent3{padding-left:64px}
+
+/* ===== 变体 A:经典精修侧栏 ===== */
+.a-wcheader{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.a-wcheader .wcname{font-weight:600}
+.a-wcheader .url{color:var(--faint);font-size:11px;margin-top:1px}
+.a-incoming{background:#31404e;color:#9cc4e0;border-radius:5px;padding:2px 8px;font-size:11px;cursor:pointer}
+.a-toolbar{display:flex;align-items:center;gap:2px;padding:6px 8px;border-bottom:1px solid var(--line)}
+.a-card{border-top:1px solid var(--line);padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--panel)}
+.a-card textarea{background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--text);
+                 font:12px/1.5 inherit;padding:8px;height:52px;resize:none;outline:none;user-select:text}
+.a-card textarea:focus{border-color:var(--accent)}
+.a-card .bottom{display:flex;align-items:center;gap:8px}
+.diffstat{font-size:11px;color:var(--dim)}
+.diffstat .add{color:#6fd0a0}.diffstat .del{color:#e08a7a}
+
+/* ===== 变体 B:双栏检查器 ===== */
+.b-wrap{flex:1;display:flex;flex-direction:column;min-height:0}
+.b-columns{flex:1;display:flex;min-height:0}
+.b-left{width:230px;border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.b-right{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--bg)}
+.b-rightheader{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);font-size:12px}
+.b-preview{flex:1;overflow:auto;font:12px/1.6 Consolas,monospace;user-select:text}
+.b-preview .ln{display:flex;gap:0;white-space:pre}
+.b-preview .no{width:34px;flex:none;text-align:right;padding-right:8px;color:var(--faint);background:var(--panel)}
+.b-preview .add{background:#1d2e26;color:#8fd0a8;width:100%}
+.b-preview .del{background:#322420;color:#e0a08a;width:100%;text-decoration:line-through;opacity:.7}
+.b-preview .ctx{padding-left:8px;color:var(--dim)}
+.b-bottom{border-top:1px solid var(--line);padding:10px 14px;display:flex;flex-direction:column;gap:8px;background:var(--panel)}
+.b-bottom .mrow{display:flex;gap:8px;align-items:center}
+.b-bottom input{flex:1;background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--text);
+                padding:7px 10px;font-size:12px;outline:none;user-select:text}
+.b-fileinfo{font-size:11px;color:var(--dim);padding:6px 14px;border-bottom:1px solid var(--line);display:flex;gap:10px}
+
+/* ===== 变体 C:工作副本仪表盘 ===== */
+.c-panel{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--bg);padding:16px;gap:14px;overflow-y:auto}
+.c-summary{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;display:flex;gap:24px;align-items:center}
+.c-summary .big{font-size:26px;font-weight:700;color:var(--blue)}
+.c-summary .lbl{color:var(--dim);font-size:11px;margin-top:2px}
+.c-summary .sep{width:1px;height:44px;background:var(--line)}
+.c-progress{height:4px;background:var(--panel2);border-radius:2px;overflow:hidden;flex:1}
+.c-progress .bar{height:100%;width:64%;background:var(--blue);border-radius:2px;animation:pulse 1.2s infinite}
+.c-columns{display:flex;gap:14px;flex:1;min-height:0}
+.c-col{flex:1;background:var(--panel);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;min-height:0}
+.c-colheader{padding:10px 14px;border-bottom:1px solid var(--line);font-weight:600;display:flex;gap:8px;align-items:center}
+.c-colbody{flex:1;overflow-y:auto;min-height:0}
+.c-conflict{background:#2a1d1d;border:1px solid #4a3030;border-radius:8px;padding:10px 14px;display:flex;gap:10px;align-items:center}
+.c-conflict .btn{padding:3px 10px;font-size:11px}
+.c-commitrow{display:flex;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);align-items:baseline}
+.c-commitrow .rev{flex:none}
+.c-commitrow .who{color:var(--dim);font-size:11px;flex:none;width:52px}
+.c-commitrow .msg{flex:1;font-size:12px}
+.c-incoming-btn{position:relative}
+.c-composer{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.c-composer textarea{background:var(--panel2);border:1px solid var(--line);border-radius:6px;color:var(--text);
+                     font:12px/1.5 inherit;padding:8px;height:46px;resize:none;outline:none;user-select:text}
+
+/* ===== 悬浮切换条 ===== */
+.switcher{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#0c1015;border:1px solid #3a4450;
+          border-radius:999px;display:flex;align-items:center;gap:6px;padding:6px 10px;box-shadow:0 6px 24px rgba(0,0,0,.7);z-index:99}
+.switcher button{background:var(--panel2);border:none;color:var(--text);width:30px;height:30px;border-radius:50%;
+                 cursor:pointer;font-size:14px}
+.switcher button:hover{background:#313b46}
+.switcher .label{color:var(--text);font-size:12px;min-width:210px;text-align:center}
+.switcher .label b{color:var(--accent)}
+.switcher .hint{color:var(--faint);font-size:10px;margin-left:6px}
+.state{position:fixed;top:14px;right:16px;z-index:99;background:#0c1015;border:1px solid #3a4450;border-radius:8px;
+       padding:8px 12px;font-size:11px;color:var(--dim);max-width:340px}
+.state b{color:var(--text)}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="tabs">
+    <div class="iconbtn" style="font-size:14px">▢</div>
+    <div class="spacer"></div>
+    <div class="tab"><span class="ic">⎘</span>notes.md</div>
+    <div class="tab"><span class="ic">PY</span>format.py</div>
+    <div class="tab active"><span class="ic">PY</span>hello.py</div>
+    <div class="iconbtn">+</div>
+  </div>
+  <div class="body" id="host"><!-- 变体渲染在这里 --></div>
+  <div class="statusbar">
+    <span class="crumbs"><b>svn-demo-wc</b> › src › helpers › <b>hello.py</b></span>
+    <span class="right"><span id="sb-rev" class="rev">r5</span><span>LF</span><span>UTF-8</span><span>Python</span><span>🔒</span></span>
+  </div>
+</div>
+
+<div class="state" id="state"></div>
+<div class="switcher">
+  <button onclick="cycle(-1)">←</button>
+  <div class="label" id="vlabel"></div>
+  <button onclick="cycle(1)">→</button>
+  <span class="hint">← → 切换</span>
+</div>
+
+<script>
+/* ============ 模拟数据 ============ */
+const FILES = {
+  tree: [
+    {dir:"src/helpers", open:true, chg:"M", children:[
+      {name:"format.py", chg:"M"},
+      {name:"hello.py",  chg:"M"},
+    ]},
+    {name:"README.md", chg:"M"},
+    {name:"config.json", chg:"?"},
+    {name:"scripts/deploy.py", chg:"?", dir:true},
+  ],
+  conflicted: [
+    {dir:"src/core", chg:"C", children:[
+      {name:"app.py", chg:"C"},
+    ]},
+  ],
+  incoming: [
+    {rev:"r7", who:"李四", msg:"修复部署脚本的路径拼接", date:"12-01"},
+    {rev:"r6", who:"王五", msg:"更新 README 的构建说明", date:"11-28"},
+  ],
+  preview: [
+    {t:"ctx", no:5, s:"def greet(name):"},
+    {t:"ctx", no:6, s:'    return f"Hello, {name}!"'},
+    {t:"del", no:7, s:'    print("old debug")'},
+    {t:"add", no:"", s:'    print(f"hi {name}")'},
+    {t:"ctx", no:8, s:""},
+    {t:"ctx", no:9, s:"def farewell(name):"},
+    {t:"ctx", no:10, s:'    return f"Goodbye, {name}!"'},
+  ],
+};
+const ic = chg => ({M:"M",A:"A",D:"D","?":"?","C":"!",R:"R"}[chg]||chg);
+const cls = chg => ({M:"m",A:"a",D:"d","?":"u","C":"c",R:"m"}[chg]||"m");
+const chev = open => open ? "▾" : "▸";
+
+/* ============ 变体 A:经典精修侧栏 ============ */
+function variantA(){
+  return `
+  <div class="sidebar">
+    <div class="a-wcheader">
+      <div><div class="wcname">svn-demo-wc</div><div class="url">svn://example.com/repo/trunk</div></div>
+      <div class="spacer"></div>
+      <span class="rev">r5</span>
+      <span class="a-incoming" title="远端有 2 个新提交,点击更新">↓ 2</span>
+    </div>
+    <div class="a-toolbar">
+      <input class="filter" placeholder="筛选更改…">
+      <div class="spacer"></div>
+      <div class="iconbtn" title="日志">≣</div>
+      <div class="iconbtn" title="刷新">⟳</div>
+      <div class="iconbtn" title="更多">⋯</div>
+    </div>
+    <div class="group">冲突 <span class="n">(1)</span></div>
+    <div class="tree">
+      <div class="trow conflict indent1"><span class="chev">▾</span><span class="fic"> PY</span>
+        <span class="name">app.py</span><span class="badge c">C</span>
+        <div class="actions"><span class="act">差异</span><span class="act">留我</span><span class="act">留TA</span></div>
+      </div>
+    </div>
+    <div class="group">更改 <span class="n">(2)</span> <span class="diffstat"><span class="add">+6</span> <span class="del">−2</span></span></div>
+    <div class="tree">
+      <div class="trow indent1"><span class="chev">▾</span><span class="fic">📁</span>
+        <span class="name dir">helpers</span><span class="stat"><span class="badge m">M</span></span></div>
+      <div class="trow indent2"><input type="checkbox" checked style="accent-color:var(--accent)">
+        <span class="fic">PY</span><span class="name">format.py</span><span class="stat"><span class="badge m">M</span></span>
+        <div class="actions"><span class="act">差异</span><span class="act danger">还原</span></div></div>
+      <div class="trow indent2 sel"><input type="checkbox" checked style="accent-color:var(--accent)">
+        <span class="fic">PY</span><span class="name">hello.py</span><span class="stat"><span class="badge m">M</span></span>
+        <div class="actions"><span class="act">差异</span><span class="act danger">还原</span></div></div>
+      <div class="trow"><input type="checkbox" checked style="accent-color:var(--accent)">
+        <span class="fic">MD</span><span class="name">README.md</span><span class="stat"><span class="badge m">M</span></span></div>
+    </div>
+    <div class="group">未纳入版本控制 <span class="n">(1)</span></div>
+    <div class="tree">
+      <div class="trow"><input type="checkbox"><span class="fic">JS</span>
+        <span class="name">config.json</span><span class="stat"><span class="badge u">?</span></span>
+        <div class="actions"><span class="act">加入</span><span class="act danger">忽略</span></div></div>
+    </div>
+    <div class="spacer"></div>
+    <div class="group" style="border-top:1px solid var(--line)">
+      <span style="color:var(--dim)">已提交 <b style="color:var(--blue)">r5</b> · 修复格式化</span>
+      <div class="spacer"></div>
+      <span class="act">撤销</span><span class="act">查看</span>
+    </div>
+    <div class="a-card">
+      <textarea placeholder="填写提交说明…(Ctrl+Enter 提交)">修复问候语的输出格式</textarea>
+      <div class="bottom">
+        <span class="diffstat">2 文件 <span class="add">+4</span> <span class="del">−1</span></span>
+        <div class="spacer"></div>
+        <span class="btn ghost" title="最近的提交说明">⌄</span>
+        <span class="btn primary">提交 (2)</span>
+      </div>
+    </div>
+  </div>
+  <div class="main">编辑区(省略)<br><br>要点:<b>工作副本信息行</b>(名称 + rN + 远端新提交 ↓2)、<b>图标工具栏</b>、<b>右对齐状态徽章</b>、卡片里的 <b>diffstat 摘要</b>。</div>`;
+}
+
+/* ============ 变体 B:双栏检查器 ============ */
+function previewHTML(){
+  return FILES.preview.map(l=>`<div class="ln"><span class="no">${l.no}</span>
+    <span class="${l.t}">${l.t==="add"?"+ ":l.t==="del"?"− ":"  "}${l.s||" "}</span></div>`).join("");
+}
+function variantB(){
+  return `
+  <div class="sidebar full">
+    <div class="b-wrap">
+      <div class="b-columns">
+        <div class="b-left">
+          <div style="padding:8px 10px;border-bottom:1px solid var(--line);display:flex;gap:6px;align-items:center">
+            <span class="rev">r5</span><div class="spacer"></div>
+            <span class="a-incoming" title="远端有 2 个新提交">↓ 2</span>
+          </div>
+          <div style="padding:6px 10px"><input class="filter" style="width:100%" placeholder="筛选…"></div>
+          <div class="tree">
+            <div class="group">冲突 <span class="n">(1)</span></div>
+            <div class="trow conflict"><span class="fic">PY</span><span class="name">app.py</span>
+              <span class="stat"><span class="badge c">C</span></span></div>
+            <div class="group">更改 <span class="n">(2)</span></div>
+            <div class="trow"><span class="fic">PY</span><span class="name">format.py</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow sel"><span class="fic">PY</span><span class="name">hello.py</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow"><span class="fic">MD</span><span class="name">README.md</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="group">未跟踪 <span class="n">(1)</span></div>
+            <div class="trow"><span class="fic">JS</span><span class="name">config.json</span>
+              <span class="stat"><span class="badge u">?</span></span></div>
+          </div>
+        </div>
+        <div class="b-right">
+          <div class="b-rightheader"><b>hello.py</b><span class="rev">BASE · r5</span> ↔ <span>工作区</span>
+            <div class="spacer"></div>
+            <span class="btn ghost">打开</span><span class="btn ghost">Annotate</span><span class="btn ghost">还原</span>
+          </div>
+          <div class="b-fileinfo"><span class="diffstat"><span class="add">+1</span> <span class="del">−1</span></span>
+            <span>修改于 10 分钟前</span></div>
+          <div class="b-preview">${previewHTML()}</div>
+        </div>
+      </div>
+      <div class="b-bottom">
+        <div class="mrow">
+          <span class="badge m">M</span><span style="color:var(--dim)">已选 3 个文件</span>
+          <div class="spacer"></div>
+          <span class="btn">更新</span><span class="btn">清理</span>
+        </div>
+        <div class="mrow">
+          <input placeholder="填写提交说明…(Ctrl+Enter 提交)">
+          <span class="btn primary">提交 (3)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="main" style="display:none"></div>`;
+}
+
+/* ============ 变体 C:工作副本仪表盘 ============ */
+function variantC(){
+  return `
+  <div class="sidebar full" style="background:var(--bg)">
+    <div class="c-panel">
+      <div class="c-summary">
+        <div><div class="big">r5</div><div class="lbl">工作副本修订版本</div></div>
+        <div class="sep"></div>
+        <div><div class="big" style="color:#e0b060">2</div><div class="lbl">远端新提交</div></div>
+        <div class="sep"></div>
+        <div><div class="big" style="color:#6fd0a0">3</div><div class="lbl">本地修改</div></div>
+        <div class="sep"></div>
+        <div style="flex:1">
+          <div class="row" style="gap:8px;margin-bottom:6px">
+            <span class="spin">⟳</span><span class="working">正在更新… src/helpers/hello.py</span>
+          </div>
+          <div class="c-progress"><div class="bar"></div></div>
+        </div>
+        <span class="btn primary incoming-btn">全部更新</span>
+      </div>
+
+      <div class="c-conflict">
+        <span class="badge c">C</span>
+        <span><b>src/core/app.py</b> 存在冲突 —— 保留我的修改、采用对方的,或解决后继续编辑</span>
+        <div class="spacer"></div>
+        <span class="btn">留我</span><span class="btn">留TA</span><span class="btn">已解决</span>
+      </div>
+
+      <div class="c-columns">
+        <div class="c-col">
+          <div class="c-colheader">本地修改 <span class="n" style="color:var(--faint)">(3)</span>
+            <div class="spacer"></div><span class="btn ghost">折叠目录</span></div>
+          <div class="c-colbody">
+            <div class="trow indent1"><span class="chev">▾</span><span class="fic">📁</span>
+              <span class="name dir">helpers</span><span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow indent2"><input type="checkbox" checked style="accent-color:var(--accent)">
+              <span class="fic">PY</span><span class="name">format.py</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow indent2"><input type="checkbox" checked style="accent-color:var(--accent)">
+              <span class="fic">PY</span><span class="name">hello.py</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow"><input type="checkbox" checked style="accent-color:var(--accent)">
+              <span class="fic">MD</span><span class="name">README.md</span>
+              <span class="stat"><span class="badge m">M</span></span></div>
+            <div class="trow"><input type="checkbox"><span class="fic">JS</span>
+              <span class="name">config.json</span><span class="stat"><span class="badge u">?</span></span></div>
+          </div>
+        </div>
+        <div class="c-col">
+          <div class="c-colheader">远端新提交 <span class="n" style="color:var(--faint)">(2)</span></div>
+          <div class="c-colbody">
+            ${FILES.incoming.map(c=>`<div class="c-commitrow"><span class="rev">${c.rev}</span>
+              <span class="who">${c.who}</span><span class="msg">${c.msg}</span>
+              <span style="color:var(--faint);font-size:11px">${c.date}</span></div>`).join("")}
+            <div style="padding:10px 14px;color:var(--dim);font-size:11px">更新后,这两次提交的改动会合入你的工作副本。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="c-composer">
+        <textarea placeholder="填写提交说明…(Ctrl+Enter 提交)">修复问候语的输出格式</textarea>
+        <div class="row" style="gap:8px">
+          <span class="diffstat">2 文件 <span class="add">+4</span> <span class="del">−1</span></span>
+          <span style="color:var(--faint);font-size:11px">1 个未跟踪文件未勾选</span>
+          <div class="spacer"></div>
+          <span class="btn ghost">⌄ 最近说明</span>
+          <span class="btn primary">提交 (2)</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="main" style="display:none"></div>`;
+}
+
+/* ============ 变体切换器 ============ */
+const VARIANTS = [
+  {key:"A", name:"经典精修侧栏", render:variantA,
+   note:"现有形态的彻底精修:信息行 + 图标工具栏 + 树 + git 式卡片"},
+  {key:"B", name:"双栏检查器", render:variantB,
+   note:"左列表右差异预览(TortoiseSVN 检查器形态),提交条横贯底部"},
+  {key:"C", name:"工作副本仪表盘", render:variantC,
+   note:"全面板同步视图:本地修改 vs 远端新提交,顶部摘要卡 + 冲突横幅"},
+];
+function current(){ const m = location.search.match(/variant=([ABC])/); return m ? m[1] : "A"; }
+function render(){
+  const v = current();
+  const def = VARIANTS.find(x=>x.key===v) || VARIANTS[0];
+  document.getElementById("host").innerHTML = def.render();
+  document.getElementById("vlabel").innerHTML = `<b>${def.key}</b> · ${def.name}`;
+  document.getElementById("state").innerHTML =
+    `<b>原型 · ${def.key}(${def.name})</b><br>${def.note}` +
+    `<br><span style="color:var(--faint)">演示数据 · 可折叠/悬停/选择 · 用完即弃</span>`;
+  history.replaceState(null, "", `?variant=${def.key}`);
+}
+function cycle(d){
+  const i = VARIANTS.findIndex(x=>x.key===current());
+  const next = VARIANTS[(i + d + VARIANTS.length) % VARIANTS.length];
+  location.search = `?variant=${next.key}`;   // 触发重渲染(文件协议下刷新)
+}
+window.addEventListener("keydown", e=>{
+  if (/INPUT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (e.key==="ArrowLeft") cycle(-1);
+  if (e.key==="ArrowRight") cycle(1);
+});
+render();
+</script>
+</body>
+</html>
