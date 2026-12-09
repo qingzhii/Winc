@@ -56,12 +56,8 @@ pub(super) fn draw(
         let hover = hovered
             .filter(|&(s, _)| s == owner)
             .and_then(|(_, l)| blame.lines.get(l).copied());
-        // 上方紧挨着显示的是前一行时，同一次提交只在第一行写作者和时间。
-        let above = row.checked_sub(1).and_then(|r| match view.rows[side][r] {
-            SideRow::Line { line: l, .. } if l + 1 == line => owned.checked_sub(1),
-            _ => None,
-        });
-        let label = (part == 0).then_some((y, above));
+        // 每一行都写作者和时间；`part` 区分自动换行的后几段（不重复画）。
+        let label = (part == 0).then_some((y, owned.checked_sub(1)));
         let cx = (&**blame, ages, hover, now);
         draw_blame_cell(app, frame, cx, owned, column, (y, lh, label));
         if part == 0 {

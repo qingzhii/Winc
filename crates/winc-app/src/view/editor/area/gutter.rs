@@ -86,8 +86,8 @@ impl Screen<'_> {
         }
     }
 
-    /// 逐行追溯：同一次提交连着的几行只在第一行写作者和时间，每一行左边一道按新旧深浅的色条；
-    /// 鼠标指着的那一次提交的几行铺一层底色，字深一些。
+    /// 逐行追溯：每一行都写作者和时间，左边一道按新旧深浅的色条；鼠标指着的那一次提交的
+    /// 几行铺一层底色，字深一些。
     pub(super) fn draw_blame(&self, frame: &mut Frame<'_>, row: &Row<'_>) {
         let (Some(blame), Some(ages)) = (self.blame, self.ages) else {
             return;
@@ -206,9 +206,9 @@ pub(in crate::view) fn blame_ages(blame: &Blame) -> (i64, i64) {
 }
 
 /// 逐行追溯一栏 `column` 中第 `line` 行的一格：色条从 `bar_y` 起高 `bar_h`（自动换行时跨几个
-/// 显示行）；`label` 是（作者和时间写在哪一行，上方紧挨着显示的是哪一行），这一行与上方的行
-/// 不是同一次提交时才写，为 `None` 时不写（自动换行的后几段）。`cx` 是（追溯结果，提交时间的
-/// 范围，鼠标所指的提交，当前时间）。编辑区和差异的追溯一栏共用。
+/// 显示行）；`label` 是（作者和时间写在哪一行，上一行是哪一行），为 `None` 时不写（自动换行
+/// 的后几段）。`cx` 是（追溯结果，提交时间的范围，鼠标所指的提交，当前时间）。编辑区和差异
+/// 的追溯一栏共用。
 pub(in crate::view) fn draw_blame_cell(
     app: &App,
     frame: &mut Frame<'_>,
@@ -245,12 +245,9 @@ pub(in crate::view) fn draw_blame_cell(
         0.0,
         column,
     );
-    let Some((label_y, above)) = label else {
+    let Some((label_y, _above)) = label else {
         return;
     };
-    if above.is_some_and(|above| blame.lines.get(above) == Some(&index)) {
-        return;
-    }
     let hovered = hover == Some(index);
     let band = Rect::new(x, label_y, w, lh);
     let clip = Rect::new(x + 14.0, label_y, w - 22.0, lh);

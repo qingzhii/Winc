@@ -529,8 +529,8 @@ impl App {
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
                     ]);
                 } else if in_svn {
-                    // 「逐行追溯」就是行号栏的 Annotate（IDEA 同款）：作者、时间与深浅色条，
-                    // 同一提交的连续行只在第一行标注。
+                    // 「逐行追溯」就是行号栏的 Annotate（IDEA 同款）：每一行标注作者、时间，
+                    // 左侧一道按新旧深浅的色条。
                     menu.extend([
                         MenuEntry::Separator,
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
