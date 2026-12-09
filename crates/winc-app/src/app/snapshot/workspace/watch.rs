@@ -548,6 +548,7 @@ fn git_changed() -> Changes {
         paths: Vec::new(),
         rescan: false,
         git: true,
+        svn: false,
         repository: true,
     }
 }

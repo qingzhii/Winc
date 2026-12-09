@@ -984,6 +984,7 @@ impl App {
             ref paths,
             rescan,
             git,
+            svn: _,
             repository,
         } = *changes;
         // 没有当前仓库时，只有 `.git` 本身出现或重新扫描才可能多出仓库；其余的 `git` 变化来自

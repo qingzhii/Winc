@@ -17,7 +17,6 @@ use winc_i18n::t;
 use crate::app::svn::commit::{SvnCommitRow, SvnCommitTarget};
 use crate::app::{App, Focus, Hover};
 use crate::icons;
-use winc_render::FontKind;
 use crate::view::workspace::sidebar::git_color;
 use crate::view::*;
 
@@ -52,7 +51,7 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
     let rows_area = parts.list;
     let (conflicted, changed, unversioned) = app.svn_commit_rows();
     let total = conflicted.len() + changed.len() + unversioned.len();
-    let p = app.palette;
+    let p = app.palette.clone();
     let mut y = rows_area.y - scroll;
     let mut row_index = 0usize;
     draw_group(
@@ -147,7 +146,7 @@ fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::sv
     let Some(last) = app.svn.commit.last.as_ref() else {
         return;
     };
-    let p = app.palette;
+    let p = app.palette.clone();
     let size = app.fonts.ui;
     let text = format!(
         "{} · {}",
@@ -161,7 +160,7 @@ fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::sv
         (SvnCommitTarget::UndoLast, t!("svn-undo")),
         (SvnCommitTarget::ViewLast, t!("svn-view")),
     ] {
-        let w = frame.measure(FontKind::Ui, size, key) + 12.0;
+        let w = frame.measure(Font::ui(size), key) + 12.0;
         let button = Rect::new(right - w, rect.y, w, rect.h);
         buttons.push((button, target, key));
         right = button.x - 6.0;
@@ -172,9 +171,9 @@ fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::sv
     ui_text(frame, app, rect.x, rect, &shown, p.text_dim, rect);
     for (button, target, key) in buttons {
         let hovered = app.pointer.hover == Hover::SvnCommit(target);
-        draw_button(frame, p, button, rect, hovered, false);
+        draw_button(frame, &p, button, rect, hovered, false);
         let ink = if hovered { p.text } else { p.text_muted };
-        let w = frame.measure(FontKind::Ui, size, key);
+        let w = frame.measure(Font::ui(size), key);
         ui_text(frame, app, button.x + (button.w - w) / 2.0, rect, key, ink, rect);
         app.hits.svn_commit.push((button, target));
     }
@@ -182,11 +181,11 @@ fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::sv
 
 /// 标题行：左端「SVN」与修订版本，右端「更新」「清理」按钮。
 fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
-    let p = app.palette;
+    let p = app.palette.clone();
     let size = app.fonts.ui;
     let mut x = rect.x + LEAD;
     ui_text(frame, app, x, rect, "SVN", p.text, rect);
-    x += frame.measure(FontKind::Ui, size, "SVN") + 8.0;
+    x += frame.measure(Font::ui(size), "SVN") + 8.0;
     if let Some(revision) = app.svn_commit_revision_text() {
         ui_text(frame, app, x, rect, &revision, p.text_dim, rect);
     }
@@ -203,7 +202,7 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
         let spinning = (updating && target == SvnCommitTarget::Update)
             || (cleaning && target == SvnCommitTarget::Cleanup);
         let icon = spinning.then_some(SPIN_ICON);
-        let w = frame.measure(FontKind::Ui, size, &key) + 12.0 + icon.unwrap_or(0.0);
+        let w = frame.measure(Font::ui(size), &key) + 12.0 + icon.unwrap_or(0.0);
         let button = Rect::new(right - w, rect.y + (rect.h - 26.0) / 2.0, w, 26.0);
         if let Some(icon) = icon {
             let cy = button.y + button.h / 2.0;
@@ -249,7 +248,7 @@ fn draw_group(
     let group_h = crate::app::svn::commit::GROUP;
     let group = Rect::new(area.x, *y, area.w, group_h);
     if group.bottom() > area.y && group.y < area.bottom() {
-        let p = app.palette;
+        let p = app.palette.clone();
         let files = rows
             .iter()
             .filter(|row| matches!(row, SvnCommitRow::File { .. }))
@@ -284,7 +283,7 @@ fn draw_conflict_jumps(app: &mut App, frame: &mut Frame<'_>, group: Rect, clip: 
     if !marked {
         return;
     }
-    let p = app.palette;
+    let p = app.palette.clone();
     let buttons = [
         (SvnCommitTarget::PrevConflict, icons::Direction::Up),
         (SvnCommitTarget::NextConflict, icons::Direction::Down),
@@ -298,7 +297,7 @@ fn draw_conflict_jumps(app: &mut App, frame: &mut Frame<'_>, group: Rect, clip: 
             CONFLICT_JUMP,
         );
         let hovered = app.pointer.hover == Hover::SvnCommit(target);
-        draw_button(frame, p, rect, clip, hovered, false);
+        draw_button(frame, &p, rect, clip, hovered, false);
         icons::chevron(
             frame,
             center(rect),
@@ -328,12 +327,12 @@ fn draw_dir_row(
     else {
         return;
     };
-    let p = app.palette;
+    let p = app.palette.clone();
     let size = app.fonts.ui;
     let hovered =
         matches!(app.pointer.hover, Hover::SvnCommit(SvnCommitTarget::Fold(i)) if i == index);
     if hovered {
-        frame.rect_clipped(rect, p.hover, 0.0, clip);
+        frame.rect_clipped(rect,  0.0,  p.hover,  clip);
     }
     let open = !app.svn.commit.dir_collapsed(dir);
     let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
@@ -343,8 +342,8 @@ fn draw_dir_row(
     // 最显眼的变化：字母与文件行的状态字母同一列画法。
     let letter = change.letter().to_string();
     let letter_x = indent + 2.0 * ARROW + GAP;
-    let letter_w = frame.measure(FontKind::Ui, size, &letter);
-    ui_text(frame, app, letter_x, rect, &letter, git_color(p, *change), clip);
+    let letter_w = frame.measure(Font::ui(size), &letter);
+    ui_text(frame, app, letter_x, rect, &letter, git_color(&p, *change), clip);
     let icon_x = letter_x + letter_w + GAP;
     icons::folder(frame, (icon_x, (cy - 6.0).round()), open, p.folder, clip);
     let name_x = icon_x + icons::FOLDER_WIDTH + GAP;
@@ -383,7 +382,7 @@ fn draw_row(
     let Some(change) = entry.unstaged else {
         return;
     };
-    let p = app.palette;
+    let p = app.palette.clone();
     let size = app.fonts.ui;
     let picked = app.svn.commit.picked(&entry.path);
     let hovered = matches!(
@@ -400,17 +399,17 @@ fn draw_row(
     // 键盘（或右键）选中的行铺选中色，悬停的行铺浅色；与 git 的改动列表（[`row_color`]）
     // 同一画法，选中在焦点不在列表上时减半。
     let selected = app.svn.commit.selected.as_deref() == Some(entry.path.as_path());
-    if let Some(color) = row_color(p, selected, app.focus == Focus::CommitList, hovered) {
-        frame.rect_clipped(rect, color, 0.0, clip);
+    if let Some(color) = row_color(&p, selected, app.focus == Focus::CommitList, hovered) {
+        frame.rect_clipped(rect,  0.0,  color,  clip);
     }
 
     // 勾选框：比所在目录的箭头再缩进一层。
     let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
     let indent = rect.x + LEAD + *depth as f32 * INDENT;
     let check = Rect::new(indent, cy - CHECK / 2.0, CHECK, CHECK);
-    frame.rect_clipped(check, p.sidebar_bg, CHECK / 2.0, clip);
+    frame.rect_clipped(check,  CHECK / 2.0,  p.sidebar_bg,  clip);
     if picked {
-        frame.rect_clipped(check, p.git_added, CHECK / 2.0, clip);
+        frame.rect_clipped(check,  CHECK / 2.0,  p.git_added,  clip);
         icons::check(
             frame,
             (check.x + CHECK / 2.0, check.y + CHECK / 2.0),
@@ -426,11 +425,11 @@ fn draw_row(
     // 状态字母、文件图标与文件名。
     let letter_x = check.right() + GAP;
     let letter = change.letter().to_string();
-    let letter_w = frame.measure(FontKind::Ui, size, &letter);
-    ui_text(frame, app, letter_x, rect, &letter, git_color(p, change), clip);
+    let letter_w = frame.measure(Font::ui(size), &letter);
+    ui_text(frame, app, letter_x, rect, &letter, git_color(&p, change), clip);
     let name = winc_editor::display_name(&entry.path);
     let icon_x = letter_x + letter_w + GAP;
-    let icon_right = draw_file_icon(frame, p, (icon_x, cy), &name, clip);
+    let icon_right = draw_file_icon(frame, &p, (icon_x, cy), &name, clip);
     let name_x = icon_right + GAP;
     let name_w = (rect.right() - name_x - 4.0).max(0.0);
     ui_text(
@@ -475,9 +474,9 @@ fn draw_row(
         };
         let mut right = rect.right() - 8.0;
         for (label, target) in buttons {
-            let w = frame.measure(FontKind::Ui, size, &label) + 10.0;
+            let w = frame.measure(Font::ui(size), &label) + 10.0;
             let button = Rect::new(right - w, cy - 11.0, w, 22.0);
-            frame.rect_clipped(button, p.hover, 4.0, clip);
+            frame.rect_clipped(button,  4.0,  p.hover,  clip);
             ui_text(frame, app, button.x + 5.0, rect, &label, p.text, clip);
             app.hits.svn_commit.push((button, target));
             right = button.x - 6.0;
@@ -500,7 +499,7 @@ fn draw_footer(
     frame: &mut Frame<'_>,
     parts: &crate::app::svn::commit::SvnCommitParts,
 ) -> Option<Rect> {
-    let p = app.palette;
+    let p = app.palette.clone();
     let focused = app.focus == Focus::CommitMessage && app.svn_message_shown();
     field_box(app, frame, parts.card, p.sidebar_bg, focused, false);
 
@@ -545,7 +544,7 @@ fn draw_footer(
         Some(n) if n > 0 => Cow::Owned(format!("{} ({n})", t!("svn-commit-button"))),
         _ => Cow::Borrowed(t!("svn-commit-button")),
     };
-    let w = frame.measure(FontKind::Ui, size, &label) + 24.0;
+    let w = frame.measure(Font::ui(size), &label) + 24.0;
     let button = Rect::new(
         parts.button_row.right() - w,
         parts.button_row.y,
@@ -557,8 +556,8 @@ fn draw_footer(
     } else {
         (p.accent.alpha(0.12), p.accent.alpha(0.6))
     };
-    frame.rounded(button, fill, crate::theme::RADIUS_ROW);
-    let label_w = frame.measure(FontKind::Ui, size, &label);
+    frame.rounded(button, crate::theme::RADIUS_ROW, fill);
+    let label_w = frame.measure(Font::ui(size), &label);
     ui_text(
         frame,
         app,

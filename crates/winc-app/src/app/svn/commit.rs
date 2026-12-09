@@ -16,7 +16,7 @@ use winc_editor::git::Change;
 use crate::app::svn::Operation;
 use crate::app::{App, Focus, UserEvent, MESSAGE_LINE, MESSAGE_PAD};
 use crate::field::TextField;
-use winc_render::Rect;
+use cpui_render::Rect;
 use crate::theme::{SIDEBAR_HEADER, TOP_BAR_END};
 use winc_i18n::t;
 
