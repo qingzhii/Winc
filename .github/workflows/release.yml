@@ -65,11 +65,9 @@ jobs:
   remote-servers:
     name: Remote servers
     needs: prepare
-    # The runner choice is described at the top of this file.
-    runs-on: >-
-      ${{ (inputs.macos_runner == 'avrea'
-      || (inputs.macos_runner != 'github' && vars.RELEASE_MACOS_RUNNER == 'avrea'))
-      && 'avrea-macos-26-8-vcpu' || 'macos-latest' }}
+    # 本 fork 在 ubuntu 上交叉构建静态 musl 的 Linux 服务端（rust-lld 无需 sysroot）；
+    # Darwin 服务端需要 Apple 的 SDK，这里不构建（macOS 宿主暂不支持）。
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -82,23 +80,15 @@ jobs:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/build-setup
         with:
-          target: aarch64-apple-darwin
+          target: x86_64-unknown-linux-musl
           source-sha: ${{ needs.prepare.outputs.source-sha }}
-      # One job builds every remote server, because a package cannot build the others' targets:
-      # the Linux ones are static and need only Rust's linker, the macOS ones need Apple's SDK.
       - name: Compile remote servers
-        run: cargo xtask server
+        run: cargo xtask server linux
       - name: Check the remote servers
         run: |
           for binary in target/remote-server/winc-server-Linux-x86_64 target/remote-server/winc-server-Linux-aarch64; do
-            # ELF: cross-built for Linux and only uploaded to hosts.
             file -b "$binary" | grep -q '^ELF 64-bit'
           done
-          darwin=target/remote-server/winc-server-Darwin
-          file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
-          file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
-          # An empty input ends the server at once; a killed or failed process would not exit 0.
-          "$darwin-arm64" </dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: remote-servers
