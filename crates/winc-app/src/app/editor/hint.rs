@@ -1,5 +1,5 @@
 //! 名字旁边的提示气泡：转到定义没有找到定义、未找到其他用法、光标处没有可以查找的名字时，
-//! 在光标所在的名字上方弹出一句话，而不是写在状态栏里。
+//! 在光标所在的名字上方弹出一句话，而不是写在状态栏里；跳转到诊断时以同样的气泡显示诊断说明。
 //!
 //! 气泡挂在文档中的位置上，随文档滚动；停留 [`HINT_DURATION`] 后淡出，按键、点击、滚动或
 //! 打开浮窗时立即淡出。
@@ -20,8 +20,10 @@ pub struct NameHint {
     pub text: String,
     /// 气泡挂在哪个文档上。
     pub doc: DocumentId,
-    /// 气泡挂在文档中的位置（字符偏移）：光标所在名字的开头。
+    /// 气泡挂在文档中的位置（字符偏移）：光标所在名字或诊断的开头。
     pub anchor: usize,
+    /// 说明诊断时为该位置的诊断卡片，气泡显示卡片而不显示 `text`；普通提示为 `None`。
+    pub(crate) card: Option<crate::app::lsp::card::DiagnosticCard>,
     /// 到这一刻开始淡出。
     until: Instant,
     /// 出现的动画；结束后为 `None`。
@@ -32,9 +34,14 @@ pub struct NameHint {
 
 impl App {
     /// 在光标所在的名字上方弹出提示 `text`；没有打开文档时改为写在状态栏。
-    pub(super) fn hint_at_name(&mut self, text: impl Into<String>) {
+    pub(in crate::app) fn hint_at_name(&mut self, text: impl Into<String>) {
         let text = text.into();
-        let Some(doc) = self.editor.active() else {
+        // 差异中没有提示所挂的位置（光标在差异的两侧，不在标签的文档中）：改在状态栏显示。
+        let Some(doc) = self
+            .editor
+            .active()
+            .filter(|d| d.diff.is_none() && !self.combined_active())
+        else {
             self.flash(text);
             return;
         };
@@ -42,17 +49,49 @@ impl App {
             || movement::word_at(doc.text(), doc.selection.head).0,
             |s| s.0,
         );
+        self.show_hint(anchor, text, None);
+    }
+
+    /// 在诊断卡片所挂的位置弹出该卡片。
+    pub(in crate::app) fn hint_diagnostic(&mut self, card: crate::app::lsp::card::DiagnosticCard) {
+        self.show_hint(card.at, String::new(), Some(card));
+    }
+
+    /// 在当前文档的 `anchor` 处弹出提示气泡；没有打开文档时不弹出。
+    fn show_hint(
+        &mut self,
+        anchor: usize,
+        text: String,
+        card: Option<crate::app::lsp::card::DiagnosticCard>,
+    ) {
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
         let id = doc.id;
         let fade_in = self.clock(POPUP_IN);
         self.jumps.name_hint = Some(NameHint {
             text,
             doc: id,
             anchor,
+            card,
             until: Instant::now() + HINT_DURATION,
             fade_in,
             fade_out: None,
         });
         self.request_redraw();
+    }
+
+    /// 立即去掉说明诊断的提示气泡；服务器停止或退出后诊断不再有效。
+    pub(in crate::app) fn forget_diagnostic_hint(&mut self) {
+        if self
+            .jumps
+            .name_hint
+            .as_ref()
+            .is_some_and(|hint| hint.card.is_some())
+        {
+            self.jumps.name_hint = None;
+            self.request_redraw();
+        }
     }
 
     /// 让提示气泡淡出；没有窗口（测试中）或动态效果关闭时直接去掉。

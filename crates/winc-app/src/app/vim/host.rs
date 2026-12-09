@@ -8,10 +8,14 @@ use winc_editor::{Command, Content, Document, FoldCommand, ModalPattern};
 use winc_vim::Scroll;
 use winc_vim::{AppCommand, Fold, Host, HostOption, Indentation, Input, Message, Place, Query};
 
+use super::preview::PreviewView;
+
 /// 宿主所需的视图参数，在借用文档之前算好。
 pub(super) struct View {
     /// 制表符的宽度（显示列）。
     pub(super) tab_width: usize,
+    /// 括号和引号的自动配对设置。
+    pub(super) auto_pairs: winc_config::AutoPairs,
     /// 翻页时移动的行数。
     pub(super) page: usize,
     /// 窗口中完整显示的文本行。
@@ -57,6 +61,8 @@ pub(super) enum Deferred {
     Yanked(usize, usize),
     /// 大写标记设在了当前文档的某个位置。
     GlobalMark(char, usize),
+    /// 把可编辑的 Markdown 预览滚动到该位置（逻辑像素）。
+    PreviewScroll(f32),
 }
 
 /// Vim 层对剪贴板的访问。
@@ -84,6 +90,8 @@ pub(super) struct DocHost<'a> {
     pub(super) pattern: &'a mut Option<(Query, ModalPattern)>,
     /// 处理结束后由应用执行的动作。
     pub(super) deferred: Vec<Deferred>,
+    /// 在可编辑的 Markdown 预览中时为预览的排版，显示行与滚动按排版计算。
+    pub(super) preview: Option<PreviewView<'a>>,
 }
 
 /// 返回文档 `doc` 在可以容纳 `rows` 个显示行的窗口中，光标可以停留的文本行。
@@ -106,6 +114,12 @@ impl DocHost<'_> {
     /// 按文档当前的滚动位置重新计算窗口中显示的行。
     fn refresh_visible(&mut self) {
         self.view.visible = visible_lines(self.doc, self.view.rows);
+    }
+
+    /// 返回仍然适用的预览排版和文档的文字：不在预览中、文字在本次按键中改变后返回 `None`。
+    fn preview(&self) -> Option<(&PreviewView<'_>, &ropey::Rope)> {
+        let preview = (self.preview.as_ref()).filter(|p| p.revision == self.doc.revision)?;
+        Some((preview, self.doc.text().rope()?))
     }
 
     /// 返回 `query` 的编译结果，与上一次的模式相同时沿用；无法编译时返回 `None`。
@@ -173,8 +187,12 @@ impl Host for DocHost<'_> {
             Input::Outdent => Command::Outdent,
             Input::IndentLine => Command::IndentLines,
         };
-        self.doc
-            .execute(command, self.view.page, self.view.tab_width);
+        self.doc.execute_with_auto_pairs(
+            command,
+            self.view.page,
+            self.view.tab_width,
+            self.view.auto_pairs,
+        );
     }
 
     fn open_line(&mut self, at: usize) {
@@ -239,11 +257,17 @@ impl Host for DocHost<'_> {
     }
 
     fn visible_lines(&self) -> Range<usize> {
-        self.view.visible.clone()
+        match self.preview() {
+            Some((preview, rope)) => preview.visible_lines(rope),
+            None => self.view.visible.clone(),
+        }
     }
 
     fn window_height(&self) -> usize {
-        self.view.rows.max(1)
+        match self.preview() {
+            Some((preview, _)) => preview.rows().max(1),
+            None => self.view.rows.max(1),
+        }
     }
 
     fn text_width(&self) -> usize {
@@ -251,11 +275,17 @@ impl Host for DocHost<'_> {
     }
 
     fn display_row(&self, pos: usize) -> Range<usize> {
-        self.doc.display_row_span(pos)
+        let row = self
+            .preview()
+            .and_then(|(preview, rope)| preview.display_row(rope, pos));
+        row.unwrap_or_else(|| self.doc.display_row_span(pos))
     }
 
     fn display_vertical(&self, pos: usize, delta: isize, _cell: usize) -> Option<usize> {
-        self.doc.display_vertical(pos, delta)
+        match self.preview() {
+            Some((preview, rope)) => preview.vertical(rope, pos, delta),
+            None => self.doc.display_vertical(pos, delta),
+        }
     }
 
     fn find(&mut self, query: &Query, from: usize, forward: bool) -> Option<(usize, usize)> {
@@ -301,6 +331,21 @@ impl Host for DocHost<'_> {
     }
 
     fn scroll(&mut self, scroll: Scroll) -> bool {
+        let revision = self.doc.revision;
+        if let Some(preview) = (self.preview.as_mut()).filter(|p| p.revision == revision) {
+            return match scroll {
+                Scroll::Lines(lines) => {
+                    let moved = preview.scroll_lines(lines);
+                    self.deferred.push(Deferred::PreviewScroll(preview.scroll));
+                    moved
+                }
+                Scroll::Reveal { line, place } => {
+                    self.deferred.push(Deferred::Reveal(line, place));
+                    true
+                }
+                Scroll::Columns(_) => false,
+            };
+        }
         match scroll {
             Scroll::Lines(lines) => {
                 let before = self.doc.scroll_line;

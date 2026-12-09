@@ -3,9 +3,9 @@
 use std::ops::Range;
 
 use winc_core::Lines;
+use winc_search::{Pattern, Replacement};
 
 use super::*;
-use crate::editing::search::{Pattern, unescape};
 
 /// 替换文档中 `matches` 列出的匹配（结果列表中仍保留的），作为一次可撤销的修改，返回替换的处数。
 ///
@@ -70,8 +70,15 @@ pub fn replace_in_file(
 /// 仅用于显示：在预览文本内原地展开（环视可以看到前后的字符）；展开失败时只按匹配到的那一段展开。
 /// 结果与真正替换时（按整行匹配）几乎总是相同。
 pub struct ReplacePreview {
-    regex: Option<Pattern>,
-    template: String,
+    template: PreviewTemplate,
+}
+
+/// 预览用的替换模板。
+enum PreviewTemplate {
+    /// 纯文本模式：按字面替换。
+    Literal(String),
+    /// 正则模式：已编译的查询和替换模板。
+    Regex(Pattern, Replacement),
 }
 
 impl ReplacePreview {
@@ -81,23 +88,22 @@ impl ReplacePreview {
             .regex
             .then(|| Pattern::new(&query.text, !query.case_sensitive, false).ok())
             .flatten();
-        let template = if regex.is_some() {
-            unescape(replacement, "\n")
-        } else {
-            replacement.to_owned()
+        let template = match regex {
+            Some(regex) => PreviewTemplate::Regex(regex, Replacement::new(replacement, "\n")),
+            None => PreviewTemplate::Literal(replacement.to_owned()),
         };
 
-        Self { regex, template }
+        Self { template }
     }
 
     /// 返回 `line` 中字节范围 `range` 处的匹配替换之后的文本。
     pub fn apply(&self, line: &str, range: Range<usize>) -> String {
-        let Some(regex) = &self.regex else {
-            return self.template.clone();
-        };
-        regex
-            .expand_at(line, (range.start, range.end), &self.template)
-            .or_else(|| regex.expand_first(line.get(range)?, &self.template))
-            .unwrap_or_else(|| self.template.clone())
+        match &self.template {
+            PreviewTemplate::Literal(text) => text.clone(),
+            PreviewTemplate::Regex(regex, template) => regex
+                .expand_at(line, (range.start, range.end), template)
+                .or_else(|| regex.expand_first(line.get(range)?, template))
+                .unwrap_or_else(|| template.as_str().to_owned()),
+        }
     }
 }

@@ -2,13 +2,18 @@
 //! 选字和复制、查找、绘制结果，以及（手动运行的）连上真实的辅助进程执行命令。
 
 mod blocks;
+mod docks;
 mod editor;
 mod find;
 mod groups;
 mod input;
+mod outputs;
+mod python;
+mod reopen;
+mod resize;
 mod run;
 mod shortcuts;
-mod split;
+mod sidebar;
 mod tabs;
 
 use super::editor::navigation::press;
@@ -25,7 +30,7 @@ const NONCE: &str = "0123456789abcdef";
 /// 打开终端面板，屏幕内容是本地终端仿真读入 `bytes` 之后的结果（不启动辅助进程）。
 pub(super) fn show_terminal(app: &mut App, bytes: &str) -> winc_pty::Terminal {
     app.config.terminal_enabled = Some(true);
-    app.terminal.open = true;
+    app.terminal.primary.open = true;
     app.terminal.height = terminal::DEFAULT_HEIGHT;
     app.relayout();
     let term = add_tab(app, "zsh", bytes);
@@ -94,183 +99,8 @@ fn only_messages_for_what_is_shown_need_a_repaint() {
     assert!(!t.message_is_shown(&bell));
 
     // 面板收起后，正在看的标签也不显示。
-    app.terminal.open = false;
+    app.terminal.primary.open = false;
     assert!(!app.terminal.message_is_shown(&blocks(active)));
-}
-
-#[test]
-fn the_visible_state_follows_what_the_tab_strip_and_status_bar_show() {
-    let dir = sample_folder("terminal-visible");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "");
-    add_tab(&mut app, "bash", "");
-    let hidden = app.terminal.tabs[0].id;
-    let title = |title: &str| FromHelper::Event {
-        tab: hidden,
-        event: Event::Title(title.to_owned()),
-    };
-
-    app.terminal_message(title("build"));
-    let before = app.terminal.visible_state();
-    // 标题没有变化：不需要重绘。
-    app.terminal_message(title("build"));
-    assert_eq!(app.terminal.visible_state(), before);
-    // 后台标签的名字显示在标签栏上。
-    app.terminal_message(title("test"));
-    assert_ne!(app.terminal.visible_state(), before);
-
-    // 面板收起后，标签名不可见，未读标记仍然显示在状态栏上。
-    app.terminal.open = false;
-    let closed = app.terminal.visible_state();
-    app.terminal_message(title("spinner"));
-    assert_eq!(app.terminal.visible_state(), closed);
-    app.terminal.tabs[0].unseen = Some(false);
-    assert_ne!(app.terminal.visible_state(), closed);
-}
-
-#[test]
-fn the_panel_takes_its_room_from_the_editor_card() {
-    let dir = sample_folder("terminal-layout");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let before = app.layout.editor;
-
-    show_terminal(&mut app, "");
-    let l = app.layout;
-    assert_eq!(l.terminal.h, terminal::DEFAULT_HEIGHT);
-    assert_eq!(l.terminal.bottom(), before.bottom());
-    assert_eq!(l.terminal.x, before.x);
-    assert_eq!(l.terminal.w, before.w);
-    assert_eq!(l.editor.bottom() + ISLAND_GAP, l.terminal.y);
-    assert_eq!(l.text.h, l.editor.h);
-    assert_eq!(l.terminal_divider.y, l.editor.bottom());
-
-    // 网格放得下的列数行数和面板一致。
-    let size = app.terminal_size();
-    let grid = terminal::grid_rect(l.terminal, app.fonts.terminal_line_height);
-    assert_eq!(
-        f32::from(size.cols),
-        (grid.w / app.metrics.terminal_cell).floor()
-    );
-    assert_eq!(
-        f32::from(size.rows),
-        (grid.h / app.fonts.terminal_line_height).floor()
-    );
-
-    // 窗口矮到放不下时面板不出现，编辑区保持原样。
-    app.terminal.height = 10_000.0;
-    app.relayout();
-    assert!(app.layout.terminal.h <= l.editor.h + l.terminal.h);
-    assert!(app.layout.editor.h >= terminal::EDITOR_MIN);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_terminal_has_its_own_font_size_and_zoom() {
-    let dir = sample_folder("terminal-font-size");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "");
-    let code = app.fonts.code;
-    // 没有单独设置时用默认字号，与编辑区的默认字号相同。
-    assert_eq!((app.fonts.terminal, code), (CODE_FONT, CODE_FONT));
-    assert_eq!(app.metrics.terminal_cell, app.metrics.cell);
-    let cols = app.terminal_size().cols;
-
-    // 终端字号变大：网格的列数变少，编辑区不变。
-    app.config.terminal_size = Some(code + 6.0);
-    app.apply_font_sizes();
-    assert!(app.metrics.terminal_cell > app.metrics.cell);
-    assert!(app.fonts.terminal_line_height > app.fonts.line_height);
-    assert!(app.terminal_size().cols < cols);
-    assert_eq!(app.fonts.code, code);
-
-    // 焦点在终端时改终端字号；⌘0 还原为默认字号。
-    app.focus = Focus::Terminal;
-    app.step_font_size(Some(true));
-    assert_eq!(app.config.terminal_size, Some(code + 7.0));
-    assert_eq!(app.config.editor_size, None);
-    assert!(
-        app.status
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("终端字号"))
-    );
-    app.step_font_size(None);
-    assert_eq!(app.config.terminal_size, None);
-    assert_eq!(app.fonts.terminal, code);
-
-    // 焦点在编辑区时只改编辑区字号，终端字号不变。
-    app.focus = Focus::Editor;
-    app.step_font_size(Some(true));
-    assert_eq!(app.config.editor_size, Some(code + 1.0));
-    assert_eq!(app.fonts.terminal, code);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn clicks_move_the_focus_and_the_gap_resizes_the_panel() {
-    let dir = sample_folder("terminal-mouse");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "$ ");
-    app.focus = Focus::Editor;
-    paint(&mut app);
-
-    let card = app.layout.terminal;
-    app.on_mouse_move(card.x + 100.0, card.y + 60.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    assert_eq!(app.focus, Focus::Terminal);
-
-    let text = app.layout.text;
-    app.on_mouse_move(text.x + 40.0, text.y + 10.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    assert_eq!(app.focus, Focus::Editor);
-
-    // 在两张卡片之间的间距上向上拖 50 逻辑像素：面板高度增加 50。
-    let gap = app.layout.terminal_divider;
-    let (x, y) = (gap.x + 200.0, gap.y + gap.h / 2.0);
-    app.on_mouse_move(x, y);
-    assert_eq!(app.pointer.hover, Hover::TerminalDivider);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x, y - 50.0);
-    app.on_mouse_up(MouseButton::Left);
-    assert_eq!(app.layout.terminal.h, card.h + 50.0);
-    assert_eq!(app.terminal.height, card.h + 50.0);
-
-    // 拖过头不到编辑区最小高度的一半：停在最小高度上，记下的也是这个高度。
-    let column_bottom = app.layout.terminal.bottom();
-    let top = app.layout.editor.y;
-    let near = top + terminal::EDITOR_MIN - terminal::EDITOR_MIN / 4.0;
-    app.on_mouse_move(x, y - 50.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x, near);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(!app.terminal.maximized);
-    assert_eq!(app.layout.editor.h, terminal::EDITOR_MIN);
-    assert_eq!(app.terminal.height, app.layout.terminal.h);
-
-    // 再拖过一半：吸附为最大化，面板铺满编辑区一栏；记下的仍是最大的平常高度。
-    let gap = app.layout.terminal_divider;
-    let (x, y) = (gap.x + 200.0, gap.y + gap.h / 2.0);
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x, 0.0);
-    assert!(app.terminal.maximized);
-    assert_eq!(app.layout.editor.w, 0.0);
-    assert_eq!(
-        app.layout.terminal.y,
-        app.layout.window.y + crate::theme::ISLAND_MARGIN
-    );
-    assert_eq!(app.layout.terminal.bottom(), column_bottom);
-    // 同一次拖动中往回拖：松开吸附，从最小高度继续拖。
-    app.on_mouse_move(x, y + 100.0);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(!app.terminal.maximized);
-    assert_eq!(app.layout.editor.h, terminal::EDITOR_MIN + 100.0);
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -305,17 +135,17 @@ fn only_command_shortcuts_reach_past_the_terminal() {
 
     // ⌃` 在终端里也认：焦点在终端时收起面板，焦点回编辑区；再按一次又打开。
     assert!(press(&mut app, &["ctrl"], Char('`')));
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Editor);
     assert!(press(&mut app, &["ctrl"], Char('`')));
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Terminal);
 
     // 模块关着时 ⌃` 不是快捷键，什么也不发生。
     app.stop_terminal();
     app.config.terminal_enabled = Some(false);
     assert!(!press(&mut app, &["ctrl"], Char('`')));
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert_eq!(app.layout.terminal.h, 0.0);
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -371,94 +201,9 @@ fn tabs_switch_close_and_take_the_panel_with_the_last_one() {
     assert!(press(&mut app, &["term"], Char('w')));
     assert_eq!(app.editor.documents.len(), documents);
     assert!(app.terminal.tabs.is_empty());
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(app.layout.terminal.h, 0.0);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_cursor_waits_for_the_prompt_after_return() {
-    let dir = sample_folder("terminal-settle");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let mut term = show_terminal(&mut app, "~/winc $ ls");
-    let mut step = |app: &mut App, bytes: &str| {
-        term.feed(bytes.as_bytes());
-        let frame = term.take_frame().unwrap();
-        app.terminal.tab_mut().unwrap().apply(frame);
-        app.terminal.tab().unwrap().settle.is_some()
-    };
-
-    // 回车（或 ⌃C）：shell 先换行，光标位于空行行首，此时不绘制光标；提示符出现以后再绘制。
-    assert!(step(&mut app, "\r\n"));
-    assert!(!step(&mut app, "~/winc $ "));
-
-    // 等不到提示符：超过 `SETTLE` 以后仍然在行首绘制光标。
-    assert!(step(&mut app, "\r\n"));
-    let later = Instant::now() + terminal::SETTLE;
-    assert_eq!(app.terminal_settle_tick(later), None);
-    assert!(app.terminal.tab().unwrap().settle.is_none());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_wheel_with_the_command_key_steps_the_terminal_font_size() {
-    let dir = sample_folder("terminal-wheel-font-size");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "line\r\n");
-    let before = ViewFonts::of(&app.config);
-    let card = app.layout.terminal;
-    app.on_mouse_move(card.x + 100.0, card.y + 80.0);
-    app.pointer.modifiers = if cfg!(target_os = "macos") {
-        winit::keyboard::ModifiersState::SUPER
-    } else {
-        winit::keyboard::ModifiersState::CONTROL
-    };
-    let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
-    app.on_wheel_event(notch, winit::event::TouchPhase::Moved);
-    // 鼠标在终端上：只调整终端的字号，焦点在哪里无关。
-    let after = ViewFonts::of(&app.config);
-    assert_eq!(
-        (after.terminal, after.code),
-        (before.terminal + 1.0, before.code)
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_wheel_scrolls_back_through_the_history() {
-    let dir = sample_folder("terminal-scroll");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let output: String = (1..=60).map(|i| format!("line {i}\r\n")).collect();
-    let term = show_terminal(&mut app, &output);
-    let rows = app.terminal.tab().unwrap().rows.len();
-    let tab = app.terminal.tab().unwrap();
-    assert_eq!(tab.max_scroll(), 61 - rows);
-
-    // 往上滚三行：看见的第一行往前三行，光标不画（不在可见范围）。
-    let card = app.layout.terminal;
-    app.on_mouse_move(card.x + 100.0, card.y + 80.0);
-    app.on_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
-    serve(&mut app, &term);
-    let tab = app.terminal.tab().unwrap();
-    assert_eq!(tab.scroll, 3);
-    let first = tab.line(tab.top()).unwrap().trimmed().to_string();
-    assert_eq!(first, format!("line {}", 61 - rows - 3 + 1));
-    paint(&mut app);
-
-    // 滚过头停在最早的一行；往下滚回到最新。
-    for _ in 0..50 {
-        app.on_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
-        serve(&mut app, &term);
-    }
-    let tab = app.terminal.tab().unwrap();
-    assert_eq!(tab.top(), tab.history.0);
-    assert_eq!(tab.line(tab.top()).unwrap().trimmed(), "line 1");
-    for _ in 0..50 {
-        app.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0));
-    }
-    assert_eq!(app.terminal.tab().unwrap().scroll, 0);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -485,8 +230,7 @@ fn dragging_selects_and_command_c_copies() {
 
     // 双击选中整个 `文件:行:列`。
     let at = cell_center(&app, 1, 12);
-    click(&mut app, at);
-    click(&mut app, at);
+    double_click(&mut app, at);
     assert!(press(&mut app, &["term"], Char('c')));
     assert_eq!(app.clipboard.copied.as_deref(), Some("src/main.rs:12:5"));
 
@@ -509,89 +253,6 @@ fn dragging_selects_and_command_c_copies() {
         Some("$ cargo build\nerror: src/main.rs:12:5 failed\n$")
     );
     paint(&mut app);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_panel_keeps_the_dragged_height_without_a_gap_under_the_tabs() {
-    let dir = sample_folder("terminal-no-gap");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "$ ");
-    let line = app.fonts.terminal_line_height;
-    let height = app.layout.terminal.h + (line / 2.0).round();
-    app.terminal.height = height;
-    app.relayout();
-    assert_eq!(app.layout.terminal.h, height);
-
-    // 上面没有内容：内容贴着标签栏，零头留在下面。
-    let top = app.terminal_view().y;
-    assert_eq!(app.terminal_grid().y, top);
-
-    // 上面有内容：网格贴着面板下边，零头处显示上一行的下半截。
-    let output: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
-    let term = add_tab(&mut app, "zsh", &output);
-    serve(&mut app, &term);
-    let grid = app.terminal_grid();
-    assert!(grid.y > top);
-    assert!(grid.y - top < line);
-    let tab = app.terminal.tab().unwrap();
-    let above = tab.row_at(tab.view_top() - 1).unwrap();
-    let terminal::ViewRow::Line(number) = above else {
-        panic!("上一行应当是普通的行");
-    };
-    assert!(tab.line(number).is_some(), "上一行要先取回来");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_wheel_moves_rows_by_pixels_and_clicks_follow_them() {
-    let dir = sample_folder("terminal-pixel-scroll");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "");
-    app.terminal.height = terminal::DEFAULT_HEIGHT + 7.0;
-    app.relayout();
-    let output: String = (0..80).map(|i| format!("line {i}\r\n")).collect();
-    let term = add_tab(&mut app, "zsh", &output);
-    app.relayout();
-    serve(&mut app, &term);
-    let lh = app.fonts.terminal_line_height;
-
-    // 每次滚动 3 逻辑像素：同一行每次都移动 3 逻辑像素。
-    let y_of = |app: &App, row: u64| {
-        let (first, origin) = app.terminal_origin();
-        origin + (row as f32 - first as f32) * lh
-    };
-    let row = app.terminal.tab().unwrap().view_top();
-    let mut last = y_of(&app, row);
-    for _ in 0..40 {
-        app.terminal_wheel(3.0);
-        serve(&mut app, &term);
-        let y = y_of(&app, row);
-        assert!((y - last - 3.0).abs() < 1.01, "移动了 {}", y - last);
-        last = y;
-    }
-
-    // 点在视口最上面只露出一部分的行上：选中的就是这一行。
-    let tab = app.terminal.tab().unwrap();
-    let (first, origin) = app.terminal_origin();
-    let top = app.terminal_view().y;
-    assert!(origin < top);
-    let line = tab.row_at(first).unwrap().line(tab);
-    let x = app.terminal_view().x + app.metrics.terminal_cell * 0.5;
-    app.on_mouse_move(x, top + 0.5);
-    app.on_mouse_down(MouseButton::Left);
-    let tab = app.terminal.tab().unwrap();
-    assert_eq!(tab.selection.map(|s| s.anchor.line), Some(line));
-    app.on_mouse_up(MouseButton::Left);
-
-    // 翻到顶后不再动，第一行贴着标签栏；键入回到最新的输出，不留不足一行的滚动量。
-    app.terminal_wheel(1.0e7);
-    assert_eq!(app.terminal.tab().unwrap().viewport(), (0, 0.0));
-    assert_eq!(app.terminal_origin().1, top);
-    app.terminal_wheel(-lh * 0.5);
-    let tab = app.terminal.tab().unwrap();
-    assert!(tab.scroll_frac > 0.0 && tab.view_top() > 0);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -932,157 +593,6 @@ fn only_the_tab_in_view_reflows_when_the_width_changes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 大小连续变化时（例如拖着窗口边缘）：静止之后的第一次变化立即发，紧接着的变化等大小稳定后
-/// 只发最后的尺寸；中途回到已发出的尺寸时不发。
-#[test]
-fn rapid_size_changes_send_only_the_final_size() {
-    let dir = sample_folder("terminal-resize-burst");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "$ ");
-    let log = app.attach_recording_helper(&dir);
-    let resized = |app: &App| {
-        (app.sent_to_helper(&log).iter())
-            .filter_map(|m| match m {
-                winc_pty::protocol::ToHelper::Resize { size, .. } => Some(size.cols),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    settle_terminal_size(&mut app);
-    let start = app.terminal_size().cols;
-    let toggle = |app: &mut App| {
-        app.toggle_sidebar();
-        app.relayout();
-        // 上一个尺寸重排好的一帧已经回来。
-        app.terminal.tabs[0].resizing = None;
-    };
-    toggle(&mut app);
-    let wide = app.terminal_size().cols;
-    assert_ne!(wide, start);
-    assert_eq!(resized(&app), [wide]);
-    // 紧接着的几次变化：调试构建中两次之间可能超过 `RESIZE_SETTLE`，先把上一次变化记为刚刚发生。
-    for _ in 0..3 {
-        let tab = &mut app.terminal.tabs[0];
-        tab.settling = tab
-            .settling
-            .map(|(size, _)| (size, std::time::Instant::now()));
-        toggle(&mut app);
-    }
-    assert_eq!(resized(&app), [wide], "仍在变化时不发");
-    settle_terminal_size(&mut app);
-    assert_eq!(resized(&app), [wide, start]);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn reverse_video_keeps_default_text_visible() {
-    let image = |bytes: &str| {
-        let mut app = blank_app(true);
-        show_terminal(&mut app, bytes);
-        paint(&mut app);
-        let renderer = app.frame.renderer.as_ref().unwrap();
-        renderer.image().unwrap().pixels.clone()
-    };
-    let reversed = "\x1b[?25l\x1b[?5h";
-    assert_ne!(image(&format!("{reversed}text")), image(reversed));
-}
-
-/// 方块元素铺满格子：上下两行之间不露出底色。
-#[test]
-fn block_elements_leave_no_gap_between_rows() {
-    let mut app = blank_app(true);
-    show_terminal(&mut app, "\x1b[?25l█\r\n█");
-    let mut scale = 1.0;
-    let renderer = app.frame.renderer.as_mut().unwrap();
-    renderer.draw(|frame| scale = frame.scale());
-    paint(&mut app);
-    let (x, y) = cell_center(&app, 0, 0);
-    let lh = app.fonts.terminal_line_height;
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-    let pixel = |y: f32| {
-        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
-        image.pixels[y * image.width as usize + x]
-    };
-    let mut at = y;
-    while at < y + lh {
-        assert_eq!(pixel(at), pixel(y), "第一行中线往下 {} 处", at - y);
-        at += 1.0 / scale;
-    }
-}
-
-/// 回归：对比度保护不改变以颜色拼接图形的字符。字色与底色接近的方块按程序指定的字色绘制，
-/// 与前一段的底色衔接。
-#[test]
-fn contrast_protection_keeps_shape_characters_seamless() {
-    let mut app = blank_app(false);
-    assert!(app.terminal_contrast() > 1.0);
-    // 第一格是黄底的空格，第二格是黄字绿底的方块：方块应与第一格的底色相同。
-    let (yellow, green) = ("215;153;33", "104;157;106");
-    let bytes = format!("\x1b[?25l\x1b[48;2;{yellow}m \x1b[38;2;{yellow};48;2;{green}m█");
-    show_terminal(&mut app, &bytes);
-    let mut scale = 1.0;
-    let renderer = app.frame.renderer.as_mut().unwrap();
-    renderer.draw(|frame| scale = frame.scale());
-    paint(&mut app);
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-    let pixel = |col: usize| {
-        let (x, y) = cell_center(&app, 0, col);
-        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
-        image.pixels[y * image.width as usize + x] & 0x00ff_ffff
-    };
-    assert_eq!(pixel(0), 0x00d7_9921);
-    assert_eq!(pixel(1), pixel(0));
-}
-
-/// 回归：Powerline 分隔符的字形低于行高，相邻格子的色块在其上下露出。
-#[test]
-fn powerline_separators_fill_the_cell_height() {
-    // 左半圆、黄底的空格、右向三角。
-    let yellow = "215;153;33";
-    let (round, wedge) = ('\u{e0b6}', '\u{e0b0}');
-    let bytes = format!(
-        "\x1b[?25l\x1b[38;2;{yellow}m{round}\x1b[0;48;2;{yellow}m \x1b[0;38;2;{yellow}m{wedge}"
-    );
-    // 各种字号：格子的宽度不是整数个物理像素时，平边同样与相邻的色块对齐。
-    for size in [11.0, 12.0, 13.0, 14.0, 15.0, 17.0] {
-        let mut app = blank_app(false);
-        app.config.terminal_size = Some(size);
-        app.apply_font_sizes();
-        show_terminal(&mut app, &bytes);
-        let mut scale = 1.0;
-        let renderer = app.frame.renderer.as_mut().unwrap();
-        renderer.draw(|frame| scale = frame.scale());
-        paint(&mut app);
-        let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-        let yellow = |x: usize, y: usize| {
-            image.pixels[y * image.width as usize + x] & 0x00ff_ffff == 0x00d7_9921
-        };
-        // 从黄底的那一格的中心量出这一行的上下边，不依赖字体的度量。
-        let (x, y) = cell_center(&app, 0, 1);
-        let (x, y) = ((x * scale) as usize, (y * scale) as usize);
-        assert!(yellow(x, y), "字号 {size}");
-        let top = (0..=y).rev().take_while(|&y| yellow(x, y)).last().unwrap();
-        let bottom = (y..).take_while(|&y| yellow(x, y)).last().unwrap();
-        // 每一行上黄色从中间那一格的中心向左、向右各延伸多少个物理像素。
-        let reach = |y: usize, left: bool| {
-            let step = |n: &usize| yellow(if left { x - n } else { x + n }, y);
-            (1..x).take_while(step).count()
-        };
-        // 最上面一行三角的尖端不足一个像素：向右量到的就是中间那一格的右边缘。向左的距离
-        // 与它相差不超过一个像素。
-        let edge = reach(top, false);
-        // 半圆的平边和三角的底边紧贴中间那一格，从上到下没有缺口。
-        for y in top + 4..=bottom - 4 {
-            let row = y - top;
-            assert!(reach(y, true) >= edge + 3, "字号 {size}，半圆，第 {row} 行");
-            assert!(reach(y, false) > edge, "字号 {size}，三角，第 {row} 行");
-        }
-        // 圆弧和斜边之外是底色：靠上的一行到不了相邻那一格的另一侧。
-        let across = 3 * edge - 2;
-        assert!(reach(top + 4, true) < across && reach(top + 4, false) < across);
-    }
-}
-
 /// 回归：远端主机的集成脚本和 shell 列表尚未准备完时恢复终端标签。
 #[cfg(unix)]
 #[test]
@@ -1094,7 +604,7 @@ fn restored_remote_tabs_wait_for_the_shell_setup() {
     let dir = sample_folder("terminal-remote-setup");
     let mut app = app_with(&dir.join("short.rs"), true);
     app.config.terminal_enabled = Some(true);
-    app.terminal.open = true;
+    app.terminal.primary.open = true;
     app.terminal.height = terminal::DEFAULT_HEIGHT;
     let log = app.attach_recording_helper(&dir);
     let started = |app: &App| -> Vec<String> {
@@ -1126,7 +636,7 @@ fn restored_remote_tabs_wait_for_the_shell_setup() {
     let shot = |app: &mut App| {
         paint(app);
         let renderer = app.frame.renderer.as_ref().unwrap();
-        renderer.image().unwrap().pixels.clone()
+        renderer.snapshot().unwrap().pixels.clone()
     };
     let waiting = shot(&mut app);
     let want = std::mem::take(&mut app.terminal.want);
@@ -1274,75 +784,6 @@ fn the_shell_menu_starts_the_chosen_shell_and_remembers_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 标签开始收窄之后再新建标签：「+」固定在最右端，不随新标签的动画移动，直到标签最窄。
-#[test]
-fn the_new_button_stays_put_once_the_tabs_narrow() {
-    use crate::app::terminal::strip::{TAB_MIN, TAB_SQUEEZED};
-    let mut app = blank_app(true);
-    show_terminal(&mut app, "$ ");
-    // 动画冻结在起点：新标签宽度为零，其他标签已经收窄。
-    app.terminal.strip.frozen = Some(std::time::Duration::ZERO);
-    let new = |app: &App| {
-        let hits = &app.hits.terminal;
-        let hit = hits.iter().find(|(_, h)| *h == terminal::HeaderHit::New);
-        hit.unwrap().0.x
-    };
-    let mut pinned = None;
-    let mut narrowed = 0;
-    for _ in 0..30 {
-        let _ = add_tab(&mut app, "cargo", "");
-        paint(&mut app);
-        let widths = &app.terminal.strip.sizes;
-        if widths.iter().any(|&w| w < TAB_MIN) {
-            narrowed += 1;
-            let at = *pinned.get_or_insert(new(&app));
-            assert_eq!(new(&app), at, "{} 个标签", widths.len());
-        }
-    }
-    assert!(narrowed > 5, "覆盖了变窄的整个过程：{narrowed}");
-    let widths = &app.terminal.strip.sizes;
-    assert!(widths.iter().all(|&w| w == TAB_SQUEEZED));
-}
-
-/// 输入文字时清除选区，⌘C 不会复制旧内容。
-#[test]
-fn typing_clears_the_selection() {
-    use crate::app::terminal::{Point, Selection, Unit};
-    let mut app = blank_app(true);
-    show_terminal(&mut app, "hello\r\n");
-    let line = app.terminal.tab().unwrap().top();
-    app.terminal.tab_mut().unwrap().selection = Some(Selection {
-        anchor: Point { line, col: 0 },
-        head: Point { line, col: 3 },
-        unit: Unit::Char,
-    });
-    app.terminal_commit("中");
-    assert!(app.terminal.tab().unwrap().selection.is_none());
-}
-
-/// ⇧ 单击保留选区起点并移动终点。
-#[test]
-fn shift_click_extends_the_selection() {
-    let mut app = blank_app(true);
-    show_terminal(&mut app, "one two three\r\nfour five\r\n");
-    paint(&mut app);
-    app.on_mouse_move(cell_center(&app, 0, 2).0, cell_center(&app, 0, 2).1);
-    app.on_mouse_down(winit::event::MouseButton::Left);
-    let (x, y) = cell_center(&app, 0, 6);
-    app.on_mouse_move(x, y);
-    app.on_mouse_up(winit::event::MouseButton::Left);
-    let anchor = app.terminal.tab().unwrap().selection.unwrap().anchor;
-
-    app.pointer.modifiers = winit::keyboard::ModifiersState::SHIFT;
-    let (x, y) = cell_center(&app, 1, 3);
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(winit::event::MouseButton::Left);
-    app.on_mouse_up(winit::event::MouseButton::Left);
-    let selection = app.terminal.tab().unwrap().selection.unwrap();
-    assert_eq!(selection.anchor, anchor);
-    assert_eq!(selection.head.line, anchor.line + 1);
-}
-
 /// 拖选超出内容区时持续滚动，鼠标静止时同样滚动，到达顶部后停止。
 #[test]
 fn dragging_past_the_edge_keeps_scrolling() {
@@ -1411,66 +852,4 @@ fn option_click_moves_the_shell_cursor_at_the_prompt() {
     app.on_mouse_up(winit::event::MouseButton::Left);
     assert_eq!(inputs(&app).len(), sent);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn combining_marks_and_underline_styles_are_drawn() {
-    // 同一行文字按 `bytes` 画好以后的画面。
-    let image = |bytes: &str| {
-        let mut app = blank_app(false);
-        show_terminal(&mut app, bytes);
-        paint(&mut app);
-        app.frame
-            .renderer
-            .as_ref()
-            .unwrap()
-            .image()
-            .unwrap()
-            .pixels
-            .clone()
-    };
-    // NFD 的「é」（`e` 加组合重音符）：重音符画出来，与不带重音符的 `e` 不同。
-    assert_ne!(image("cafe\u{301}"), image("cafe"));
-    // 波浪线、点线、虚线各有各的画法，不都画成直线。
-    let single = image("\x1b[4:1mtext\x1b[0m");
-    for style in 3..=5 {
-        let styled = image(&format!("\x1b[4:{style}mtext\x1b[0m"));
-        assert_ne!(styled, single, "下划线样式 {style}");
-    }
-}
-
-/// 面板在右边、最大化且侧栏收起时铺到窗口左边：标签让开侧栏开关，开关仍画在上面、点得到；
-/// ⌘P 面板浮在面板上。
-#[test]
-fn a_maximized_terminal_on_the_right_leaves_the_sidebar_toggle_usable() {
-    let dir = sample_folder("term-max-right");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    show_terminal(&mut app, "$ ");
-    app.config.terminal_right = Some(true);
-    app.toggle_sidebar();
-    app.panels.sidebar.motion = None;
-    app.terminal.maximized = true;
-    app.relayout();
-    let (l, toggle) = (app.layout, app.layout.sidebar_button);
-    assert_eq!(l.editor.w, 0.0);
-    assert_eq!(l.terminal.x, l.editor.x);
-    assert!(l.terminal.x < toggle.x, "面板伸到开关下面");
-    paint(&mut app);
-    let tab = (app.hits.terminal.iter())
-        .find(|(_, hit)| matches!(hit, terminal::HeaderHit::Tab(..)))
-        .map(|(rect, _)| *rect)
-        .unwrap();
-    assert!(tab.x >= toggle.right(), "标签让开开关");
-    click(
-        &mut app,
-        (toggle.x + toggle.w / 2.0, toggle.y + toggle.h / 2.0),
-    );
-    assert!(app.panels.sidebar.visible, "点开关展开侧栏");
-
-    // ⌘P 面板没有编辑区可放，浮在整栏中间。
-    app.run_action(crate::keymap::Action::QuickOpen);
-    let (picker, terminal) = (app.layout.picker, app.layout.terminal);
-    assert!(picker.w > 0.0);
-    assert!(picker.x > terminal.x && picker.right() < terminal.right());
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -51,7 +51,8 @@ impl Document {
         }
         // 先把高亮状态推进到文件末尾，才能知道哪些行在多行字符串里。
         let last = self.text.line_count().saturating_sub(1);
-        self.highlight_state(last, usize::MAX);
+        self.highlighter
+            .prepare_exact_range(&self.text, 0..last + 1);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| crate::document::starts_quoted(highlighter, text, line);
@@ -107,54 +108,7 @@ impl Document {
 
         let ranges = self.fold_ranges(tab_width);
         let line = self.text.line_of(self.selection.head);
-        let collapsed = |folds: &Folds, r: &FoldRange| folds.has(r.start);
-        // 包住光标所在行的块，从内层到外层。
-        let around: Vec<FoldRange> = ranges
-            .iter()
-            .rev()
-            .filter(|r| r.start <= line && line <= r.end)
-            .copied()
-            .collect();
-        let inside = |outer: FoldRange| -> Vec<FoldRange> {
-            ranges
-                .iter()
-                .filter(|r| outer.start <= r.start && r.end <= outer.end)
-                .copied()
-                .collect()
-        };
-
-        let mut fold = Vec::new();
-        let mut unfold = Vec::new();
-        match command {
-            FoldCommand::Fold => fold.extend(around.iter().find(|r| !collapsed(&self.folds, r))),
-            FoldCommand::Unfold => unfold.extend(around.iter().find(|r| collapsed(&self.folds, r))),
-            FoldCommand::Toggle => {
-                if let Some(r) = around.first() {
-                    if collapsed(&self.folds, r) {
-                        unfold.push(*r);
-                    } else {
-                        fold.push(*r);
-                    }
-                }
-            }
-            FoldCommand::FoldRecursively => {
-                if let Some(&r) = around.first() {
-                    fold.extend(inside(r));
-                }
-            }
-            FoldCommand::UnfoldRecursively => {
-                if let Some(&r) = around.first() {
-                    unfold.extend(inside(r));
-                }
-            }
-            FoldCommand::FoldAll => fold.extend_from_slice(&ranges),
-            FoldCommand::FoldLevel(level) => fold.extend(
-                ranges
-                    .iter()
-                    .filter(|r| r.level == level && !(r.start <= line && line <= r.end)),
-            ),
-            FoldCommand::UnfoldAll => {}
-        }
+        let (fold, unfold) = command.plan(&ranges, line, |start| self.folds.has(start));
 
         // `unfold` 与 `ranges` 一样按开头行排序。
         let starts: Vec<usize> = unfold.iter().map(|r| r.start).collect();
@@ -302,7 +256,8 @@ impl Document {
     /// 否则日志每追加一行、标准输入每读到一段，下一帧都要把整个文件重新断行。
     pub(crate) fn appended(&mut self, first: usize) {
         let last = self.text.line_count() - 1;
-        (self.folds).edit_wrap(&self.text, (first, first, last), &self.whole);
+        let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+        (self.folds).edit_wrap(&self.text, (first, first, last), (&self.whole, inlays));
         self.refresh_folds();
     }
 

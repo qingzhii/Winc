@@ -497,6 +497,27 @@ pub fn link_target(doc_dir: Option<&Path>, root: Option<&Path>, file: &Path) -> 
     escape_link_path(&link_path(doc_dir, root, file))
 }
 
+/// 返回名字 `name` 作为链接地址中一段的写法：空白、控制字符和在地址中另有含义的字符（`%`、`#`、
+/// `?`、括号、尖括号、反斜杠）写成 `%XX`，其余原样写出。
+///
+/// 结果不需要 `<…>` 括起来，接在已输入的地址之后，整个地址仍可继续输入和补全。
+pub fn link_segment(name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let special = matches!(c, '%' | '#' | '?' | '(' | ')' | '<' | '>' | '\\');
+        if !special && !c.is_whitespace() && !c.is_control() {
+            out.push(c);
+            continue;
+        }
+        let mut buf = [0; 4];
+        for b in c.encode_utf8(&mut buf).bytes() {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// 返回链接中写的路径：在 `root` 或 `doc_dir` 之内时相对 `doc_dir`，否则为绝对路径。
 ///
 /// 远端主机上的文件（虚拟路径）的绝对路径写成那台主机上的路径，不写本机上的虚拟路径。

@@ -10,10 +10,11 @@ use super::*;
 ///
 /// 优先取 `error:`、`fatal:`、`! [rejected]`、`CONFLICT` 开头的行，没有这样的行时取第一行
 /// 非空的内容。这一行以冒号结尾时，`git` 在其后列出相关的文件（每行一个，以制表符缩进，与
-/// 语言无关）：最多 [`LISTED_FILES`] 个文件名接在冒号后面，其余写成省略号。
+/// 语言无关）：最多 [`LISTED_FILES`] 个文件名接在冒号后面，其余写成省略号。进度改写的行只看
+/// 最后的内容（见 [`settled`]）。
 pub(super) fn failure(output: &[u8]) -> String {
     // 不支持 `WSL_UTF8` 的 `wsl.exe` 以 UTF-16 输出，去掉 NUL 后 ASCII 范围的内容仍然可读。
-    let text = String::from_utf8_lossy(output).replace('\0', "");
+    let text = settled(&String::from_utf8_lossy(output).replace('\0', ""));
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let explains = |l: &&str| {
         let l = l.trim();
@@ -93,10 +94,21 @@ pub(super) fn unnamed(stderr: &[u8], rev: &str) -> bool {
         .any(|line| line.starts_with(&prefix))
 }
 
+/// 返回 `text` 中各行最终显示的内容：进度（`--progress`）以回车反复改写同一行，每行只保留回车
+/// 分隔的最后一段非空内容。
+fn settled(text: &str) -> String {
+    let lines = text.lines().map(|line| {
+        (line.rsplit('\r'))
+            .find(|part| !part.trim().is_empty())
+            .unwrap_or_default()
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// 返回成功时 `git` 给出的结论，即输出中最后一行非空的内容（例如「Already up to date.」
-/// 「Fast-forward」）。
+/// 「Fast-forward」）；进度改写的行只看最后的内容（见 [`settled`]）。
 pub(super) fn summary(output: &[u8]) -> String {
-    let text = String::from_utf8_lossy(output);
+    let text = settled(&String::from_utf8_lossy(output));
     text.lines()
         .map(str::trim)
         .rfind(|l| !l.is_empty())
@@ -400,6 +412,65 @@ pub(super) fn parse_diff_tree(output: &[u8], root: &Path) -> Vec<CommitFile> {
         file.lines = added.zip(removed);
     }
     files
+}
+
+/// 解析 `git diff --numstat -z` 的输出，返回各文件的文本增删行数。
+///
+/// 每条记录为 `加\t删\t路径\0`；改名或复制时路径为空，其后紧跟 `旧路径\0新路径\0`，以新路径为键。
+/// 二进制文件（`-`）与无文本行变更（`0\t0`）跳过。路径相对于 `root`，返回绝对路径。
+pub(super) fn parse_numstat(output: &[u8], root: &Path) -> HashMap<PathBuf, (usize, usize)> {
+    let mut stats = HashMap::new();
+    let mut fields = output.split(|b| *b == 0);
+    let path = |bytes: &[u8]| root.join(bytes_to_path(bytes));
+    while let Some(record) = fields.next() {
+        if record.is_empty() {
+            break;
+        }
+        let mut parts = record.splitn(3, |b| *b == b'\t');
+        let number = |part: Option<&[u8]>| std::str::from_utf8(part?).ok()?.parse::<usize>().ok();
+        let (added, removed) = (number(parts.next()), number(parts.next()));
+        let Some(rest) = parts.next() else {
+            continue;
+        };
+        let target = if rest.is_empty() {
+            // 改名或复制：后面依次是旧路径、新路径。
+            let Some(_old) = fields.next() else { break };
+            let Some(new) = fields.next() else { break };
+            new
+        } else {
+            rest
+        };
+        if let (Some(added), Some(removed)) = (added, removed)
+            && (added > 0 || removed > 0)
+        {
+            stats.insert(path(target), (added, removed));
+        }
+    }
+    stats
+}
+
+/// 解析 `git grep -c -z` 的输出，返回各文件按新增计的行数；行数为 0 的文件不记入。
+///
+/// 每条记录为「路径 NUL 行数 LF」：路径按 NUL 定界，其中可以有换行符。
+pub(super) fn parse_grep_counts(
+    mut output: &[u8],
+    root: &Path,
+) -> HashMap<PathBuf, (usize, usize)> {
+    let mut stats = HashMap::new();
+    while let Some(nul) = memchr::memchr(0, output) {
+        let (path, rest) = (&output[..nul], &output[nul + 1..]);
+        let Some(end) = memchr::memchr(b'\n', rest) else {
+            break;
+        };
+        let count = std::str::from_utf8(&rest[..end])
+            .ok()
+            .and_then(|n| n.parse().ok());
+        if let Some(added) = count.filter(|&n: &usize| n > 0) {
+            stats.insert(root.join(bytes_to_path(path)), (added, 0));
+        }
+        output = &rest[end + 1..];
+    }
+    stats
 }
 
 /// 解析 `git status --porcelain=v2 -z --branch` 的输出。

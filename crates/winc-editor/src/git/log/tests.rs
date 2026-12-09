@@ -131,51 +131,6 @@ fn only_one_request_runs_and_a_reload_meanwhile_fetches_again() {
     assert_eq!(view.begin(), None);
 }
 
-#[test]
-fn batches_grow_with_what_was_fetched() {
-    let mut view = LogView::new();
-    let mut fetched = 0;
-    for expected in [BATCH, BATCH, 2 * BATCH, 4 * BATCH] {
-        let request = view.begin().unwrap();
-        assert_eq!((request.skip, request.max), (fetched, expected));
-        let commits = (0..request.max)
-            .map(|i| commit(&(fetched + i).to_string(), &[]))
-            .collect();
-        view.finish(request.generation, Ok(commits));
-        assert!(!view.complete, "满了一批：还有");
-        fetched += request.max;
-    }
-    assert_eq!(view.commits.len(), 8 * BATCH);
-    // 很深的地方也不超过上限；不满所要的个数时视为取完。
-    view.commits
-        .extend((0..MAX_BATCH).map(|i| commit(&format!("deep {i}"), &[])));
-    let request = view.begin().unwrap();
-    assert_eq!(request.max, MAX_BATCH);
-    view.finish(request.generation, Ok(vec![commit("last", &[])]));
-    assert!(view.complete);
-}
-
-#[test]
-fn the_details_cache_keeps_the_latest_few() {
-    let mut view = LogView::new();
-    for i in 0..DETAILS_CACHE + 3 {
-        view.remember(Details {
-            oid: i.to_string(),
-            ..Details::default()
-        });
-    }
-    assert!(view.cached("0").is_none());
-    assert!(view.cached("3").is_some());
-    // 同一个提交再记一次时替换旧记录。
-    view.remember(Details {
-        oid: "3".into(),
-        message: Some("新".into()),
-        ..Details::default()
-    });
-    assert_eq!(view.cached("3").unwrap().message.as_deref(), Some("新"));
-    assert_eq!(view.cache.len(), DETAILS_CACHE);
-}
-
 /// 回归：日志每帧在全部提交里找 `HEAD` 所在的行；取回来时记下，重取之后重新记。
 #[test]
 fn the_head_row_is_noted_as_commits_arrive() {

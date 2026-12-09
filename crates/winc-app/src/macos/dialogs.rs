@@ -160,7 +160,7 @@ pub struct MenuItem<'a> {
 /// 菜单项左侧的图标：已绘制好的像素（预乘过透明度），`size` 是逻辑尺寸。
 pub struct MenuIcon<'a> {
     /// 图标的像素。
-    pub image: &'a Image,
+    pub image: &'a Snapshot,
     /// 图标的逻辑尺寸（宽，高）。
     pub size: (f32, f32),
 }
@@ -549,14 +549,18 @@ pub fn alert(
 
 /// 把 `stroke` 转成菜单项的快捷键：AppKit 的键字符和修饰键位。
 ///
-/// 无法表示的键（如小键盘键）返回 `None`。
+/// 无法表示的键（如小键盘键、鼠标键）返回 `None`。
 pub fn key_equivalent(stroke: crate::keymap::Stroke) -> Option<(String, usize)> {
     use crate::keymap::{KeyCode, Mods};
 
     // 功能键使用 AppKit 定义在 Unicode 私有区的字符（如 `NSUpArrowFunctionKey` 为 U+F700）。
     let key: char = match stroke.key {
         KeyCode::Char(c) => c,
-        KeyCode::Numpad(_) | KeyCode::Tap => return None,
+        KeyCode::Numpad(_)
+        | KeyCode::Tap
+        | KeyCode::MouseMiddle
+        | KeyCode::MouseBack
+        | KeyCode::MouseForward => return None,
         KeyCode::F(n) => char::from_u32(0xF704 + u32::from(n) - 1)?,
         KeyCode::Enter => '\r',
         KeyCode::Backspace => '\u{8}',

@@ -14,6 +14,11 @@ jobs:
       !github.event.release.prerelease && !contains(github.event.release.tag_name, '+') &&
       !contains(github.event.release.tag_name, '-')
     runs-on: ubuntu-24.04
+    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
+    # and after a maintainer approves the run. No deployment is recorded.
+    environment:
+      name: release
+      deployment: false
     container: archlinux:base-devel
     timeout-minutes: 15
     defaults:
@@ -34,9 +39,9 @@ jobs:
           WINC_ARCH_SIGNING_PRIVATE_KEY: ${{ secrets.WINC_ARCH_SIGNING_PRIVATE_KEY }}
           WINC_ARCH_SIGNING_PASSPHRASE: ${{ secrets.WINC_ARCH_SIGNING_PASSPHRASE }}
         run: |
-          : "${WINC_ARCH_SIGNING_PRIVATE_KEY:?Set the WINC_ARCH_SIGNING_PRIVATE_KEY repository secret}"
-          : "${WINC_ARCH_SIGNING_PASSPHRASE:?Set the WINC_ARCH_SIGNING_PASSPHRASE repository secret}"
-          : "${WINC_ARCH_SIGNING_FINGERPRINT:?Set the WINC_ARCH_SIGNING_FINGERPRINT repository secret}"
+          : "${WINC_ARCH_SIGNING_PRIVATE_KEY:?is not set in the release environment}"
+          : "${WINC_ARCH_SIGNING_PASSPHRASE:?is not set in the release environment}"
+          : "${WINC_ARCH_SIGNING_FINGERPRINT:?is not set in the release environment}"
           umask 077
           GNUPGHOME=$(mktemp -d)
           export GNUPGHOME

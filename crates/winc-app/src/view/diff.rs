@@ -7,9 +7,13 @@
 //! 文字的一侧。折叠的一段同样用带子连接。
 
 mod blame;
+mod code_fold;
 pub(super) mod combined;
 mod files;
+mod find;
+mod split;
 mod sticky;
+mod transfer;
 
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -23,13 +27,13 @@ use winc_editor::diff_view::{DiffSide, DiffView, LEFT, RIGHT, SideRow};
 use winc_i18n::t;
 
 use super::editor::{
-    HIGHLIGHT_BUDGET, caret_bar, draw_extra_caret, draw_glyphs, draw_modal_caret, draw_text_caret,
-    draw_whitespace_mark, trailing_whitespace, whitespace_shown,
+    caret_bar, draw_extra_caret, draw_glyphs, draw_modal_caret, draw_text_caret,
+    draw_whitespace_mark, whitespace_boundary, whitespace_shown,
 };
 use super::*;
 use crate::app::diff::{DIFF_HSCROLL, DiffHScroll, DiffPane};
 use crate::app::vim::CaretShape;
-use crate::app::{DIFF_TEXT_PAD, DiffParts, DiffTarget, Focus, HunkKind, diff_parts};
+use crate::app::{DIFF_TEXT_PAD, DiffParts, DiffTarget, Focus, HunkKind};
 use crate::icons::Direction;
 use crate::layout::{GIT_LANE, Ruler, editor_content_height};
 
@@ -73,7 +77,7 @@ fn draw_fade(
     }
     let left = 1.0 - fade.clock.linear();
     let alpha = left * left;
-    let shade = kind_shade(app.palette, fade.kind);
+    let shade = kind_shade(&app.palette, fade.kind);
     let shade = DiffShade {
         line: shade.line.alpha(alpha),
         word: shade.word.alpha(alpha),
@@ -92,13 +96,13 @@ fn draw_fade(
         if y1 > y0 {
             frame.rect_clipped(
                 Rect::new(pane.x, y0, pane.w, y1 - y0),
-                shade.line,
                 0.0,
+                shade.line,
                 parts.body,
             );
         } else {
             let line = Rect::new(pane.x, y0 - 0.5, pane.w, 1.0);
-            frame.rect_clipped(line, shade.edge, 0.0, parts.body);
+            frame.rect_clipped(line, 0.0, shade.edge, parts.body);
         }
     }
     draw_ribbon(frame, parts.ribbon, spans[0], spans[1], shade, parts.body);
@@ -119,15 +123,15 @@ fn draw_hunk_focus(app: &App, frame: &mut Frame<'_>, pane: Rect, (y0, y1): (f32,
             let band = Rect::new(pane.x, y0, pane.w, y1 - y0);
             frame.rect_clipped(
                 band,
-                accent.alpha(PULSE_ALPHA * pulse.fade_out()),
                 0.0,
+                accent.alpha(PULSE_ALPHA * pulse.fade_out()),
                 clip,
             );
         }
-        frame.rect_clipped(Rect::new(pane.x, y0, MARK, y1 - y0), accent, 0.0, clip);
+        frame.rect_clipped(Rect::new(pane.x, y0, MARK, y1 - y0), 0.0, accent, clip);
     } else {
         let line = Rect::new(pane.x, y0 - MARK / 2.0, pane.w, MARK);
-        frame.rect_clipped(line, accent, 0.0, clip);
+        frame.rect_clipped(line, 0.0, accent, clip);
     }
 }
 
@@ -188,7 +192,7 @@ pub(super) fn draw_diff(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let Some(mut view) = app.editor.documents[index].diff.take() else {
         return;
     };
-    let parts = diff_parts(app.layout.editor, &view, app.metrics.cell);
+    let parts = app.diff_parts(&view);
     let doc = &app.editor.documents[index];
     let visible = f64::from(parts.body.h / app.fonts.line_height);
     // 滚动位置由两侧共用，各侧分别换算为自己的显示行（见 `DiffView::row_at`）。
@@ -224,6 +228,7 @@ pub(super) fn draw_diff(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     files::draw(app, frame, &parts, &mut hits);
     draw_overview(app, frame, &view, &parts, index);
 
+    hits.extend(split::hit(&parts));
     app.hits.diff = hits;
     app.editor.documents[index].diff = Some(view);
 }
@@ -240,9 +245,9 @@ fn draw_banner(
     let Some(banner) = &view.banner else {
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let bar = parts.banner;
-    frame.rect(bar, p.sidebar_bg);
+    frame.surface(bar, p.sidebar_bg);
     frame.rect(
         Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0),
         p.separator,
@@ -254,7 +259,7 @@ fn draw_banner(
 
     // 右端是「返回日志」。
     let back_text = t!("git-log-diff-back");
-    let back_w = frame.measure(FontKind::Ui, size, back_text) + 30.0;
+    let back_w = frame.measure(Font::ui(size), back_text) + 30.0;
     let back = Rect::new(bar.right() - 10.0 - back_w, y, back_w, BUTTON);
     let lit = |target| app.pointer.hover == Hover::Diff(target);
     draw_button(frame, p, back, bar, lit(DiffTarget::BannerBack), false);
@@ -272,10 +277,8 @@ fn draw_banner(
         back,
     );
     frame.text(
-        FontKind::Ui,
-        size,
-        back.x + 20.0,
-        baseline,
+        Font::ui(size),
+        (back.x + 20.0, baseline),
         back_text,
         ink,
         back,
@@ -297,24 +300,14 @@ fn draw_banner(
     icons::history(frame, (x + 6.0, bar.y + bar.h / 2.0), p.text_muted, clip);
     let x = x + 20.0;
     let version = &banner.version;
-    let end = frame.text(
-        FontKind::Mono,
-        size,
-        x,
-        baseline,
-        version,
-        p.text_muted,
-        clip,
-    );
+    let end = frame.text(Font::mono(size), (x, baseline), version, p.text_muted, clip);
     let mut x = end + 10.0;
     if !banner.subject.is_empty() {
         let room = (clip.right() - x).max(0.0);
         let subject = ellipsize(frame, &banner.subject, app.fonts.ui, room);
         x = frame.text(
-            FontKind::Ui,
-            app.fonts.ui,
-            x,
-            baseline,
+            Font::ui(app.fonts.ui),
+            (x, baseline),
             &subject,
             p.text,
             clip,
@@ -323,7 +316,7 @@ fn draw_banner(
     if !banner.detail.is_empty() {
         let room = (clip.right() - x).max(0.0);
         let detail = ellipsize(frame, &banner.detail, size, room);
-        frame.text(FontKind::Ui, size, x, baseline, &detail, p.text_dim, clip);
+        frame.text(Font::ui(size), (x, baseline), &detail, p.text_dim, clip);
     }
 }
 
@@ -339,9 +332,9 @@ fn draw_header(
     scroll: f64,
     hits: &mut Vec<(Rect, DiffTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let header = parts.header;
-    frame.rect(header, p.editor_bg);
+    frame.surface(header, p.editor_bg);
     frame.rect(
         Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0),
         p.separator,
@@ -406,7 +399,7 @@ fn draw_header(
     right -= 10.0;
     if view.is_identical() {
         let text = t!("editor-diff-identical");
-        let w = frame.measure(FontKind::Ui, app.fonts.ui_small, text);
+        let w = frame.measure(Font::ui(app.fonts.ui_small), text);
         right -= w;
         ui_text_small(frame, app, right, header, text, p.text_muted, header);
     } else {
@@ -418,7 +411,7 @@ fn draw_header(
             (format!("{} / {}", at + 1, view.hunks.len()), p.text_muted),
         ];
         for (text, color) in &parts_text {
-            let w = frame.measure(FontKind::Ui, app.fonts.ui_small, text);
+            let w = frame.measure(Font::ui(app.fonts.ui_small), text);
             right -= w;
             ui_text_small(frame, app, right, header, text, *color, header);
             right -= 8.0;
@@ -511,8 +504,8 @@ struct EditState {
     read_caret: Option<(usize, (usize, usize))>,
     /// Vim 模式的光标：（所在侧，（行，列），形状）；有时该侧不画竖线光标。
     modal: Option<(usize, (usize, usize), CaretShape)>,
-    /// 查找条打开时需要标出匹配的一侧（`LEFT` 或 `RIGHT`）；无需标出时为 `None`。
-    searched: Option<usize>,
+    /// 查找的一侧及该侧文字在查找文本中的起点。
+    searched: Option<(usize, usize)>,
 }
 
 /// 读取右侧对应文档的光标和选区；多光标只取右侧文档第 `lines` 行（左闭右开）内的部分。
@@ -548,7 +541,7 @@ fn edit_state(app: &App, view: &DiffView, lines: Range<usize>) -> EditState {
             read,
             read_caret,
             modal: modal.map(|(side, pos, shape)| (side, at(side, pos), shape)),
-            searched: snapshot,
+            searched: snapshot.map(|side| (side, 0)),
             ..EditState::default()
         };
     };
@@ -589,7 +582,7 @@ fn edit_state(app: &App, view: &DiffView, lines: Range<usize>) -> EditState {
         read_caret,
         modal,
         searched: (app.layout.search.h > 0.0 && app.bars.search.document() == Some(source.id))
-            .then_some(RIGHT),
+            .then_some((RIGHT, 0)),
     }
 }
 
@@ -707,7 +700,7 @@ fn draw_pane_rules(
     parts: &DiffParts,
     ends: [f32; 2],
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let body = parts.body;
     let rule = p.separator.alpha(p.separator.a * 0.7);
     for (side, x) in [
@@ -734,12 +727,10 @@ fn draw_line_number(
     number.clear();
     let _ = write!(number, "{}", line + 1);
     let x = pane.number_end - number.chars().count() as f32 * app.metrics.cell;
-    let p = app.palette;
+    let p = &*app.palette;
     frame.text(
-        FontKind::Mono,
-        app.fonts.code,
-        x,
-        baseline,
+        Font::mono(app.fonts.code),
+        (x, baseline),
         number,
         p.gutter_text,
         pane.gutter,
@@ -759,11 +750,12 @@ fn draw_body(
     edit: &EditState,
     hits: &mut Vec<(Rect, DiffTarget)>,
 ) -> Vec<DrawnRow> {
-    let p = app.palette;
+    let p = &*app.palette;
     let lh = app.fonts.line_height;
     let body = parts.body;
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
     let tab_width = app.editor.tab_width;
+    let brace = code_fold::matching_brace(view, edit);
     // 光标只在编辑区有焦点时绘制。
     let carets_shown = edit.editing && app.focus == Focus::Editor;
     // Vim 模式的光标所在的一侧不画竖线光标；空心的光标在编辑区没有焦点时仍然绘制。
@@ -797,6 +789,18 @@ fn draw_body(
         (unified || aligned).then(|| body.y + (view.hunk_pos(h) - pos) as f32 * lh - lift)
     };
     let drawn = drawn_rows(view, body, (scroll, shift), pos, lh);
+    let mut last = [None, None];
+    for row in &drawn {
+        if let SideRow::Line { line, .. } = view.rows[row.side][row.row] {
+            last[row.side] = last[row.side].max(Some(line));
+        }
+    }
+    for (side, line) in [&mut view.old, &mut view.new].into_iter().zip(last) {
+        if let Some(line) = line {
+            app.caches.highlight_pending |= !side.highlighter.prepare(&side.text, line);
+        }
+    }
+    let foldable = code_fold::foldable_lines(app, view, parts, &drawn);
     // 各段改动的暂存状态；文件不在提交视图里、只能按文件暂存时为空，不绘制任何勾选框。
     let kind = app.active_diff_kind();
     let inclusions: Vec<Pick> = (app.diff_entry(view)).map_or_else(Vec::new, |entry| {
@@ -805,7 +809,7 @@ fn draw_body(
     let mut chars: Vec<char> = Vec::with_capacity(256);
     let mut tokens = Vec::with_capacity(32);
     let mut number = String::new();
-    let view_wrap = view.wrap();
+    let view_wrap = [LEFT, RIGHT].map(|side| view.wrap(side));
 
     draw_fade(app, frame, view, parts, &row_y);
 
@@ -838,7 +842,7 @@ fn draw_body(
                 } else {
                     p.hover.alpha(p.hover.a * 0.6)
                 };
-                frame.rect_clipped(band, fill, 0.0, body);
+                frame.rect_clipped(band, 0.0, fill, body);
                 let icon = (pane.number_end - app.metrics.cell / 2.0, y + lh / 2.0);
                 let color = if hovered { p.text_muted } else { p.text_dim };
                 icons::up_down(frame, icon, color, pane.gutter);
@@ -883,7 +887,7 @@ fn draw_body(
             } else {
                 shade.line
             };
-            frame.rect_clipped(band, fill, 0.0, body);
+            frame.rect_clipped(band, 0.0, fill, body);
             // 单栏时行勾选框显示在加减号的位置。
             let line_check = hunk
                 .and_then(|h| inclusions.get(h))
@@ -894,10 +898,8 @@ fn draw_body(
             if unified && part == 0 && !line_check {
                 let sign = if side == LEFT { "−" } else { "+" };
                 frame.text(
-                    FontKind::Mono,
-                    app.fonts.code,
-                    parts.checks.right(),
-                    baseline,
+                    Font::mono(app.fonts.code),
+                    (parts.checks.right(), baseline),
                     sign,
                     p.gutter_text,
                     band,
@@ -910,6 +912,9 @@ fn draw_body(
                 draw_line_number(app, frame, &parts.panes[LEFT], line, baseline, &mut number);
             }
             draw_line_number(app, frame, &pane, line, baseline, &mut number);
+
+            let fold = (side, line, foldable[side].binary_search(&line).is_ok());
+            code_fold::draw_arrow(app, frame, view, (&pane, body), fold, y, hits);
         }
         // 已展开的未改动段：在重新折叠后第一个隐藏的行上绘制收起标记，位于右侧行号左边的留白
         // 中；悬停时颜色加深，点击后重新折叠该段。
@@ -954,26 +959,18 @@ fn draw_body(
         } else {
             &mut view.new
         };
+        let line_start = text_side.text.line_to_char(line);
         if loaded != Some((side, line)) {
             loaded = Some((side, line));
             line_chars(text_side, line, &mut chars);
-            breaks = match view_wrap {
+            breaks = match view_wrap[side] {
                 Some((width, tab)) => wrap::breaks(&chars, width, tab),
                 None => Breaks::default(),
             };
             prefix = std::cell::OnceCell::new();
-            let state = text_side
+            text_side
                 .highlighter
-                .state_at(&text_side.text, line, HIGHLIGHT_BUDGET);
-            app.caches.highlight_pending |= state.is_none();
-            let language = text_side.highlighter.language();
-            tokens.clear();
-            let _ = winc_syntax::highlight_line(
-                language,
-                &chars,
-                state.unwrap_or_default(),
-                &mut tokens,
-            );
+                .tokens(&text_side.text, line, &mut tokens);
         }
         // 本行各字符之前的格数在首次使用时计算一次，改动的字符、查找结果、选区、光标均按列查表。
         // 本段之外的列限制到本段的两端，绘制宽度为 0。
@@ -1018,33 +1015,29 @@ fn draw_body(
                 let x0 = origin_x + at(from) * app.metrics.cell;
                 let x1 = origin_x + at(to) * app.metrics.cell;
                 let rect = Rect::new(x0, y + 2.0, (x1 - x0).max(2.0), lh - 4.0);
-                frame.rect_clipped(rect, word, 3.0, pane.text);
+                frame.rect_clipped(rect, 3.0, word, pane.text);
             }
         }
 
         // 单栏布局中未改动的行只按右侧绘制一次；查找左侧时按左侧行号换算字符偏移。
         let search_start = match edit.searched {
-            Some(searched) if searched == side => Some(text_side.text.line_to_char(line)),
-            Some(LEFT) => old_line.map(|line| view.old.text.line_to_char(line)),
+            Some((searched, base)) if searched == side => Some(base + line_start),
+            Some((LEFT, base)) => old_line.map(|line| base + view.old.text.line_to_char(line)),
             _ => None,
         };
         if let Some(start) = search_start {
             let end = start + chars.len();
-            let current = app.bars.search.current_match();
-            for &(from, to) in app.bars.search.matches_in(start, end.max(start + 1)) {
-                let (a, b) = (from.max(start) - start, to.min(end).max(from) - start);
-                if b <= range.start || a >= range.end {
+            for &(from, to) in app.bars.search.matches_in(start, end) {
+                let (a, b) = (from.max(start) - start, to.min(end) - start);
+                let visible = range.contains(&a)
+                    || (a < range.start && b > range.start)
+                    || (from == to && last && a == range.end);
+                if !visible {
                     continue;
                 }
                 let x0 = origin_x + at(a) * app.metrics.cell;
                 let x1 = origin_x + at(b) * app.metrics.cell;
-                let color = if current == Some((from, to)) {
-                    p.search_current
-                } else {
-                    p.search_match
-                };
-                let rect = Rect::new(x0, y + 1.0, (x1 - x0).max(2.0), lh - 2.0);
-                frame.rect_clipped(rect, color, 3.0, pane.text);
+                find::mark(app, frame, (from, to), (x0, x1, y), pane.text);
             }
         }
 
@@ -1070,7 +1063,7 @@ fn draw_body(
                 };
             if x1 > x0 {
                 let rect = Rect::new(x0, y, x1 - x0, lh);
-                frame.rect_clipped(rect, p.selection, 0.0, pane.text);
+                frame.rect_clipped(rect, 0.0, p.selection, pane.text);
             }
         }
 
@@ -1090,7 +1083,21 @@ fn draw_body(
             let x0 = origin_x + at(from) * app.metrics.cell;
             let x1 = origin_x + at(to) * app.metrics.cell;
             let rect = Rect::new(x0, y + 1.0, (x1 - x0).max(2.0), lh - 2.0);
-            frame.rect_clipped(rect, color, 3.0, pane.text);
+            frame.rect_clipped(rect, 3.0, color, pane.text);
+        }
+
+        // 光标旁的括号和配对括号使用与普通编辑器相同的底色。
+        for pos in brace
+            .filter(|(brace_side, _)| *brace_side == side)
+            .into_iter()
+            .flat_map(|(_, (a, b))| [a, b])
+        {
+            let col = pos.saturating_sub(line_start);
+            if pos >= line_start && col < chars.len() && range.contains(&col) {
+                let x = origin_x + at(col) * app.metrics.cell;
+                let rect = Rect::new(x, y + 1.0, app.metrics.cell, lh - 2.0);
+                frame.rect_clipped(rect, 3.0, p.match_brace, pane.text);
+            }
         }
 
         // 整行从行首绘制（制表符的宽度取决于其在行内的位置），只显示本段的范围。
@@ -1105,7 +1112,7 @@ fn draw_body(
         // 空白符绘制在文字下方，使用与编辑区相同的设置。
         let whitespace = app.config.render_whitespace.unwrap_or_default();
         if whitespace != RenderWhitespace::None {
-            let trailing = trailing_whitespace(&chars);
+            let boundary = whitespace_boundary(whitespace, &chars);
             for col in range.clone() {
                 let Some(&c) = chars.get(col).filter(|c| matches!(c, ' ' | '\t')) else {
                     continue;
@@ -1114,7 +1121,7 @@ fn draw_body(
                     let mut near = selections[skip..].iter().take_while(|s| s.0.0 <= line);
                     near.any(|&(start, end)| start <= (line, col) && (line, col) < end)
                 };
-                if whitespace_shown(whitespace, col, trailing, in_selection) {
+                if whitespace_shown(whitespace, col, boundary, in_selection) {
                     let x = origin_x + at(col) * app.metrics.cell;
                     if x > clip.right() {
                         break;
@@ -1125,7 +1132,7 @@ fn draw_body(
             }
         }
 
-        draw_glyphs(
+        let cells = draw_glyphs(
             app,
             frame,
             &chars,
@@ -1136,12 +1143,18 @@ fn draw_body(
             clip,
         );
 
+        if last && view.collapsed_code_fold(side, line).is_some() {
+            let x = (origin_x + (cells + 1) as f32 * app.metrics.cell).round();
+            code_fold::draw_ellipsis(app, frame, (side, line), (x, y), pane.text, hits);
+        }
+
         // 光标处字符的位置与宽度；行尾与空行上的光标占一格。
         let place = |col: usize| {
             let width = Some((at(col + 1) - at(col)) * app.metrics.cell).filter(|w| *w > 0.0);
             let x = origin_x + at(col) * app.metrics.cell;
             (x, y, width.unwrap_or(app.metrics.cell))
         };
+
         // 其余光标与主光标同步闪烁；输入法组字只显示在主光标处，候选窗同样跟随主光标。
         if side == RIGHT && carets_shown {
             let skip = edit.carets.partition_point(|c| c.0 < line);
@@ -1174,6 +1187,8 @@ fn draw_body(
             caret_bar(app, frame, x, y, pane.text);
         }
     }
+
+    find::mark_empty_last_line(app, frame, view, parts, edit.searched, (scroll.x, ends));
 
     // 只读一侧的光标位于文件末尾换行符之后的空行时，绘制在最后一行下方。
     if let Some((side, (line, _))) = read_caret
@@ -1221,7 +1236,7 @@ fn draw_body(
     {
         let note = t!("editor-diff-empty-file");
         let text = parts.panes[side].text;
-        let w = frame.measure(FontKind::Ui, app.fonts.ui_small, note);
+        let w = frame.measure(Font::ui(app.fonts.ui_small), note);
         let row = Rect::new(text.x, body.y + 2.0 * lh, text.w, lh);
         let x = text.x + ((text.w - w) / 2.0).max(DIFF_TEXT_PAD);
         ui_text_small(frame, app, x, row, note, p.text_dim, text);
@@ -1229,6 +1244,22 @@ fn draw_body(
 
     // 带子：每段改动从左侧的改动行连接到右侧的改动行；一侧没有行时该侧绘制一道线。
     let ribbon = parts.ribbon;
+    // 并排时给行号栏的上下沿也画上与连接带相同的边线，使描边从左侧边线贯通到右侧边线。
+    let draw_gutter_edges =
+        |frame: &mut Frame<'_>, side: usize, (y0, y1): (f32, f32), edge: Color| {
+            let (x0, x1) = if side == LEFT {
+                (parts.panes[LEFT].text.right(), ribbon.x)
+            } else {
+                (ribbon.right(), parts.panes[RIGHT].text.x)
+            };
+            let w = (x1 - x0).max(0.0);
+            if w <= 0.0 || y1 <= y0 {
+                return;
+            }
+            for y in [y0, y1] {
+                frame.rect_clipped(Rect::new(x0, y - 0.5, w, 1.0), 0.0, edge, body);
+            }
+        };
     // 折叠的一段在两侧的位置不一定相同：用与折叠行相同的淡色底连接，表示两侧为同一段。
     if !unified {
         let fill = p.hover.alpha(p.hover.a * 0.6);
@@ -1244,6 +1275,8 @@ fn draw_body(
                 continue;
             }
             draw_ribbon(frame, ribbon, (l0, l0 + lh), (r0, r0 + lh), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, l0 + lh), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, r0 + lh), shade.edge);
         }
     }
     let hunks = if view.one_side_empty() {
@@ -1272,18 +1305,22 @@ fn draw_body(
         let end = l1.max(r1);
         if !unified && aligned {
             draw_ribbon(frame, ribbon, (l0, end), (r0, end), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, end), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, end), shade.edge);
         } else if !unified {
             draw_ribbon(frame, ribbon, (l0, l1), (r0, r1), shade, body);
+            draw_gutter_edges(frame, LEFT, (l0, l1), shade.edge);
+            draw_gutter_edges(frame, RIGHT, (r0, r1), shade.edge);
         }
         for (side, (y0, y1)) in [(LEFT, (l0, l1)), (RIGHT, (r0, r1))] {
             if !unified && aligned && y1 < end {
                 let pane = parts.panes[side];
                 let pad = Rect::new(pane.rect.x, y1, pane.rect.w, end - y1);
-                frame.rect_clipped(pad, shade.line.alpha(shade.line.a * 0.5), 0.0, body);
+                frame.rect_clipped(pad, 0.0, shade.line.alpha(shade.line.a * 0.5), body);
             } else if y0 == y1 && !unified {
                 let pane = parts.panes[side];
                 let line = Rect::new(pane.rect.x, y0 - 0.5, pane.rect.w, 1.0);
-                frame.rect_clipped(line, shade.edge, 0.0, body);
+                frame.rect_clipped(line, 0.0, shade.edge, body);
             }
         }
         if view.focus.is_some_and(|(focus, _)| focus == h) {
@@ -1296,21 +1333,20 @@ fn draw_body(
         }
     }
 
+    split::draw(app, frame, parts);
     // 改动勾选框与每段改动右侧的第一行（右侧没有行时为插入线）同高，勾选表示提交时包含该处改动。
     // 文件不在提交视图中时不绘制。
     if !inclusions.is_empty() {
         for (h, rows) in view.hunk_rows[RIGHT].iter().enumerate() {
             let mid = if let Some(y) = hunk_y(view, h) {
                 y + lh / 2.0
-            } else if rows.is_empty() {
-                row_y(RIGHT, rows.start)
             } else {
                 row_y(RIGHT, rows.start) + lh / 2.0
             };
             if mid < body.y || mid > body.bottom() {
                 continue;
             }
-            let mid = mid.max(body.y + 10.0);
+            let mid = mid.max(body.y + icons::LINE_BUTTON / 2.0);
             let c = (parts.include_x, mid);
             // 与左侧的「»」使用同一套线条图标（`icons::line_checkbox`），仅悬停时显示底色。
             let hovered = app.pointer.hover == Hover::Diff(DiffTarget::Include(h));
@@ -1334,36 +1370,14 @@ fn draw_body(
                     body,
                 ),
             }
-            let rect = Rect::new(c.0 - 10.0, c.1 - 10.0, 20.0, 20.0);
-            hits.push((rect.intersect(body), DiffTarget::Include(h)));
+            hits.push((
+                icons::line_button_rect(c).intersect(body),
+                DiffTarget::Include(h),
+            ));
         }
     }
 
-    // 「»」与每段改动左侧的第一行（左侧没有行时为插入线）同高，用左侧替换右侧的该段，即回滚
-    // 该处改动。右侧不是工作区的文件时不绘制。左侧为空（新文件）时同样不绘制：替换会清空整个
-    // 文件，不属于单处改动的操作；新文件的回滚在提交视图中进行。
-    if view.new.path.is_some() && !empty_side[LEFT] {
-        for (h, rows) in view.hunk_rows[LEFT].iter().enumerate() {
-            let mid = if let Some(y) = hunk_y(view, h) {
-                y + lh / 2.0
-            } else if rows.is_empty() {
-                row_y(LEFT, rows.start)
-            } else {
-                row_y(LEFT, rows.start) + lh / 2.0
-            };
-            if mid < body.y || mid > body.bottom() {
-                continue;
-            }
-            // 与右侧的勾选框使用同一套线条图标：强调色、相同的笔宽，仅悬停时显示底色。
-            // 紧贴顶边的按钮（文件开头的插入）下移半个按钮高度，避免被标题栏裁切。
-            let mid = mid.max(body.y + 10.0);
-            let c = (parts.revert_x, mid);
-            let hovered = app.pointer.hover == Hover::Diff(DiffTarget::Revert(h));
-            icons::line_replace(frame, c, hovered.then_some(p.hover), p.accent, body);
-            let rect = Rect::new(c.0 - 10.0, c.1 - 10.0, 20.0, 20.0);
-            hits.push((rect.intersect(body), DiffTarget::Revert(h)));
-        }
-    }
+    transfer::draw_arrows(app, frame, view, parts, hits, row_y, hunk_y);
     drawn
 }
 
@@ -1396,13 +1410,13 @@ pub(in crate::view) fn draw_ribbon(
         let x = area.x + k as f32 * STEP;
         let (top, bottom) = at((k as f32 + 1.0) / columns as f32);
         if bottom > top {
-            frame.rect_clipped(Rect::new(x, top, STEP, bottom - top), shade.line, 0.0, clip);
+            frame.rect_clipped(Rect::new(x, top, STEP, bottom - top), 0.0, shade.line, clip);
         }
         // 边线：从前一列的位置连接到本列，高度至少 1 逻辑像素。
         for (from, to) in [(previous.0, top), (previous.1, bottom)] {
             let (y0, y1) = (from.min(to), from.max(to));
             let rect = Rect::new(x, y0 - 0.5, STEP, (y1 - y0).max(1.0));
-            frame.rect_clipped(rect, shade.edge, 0.0, clip);
+            frame.rect_clipped(rect, 0.0, shade.edge, clip);
         }
         previous = (top, bottom);
     }
@@ -1416,7 +1430,7 @@ fn draw_overview(
     parts: &DiffParts,
     index: usize,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let doc = &app.editor.documents[index];
     let scroll = (doc.scroll_line * f64::from(app.fonts.line_height)) as f32;
     let owner = doc.id.0;
@@ -1458,7 +1472,7 @@ fn draw_overview(
         let bar = bars.thumb(side, scroll_x);
         let look = app.scrollbar_look(area, owner, scroll_x, bar.map(|(track, _)| track));
         if let Some((_, thumb)) = bar {
-            draw_thumb(frame, p, thumb, look);
+            draw_thumb(frame, &app.palette, thumb, look);
         }
     }
 }
@@ -1477,6 +1491,3 @@ pub(in crate::view) fn line_chars(side: &DiffSide, line: usize, chars: &mut Vec<
             .take(MAX_LINE_CHARS),
     );
 }
-
-#[cfg(test)]
-mod tests;

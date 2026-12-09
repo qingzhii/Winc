@@ -1,4 +1,4 @@
-//! 剪贴板中的图片：取出 PNG 数据，只有 TIFF 时由系统转换成 PNG。
+//! 剪贴板中的图片：取出 PNG 数据（只有 TIFF 时由系统转换成 PNG），以及写入 PNG。
 //!
 //! 文本和文件列表由 arboard 读写；图片不经过 arboard，取出的 PNG 原样存盘，不解码也不重新
 //! 编码，也就不需要额外的图片编解码库。
@@ -36,6 +36,16 @@ pub fn pasteboard_has_image() -> bool {
     // SAFETY: `general` 返回的仍是同一个共享 NSPasteboard，在进程整个生命周期内有效且不归
     // 调用方所有；它的有效指针满足 `has_image_on` 要求的前提。
     unsafe { general().is_some_and(|board| has_image_on(board)) }
+}
+
+/// 把 PNG 图片 `png` 写入剪贴板，替换其中原有的内容；返回是否写入。
+///
+/// 测试中由 `App` 上的字段代替剪贴板，不调用本函数。
+#[cfg_attr(test, allow(dead_code))]
+pub fn set_pasteboard_png(png: &[u8]) -> bool {
+    // SAFETY: `general` 返回的仍是同一个共享 NSPasteboard，在进程整个生命周期内有效且不归
+    // 调用方所有；该对象的有效指针满足 `set_png_on` 要求的前提。
+    unsafe { general().is_some_and(|board| set_png_on(board, png)) }
 }
 
 /// 返回系统剪贴板（`NSPasteboard` 的 `generalPasteboard`）。
@@ -101,6 +111,30 @@ unsafe fn has_image_on(board: &AnyObject) -> bool {
             let has: bool = msg_send![types, containsObject: &**kind];
             has
         })
+    }
+}
+
+/// 清空剪贴板 `board` 并写入 PNG 图片 `png`；返回是否写入。
+///
+/// # Safety
+///
+/// `board` 必须指向有效的 `NSPasteboard`，并在调用期间保持存活。
+unsafe fn set_png_on(board: &AnyObject, png: &[u8]) -> bool {
+    let Some(kind) = ns_string(PNG) else {
+        return false;
+    };
+    // SAFETY: `clearContents`、`dataWithBytes:length:`、`setData:forType:` 是公开 API，参数和
+    // 返回值的类型与声明一致（见测试）。`png` 在调用期间有效，NSData 复制一份；返回的 NSData
+    // 由自动释放池管理，本块内使用。
+    unsafe {
+        let _: isize = msg_send![board, clearContents];
+        let bytes = png.as_ptr().cast::<std::ffi::c_void>();
+        let data: *mut AnyObject =
+            msg_send![class!(NSData), dataWithBytes: bytes, length: png.len()];
+        if data.is_null() {
+            return false;
+        }
+        msg_send![board, setData: data, forType: &*kind]
     }
 }
 

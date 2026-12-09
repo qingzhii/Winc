@@ -44,7 +44,7 @@ fn closing_one_of_two_windows_drops_it_and_the_last_one_stays_hidden() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 开了「关闭窗口后退出」：macOS 上关闭最后一个窗口也退出应用，与其他系统相同；还有
+/// 开了「随最后一个窗口退出」：macOS 上关闭最后一个窗口也退出应用，与其他系统相同；还有
 /// 别的窗口时仍只关闭当前窗口。
 #[test]
 fn the_last_window_quits_when_set_to() {
@@ -170,7 +170,7 @@ fn opening_a_folder_that_another_window_has_open_switches_to_that_window() {
     // 第一个窗口开着的是 `src`（打开文件时以它所在的目录为项目）。
     winc.app(b).switch_folder(&dir.join("src"));
     let (requests, _) = winc.settle_for_test();
-    assert_eq!(requests, [Request::Focus(a)]);
+    assert_eq!(requests, [Request::Focus(a, None)]);
     assert!(winc.app(b).editor.root().is_none(), "不在这里再开一份");
 
     // 提示框里选了切过去（移除开在另一个窗口里的工作树时）：同样只切过去；那个窗口已经关了时
@@ -178,7 +178,7 @@ fn opening_a_folder_that_another_window_has_open_switches_to_that_window() {
     let src = winc_config::files::canonicalize(dir.join("src")).unwrap();
     assert!(winc.app(b).focus_window_with(&src));
     let (requests, _) = winc.settle_for_test();
-    assert_eq!(requests, [Request::Focus(a)]);
+    assert_eq!(requests, [Request::Focus(a, None)]);
     assert!(!winc.app(b).focus_window_with(&dir));
     let (requests, _) = winc.settle_for_test();
     assert!(requests.is_empty());
@@ -223,11 +223,7 @@ fn dropped_on_the_dock_icon_open_in_the_window_that_has_them_or_the_current_one(
     let (mut winc, a, b, dir) = two_windows("windows-dock");
     winc.settle_for_test();
     let src = winc_config::files::canonicalize(dir.join("src")).unwrap();
-    let target = |path: &Path| crate::cli::Target {
-        path: path.to_path_buf(),
-        line: None,
-        col: None,
-    };
+    let target = |path: &Path| crate::cli::Target::path(path.to_path_buf());
 
     // 开着它所在目录的窗口收下。
     assert_eq!(winc.window_for_test(&[target(&src.join("main.rs"))]), Ok(a));
@@ -263,11 +259,7 @@ fn local_files_skip_windows_on_a_remote_host() {
     let _abort = remote.begin_connection_for_test();
     let c = winc.add_detached(remote);
     winc.settle_for_test();
-    let target = |path: &Path| crate::cli::Target {
-        path: path.to_path_buf(),
-        line: None,
-        col: None,
-    };
+    let target = |path: &Path| crate::cli::Target::path(path.to_path_buf());
     let file = winc_config::files::canonicalize(&dir)
         .unwrap()
         .join("a.txt");
@@ -303,6 +295,15 @@ fn settings_changed_in_one_window_reach_the_others() {
     winc.app(b).settings_toggle(Setting::WordWrap);
     winc.settle_for_test();
     assert_eq!(winc.app(a).config.word_wrap, Some(true));
+
+    // 只改行高时不重新加载字体，另一个窗口的度量同样更新。
+    winc.app(a).settings_adjust(Setting::EditorLineHeight, true);
+    let height = winc.app(a).fonts.line_height;
+    let line_height = winc.app(a).config.editor_line_height;
+    assert!(line_height.is_some());
+    winc.settle_for_test();
+    assert_eq!(winc.app(b).config.editor_line_height, line_height);
+    assert_eq!(winc.app(b).fonts.line_height, height);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -331,6 +332,33 @@ fn settings_written_back_keep_what_was_edited_in_the_file_meanwhile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 在编辑器中保存配置文件后改动随即生效，并发给其他窗口；文件不是有效的 JSON 时设置不变。
+#[test]
+fn saving_the_settings_file_in_the_editor_applies_it() {
+    let (mut winc, a, b, dir) = two_windows("windows-config-saved");
+    let path = dir.join("config.json");
+    for key in [a, b] {
+        winc.app(key).store.config_path = Some(path.clone());
+    }
+    std::fs::write(&path, r#"{"editor": {"size": 16}}"#).unwrap();
+    winc.app(a).open_path(&path);
+    winc.app(a).run(Command::Insert("x".into()));
+    winc.app(a).save_active();
+    winc.settle_for_test();
+    assert_eq!(winc.app(b).config.editor_size, None);
+    let invalid = winc_i18n::t!("settings-config-reload-invalid");
+    assert_eq!(winc.app(a).notices.text(), Some(invalid));
+
+    winc.app(a).run(Command::Undo);
+    winc.app(a).save_active();
+    winc.settle_for_test();
+    for key in [a, b] {
+        assert_eq!(winc.app(key).config.editor_size, Some(16.0));
+        assert_eq!(winc.app(key).fonts.code, 16.0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn settings_imported_in_one_window_reach_the_others() {
     let (mut winc, a, b, dir) = two_windows("windows-config-import");
@@ -347,15 +375,6 @@ fn settings_imported_in_one_window_reach_the_others() {
     assert_eq!(winc.app(b).fonts.code, 17.0);
     let config = winc.app(a).config.clone();
     assert_eq!(winc.app(b).store.saved_config, config);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn files_cut_in_one_window_are_moved_when_pasted_in_another() {
-    let (mut winc, a, b, dir) = two_windows("windows-cut");
-    let file = dir.join("a.txt");
-    winc.app(a).cut_entries(std::slice::from_ref(&file));
-    assert_eq!(*winc.app(b).link.shared.cut_files.borrow(), [file]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -386,6 +405,9 @@ fn a_window_opened_through_a_link_is_found_by_the_real_path() {
 fn files_go_to_the_innermost_window_that_contains_them() {
     let (mut winc, a, b, dir) = two_windows("windows-containing");
     winc.app(b).open_path(&dir);
+    // 加入工作区的附加目录同样算作该窗口的目录（#863）。
+    let extra = search_folder("windows-containing-extra");
+    winc.app(b).add_folder(&extra);
     winc.settle_for_test();
     let shared = std::rc::Rc::clone(&winc.app(a).link.shared);
     let src = winc_config::files::canonicalize(dir.join("src")).unwrap();
@@ -398,8 +420,45 @@ fn files_go_to_the_innermost_window_that_contains_them() {
         shared.window_containing(&src.with_file_name("a.txt")),
         Some(b)
     );
+    assert_eq!(shared.window_containing(&extra.join("a.txt")), Some(b));
     assert_eq!(shared.window_containing(Path::new("/elsewhere/x")), None);
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&extra);
+}
+
+/// 回归 #863：只给出文件启动时，文件在上次退出时开着的目录（连同其附加目录）里就打开那个目录，
+/// 有几个时取最里面的；给出目录或文件不在其中时照常打开。
+#[test]
+fn a_file_at_launch_opens_the_project_that_was_open_around_it() {
+    let (outer, extra) = (
+        search_folder("launch-home"),
+        search_folder("launch-home-extra"),
+    );
+    let inner = outer.join("src");
+    let mut state = State::default();
+    state.last = Some(outer.clone());
+    state.others = vec![inner.clone()];
+    state.set_session(Session {
+        folder: outer.clone(),
+        folders: vec![extra.clone()],
+        ..Session::default()
+    });
+    let home = |path: PathBuf| {
+        let targets = vec![crate::cli::Target::path(path)];
+        crate::launch_home(
+            &state,
+            &crate::cli::Args {
+                targets,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(home(inner.join("main.rs")), Some(inner.clone()));
+    assert_eq!(home(extra.join("a.txt")), Some(outer.clone()));
+    assert_eq!(home(PathBuf::from("/elsewhere/x.txt")), None);
+    assert_eq!(home(inner), None);
+    let _ = std::fs::remove_dir_all(&outer);
+    let _ = std::fs::remove_dir_all(&extra);
 }
 
 #[test]
@@ -412,6 +471,7 @@ fn other_windows_are_remembered_at_quit_and_reopened_at_launch() {
         config_path: None,
         state_path: Some(state_path.clone()),
         backup_root: None,
+        themes: Arc::new(Themes::built_in()),
     };
     let mut winc = Winc::new(None, Some(template.clone()));
     let a = winc.add_detached(app_with(&first, false));
@@ -440,11 +500,86 @@ fn other_windows_are_remembered_at_quit_and_reopened_at_launch() {
     let (requests, _) = winc.settle_for_test();
     assert_eq!(
         requests,
-        [Request::RestoreWindow(others[0].clone()), Request::Focus(a)]
+        [
+            Request::RestoreWindow(others[0].clone()),
+            Request::Focus(a, None)
+        ]
     );
     let _ = std::fs::remove_dir_all(&first);
     let _ = std::fs::remove_dir_all(&second);
     let _ = std::fs::remove_file(&state_path);
+}
+
+#[test]
+fn standalone_tabs_reopen_in_order_and_keep_the_requested_file_active() {
+    let dir = search_folder("windows-restore-standalone");
+    let state_path = dir.join("state.json");
+    let a = dir.join("a.txt");
+    let b = dir.join("src/main.rs");
+    let new = dir.join("new.txt");
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&new, "new").unwrap();
+    let mut app = blank_app(false);
+    app.open_path(&a);
+    app.open_path(&b);
+    assert!(app.editor.root().is_none());
+    app.activate_tab(0);
+    let template = crate::winc::Template {
+        config_path: None,
+        state_path: Some(state_path.clone()),
+        backup_root: None,
+        themes: Arc::new(Themes::built_in()),
+    };
+    let mut winc = Winc::new(None, Some(template));
+    let window = winc.add_detached(app);
+    winc.set_active(window);
+    winc.remember_windows_for_test();
+    let state = State::load_from(&state_path);
+    assert!(state.last.is_none() && state.sessions.is_empty());
+
+    let launch = |args: &crate::cli::Args, config: &Config| {
+        let mut editor = Editor::default();
+        let opened = crate::open_targets(&mut editor, args);
+        assert!(opened.problems.is_empty());
+        let session = crate::standalone_at_launch(&state, config, args, &editor, &opened);
+        crate::app::restore_at_launch(&mut editor, session, None);
+        editor
+    };
+    let config = Config::default();
+    let args = crate::cli::Args::default();
+    let editor = launch(&args, &config);
+    assert_eq!(editor.active().unwrap().name(), "a.txt");
+
+    let mut args = crate::cli::Args {
+        targets: vec![crate::cli::Target::path(new)],
+        ..Default::default()
+    };
+    let editor = launch(&args, &config);
+    let names: Vec<_> = editor.documents.iter().map(|doc| doc.name()).collect();
+    assert_eq!(names, ["a.txt", "main.rs", "new.txt"]);
+    assert_eq!(editor.active().unwrap().name(), "new.txt");
+    assert!(editor.root().is_none());
+
+    args.targets[0] = crate::cli::Target::path(a);
+    let editor = launch(&args, &config);
+    // 打开的文件已在恢复的标签中：留在原来的位置，成为当前标签。
+    let names: Vec<_> = editor.documents.iter().map(|doc| doc.name()).collect();
+    assert_eq!(names, ["a.txt", "main.rs"]);
+    assert_eq!(editor.active().unwrap().name(), "a.txt");
+
+    args.wait = true;
+    assert_eq!(launch(&args, &config).documents.len(), 1);
+    args.wait = false;
+    let disabled = Config {
+        restore_folder: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(launch(&args, &disabled).documents.len(), 1);
+
+    args.targets[0] = crate::cli::Target::path(dir.clone());
+    let editor = launch(&args, &config);
+    assert!(editor.root().is_some() && editor.documents.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -573,68 +708,6 @@ fn unsaved_files_already_backed_up_do_not_need_asking_at_quit() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 应用绘制标题栏时（macOS 以外的平台）：顶栏右端是最小化、最大化、关闭三个按钮，标签栏
-/// 让出该区域；窗口四边是改变大小的细边；点关闭按钮和系统标题栏上的关闭按钮一样关掉该窗口。
-#[test]
-fn a_drawn_title_bar_has_window_buttons_and_resize_edges() {
-    use crate::app::WindowControl;
-    use winit::window::ResizeDirection;
-
-    let (mut winc, a, b, dir) = two_windows("windows-title-bar");
-    let app = winc.app(a);
-    paint(app);
-    assert_eq!(app.layout.controls, Rect::default(), "默认用系统的标题栏");
-    app.window.controls = true;
-    app.relayout();
-    paint(app);
-    let controls = app.layout.controls;
-    let window = app.layout.window;
-    assert!(controls.w > 0.0 && controls.right() < window.right());
-    assert!(controls.y >= 0.0 && controls.bottom() <= TOP_BAR_END);
-    assert!(app.layout.tabs.right() <= controls.x, "标签栏让出窗口按钮");
-
-    let rects = app.window_control_rects();
-    let order: Vec<_> = rects.iter().map(|&(_, c)| c).collect();
-    assert_eq!(order, WindowControl::ALL);
-    for (rect, control) in rects {
-        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-        assert_eq!(app.hover_at(x, y), Hover::WindowControl(control));
-    }
-
-    // 四边和四角：改变大小的方向和对应的指针；稍微往内就是窗口中的内容。
-    let (w, h) = (window.w, window.h);
-    for ((x, y), direction) in [
-        ((1.0, 1.0), ResizeDirection::NorthWest),
-        ((w - 1.0, h - 1.0), ResizeDirection::SouthEast),
-        ((w / 2.0, 1.0), ResizeDirection::North),
-        ((1.0, h / 2.0), ResizeDirection::West),
-        ((w - 1.0, h / 2.0), ResizeDirection::East),
-        ((w / 2.0, h - 1.0), ResizeDirection::South),
-    ] {
-        assert_eq!(app.hover_at(x, y), Hover::ResizeEdge(direction));
-    }
-    assert!(!matches!(app.hover_at(w / 2.0, 12.0), Hover::ResizeEdge(_)));
-    app.on_mouse_move(w - 1.0, h / 2.0);
-    assert_eq!(app.pointer.cursor_icon, CursorIcon::EResize);
-
-    // 关闭按钮在松开时才生效：按下时就关掉窗口，松开会落到下层窗口的同一位置。按下后移开再
-    // 松开不算点击，窗口保留。
-    let (close, _) = app.window_control_rects()[2];
-    let center = (close.x + close.w / 2.0, close.y + close.h / 2.0);
-    app.on_mouse_move(center.0, center.1);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(!app.window.hidden, "按下时窗口还在");
-    app.on_mouse_move(w / 2.0, h / 2.0);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(!app.window.hidden, "移开后松开不关闭窗口");
-
-    // 关闭按钮：和系统标题栏上的一样关掉该窗口。
-    click(app, center);
-    winc.settle_for_test();
-    assert_eq!(winc.keys(), [b]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 「使用系统标题栏」（macOS 以外的平台）：开关马上生效，顶栏右端的窗口按钮随之去掉或回来。
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -653,41 +726,6 @@ fn the_title_bar_setting_applies_at_once() {
     assert_eq!(app.layout.controls, Rect::default());
     app.settings_toggle(Setting::SystemTitleBar);
     assert!(app.window.controls && app.layout.controls.w > 0.0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 各窗口共用同一张背景图层：第二个窗口直接采用已有的，不再生成。
-#[test]
-fn windows_share_one_background_layer() {
-    let (mut winc, a, b, dir) = two_windows("windows-wallpaper");
-    let image = dir.join("bg.png");
-    let red = winc_render::Image {
-        pixels: vec![0xffff_0000; 64 * 48],
-        width: 64,
-        height: 48,
-    };
-    write_png(&image, &red).unwrap();
-    for key in [a, b] {
-        winc.app(key).config.ui_background_image = Some(image.to_string_lossy().into_owned());
-    }
-    paint(winc.app(a));
-    winc.app(a).wait_for_wallpaper();
-    paint(winc.app(a));
-    let layer = |app: &App| app.frame.renderer.as_ref().unwrap().wallpaper().cloned();
-    let first = layer(winc.app(a)).expect("第一个窗口的图层");
-
-    paint(winc.app(b));
-    assert!(!winc.app(b).wallpaper.is_busy());
-    let second = layer(winc.app(b)).expect("第二个窗口的图层");
-    assert!(std::sync::Arc::ptr_eq(&first, &second));
-    drop(second);
-
-    // 两个窗口都取消后，图层释放。
-    for key in [a, b] {
-        winc.app(key).config.ui_background_image = None;
-        paint(winc.app(key));
-    }
-    assert_eq!(std::sync::Arc::strong_count(&first), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -749,7 +787,7 @@ fn tree_items_dragged_onto_another_window_land_where_it_marks() {
 
     winc.app(a).on_mouse_up(MouseButton::Left);
     let (requests, _) = winc.settle_for_test();
-    assert_eq!(requests, [Request::Focus(b)]);
+    assert_eq!(requests, [Request::Focus(b, None)]);
     assert_eq!(winc.app(b).file_hover(), None);
     assert!(dir.join("a.txt").is_file());
     assert!(!file.exists());
@@ -821,4 +859,85 @@ fn tree_items_dragged_onto_another_window_s_editor_are_not_dropped() {
     );
     let _ = std::fs::remove_dir_all(&from);
     let _ = std::fs::remove_dir_all(&into);
+}
+
+/// 「移到新窗口」把选中的标签整个交出去：本窗口不再有它们，也不记入最近关闭的标签；新窗口里
+/// 是同一份内容，未保存的修改、撤销记录和光标都在，未命名的文档同样移过去。
+#[test]
+fn tabs_moved_to_a_new_window_keep_unsaved_changes_and_undo() {
+    let (mut winc, a, _, dir) = two_windows("windows-tab-move");
+    let app = winc.app(a);
+    let main = app.editor.active().unwrap().id;
+    app.select(0, 0);
+    app.run(Command::Insert("// 还没存\n".into()));
+    app.new_file();
+    app.run(Command::Insert("草稿".into()));
+    let draft = app.editor.active().unwrap().id;
+    app.tabs.marked = vec![main, draft];
+    app.open_context_menu(MenuTarget::Tab(draft), (0.0, 0.0));
+    assert!(menu_commands(app).contains(&(MenuCommand::MoveToNewWindow, true)));
+    app.run_menu_command(MenuCommand::MoveToNewWindow);
+
+    let (requests, _) = winc.settle_for_test();
+    let [Request::MoveToNewWindow(from, handoff)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(*from, a);
+    let source = winc.app(a);
+    assert!(source.editor.document(main).is_none() && source.editor.document(draft).is_none());
+    assert!(source.history.closed.is_empty());
+
+    let c = winc.add_detached(blank_app(false));
+    winc.app(c).adopt_documents(handoff.take());
+    let app = winc.app(c);
+    let texts: Vec<String> = (app.editor.tabs().iter())
+        .map(|d| d.text_range(0, usize::MAX).unwrap())
+        .collect();
+    assert!(texts[0].starts_with("// 还没存\nfn main"), "{texts:?}");
+    assert_eq!(texts[1], "草稿");
+    assert_eq!(
+        app.editor.tabs()[0].path.as_deref(),
+        Some(dir.join("src/main.rs").as_path())
+    );
+    assert!(app.editor.tabs().iter().all(|d| d.is_dirty()));
+    assert_eq!(
+        app.editor
+            .active()
+            .map(|d| d.text_range(0, usize::MAX).unwrap()),
+        Some("草稿".into())
+    );
+    app.run(Command::Undo);
+    assert_eq!(
+        app.editor
+            .active()
+            .unwrap()
+            .text_range(0, usize::MAX)
+            .unwrap(),
+        ""
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 尚未读取的标签（例如恢复后从未切到的）移到新窗口后由新窗口读取，不停在「正在读取」。
+#[test]
+fn an_unread_tab_moved_to_a_new_window_is_read_there() {
+    let (mut winc, a, _, dir) = two_windows("windows-tab-move-unread");
+    let path = dir.join("notes.txt");
+    std::fs::write(&path, "笔记").unwrap();
+    let app = winc.app(a);
+    let index = app.editor.open_tab(&path);
+    let id = app.editor.documents[index].id;
+    assert!(app.editor.documents[index].is_pending());
+    app.move_tabs_to_new_window(&[id]);
+
+    let (requests, _) = winc.settle_for_test();
+    let [Request::MoveToNewWindow(_, handoff)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    let c = winc.add_detached(blank_app(false));
+    winc.app(c).adopt_documents(handoff.take());
+    let doc = winc.app(c).editor.active().unwrap();
+    assert!(!doc.is_pending());
+    assert_eq!(doc.text_range(0, usize::MAX).unwrap(), "笔记");
+    let _ = std::fs::remove_dir_all(&dir);
 }

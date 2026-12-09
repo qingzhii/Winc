@@ -12,6 +12,7 @@ use crate::json::Json;
 mod detect;
 
 use detect::detect_commands;
+pub use detect::python_tool;
 
 /// 一个运行配置。
 #[derive(Debug, Clone, PartialEq, Eq)]

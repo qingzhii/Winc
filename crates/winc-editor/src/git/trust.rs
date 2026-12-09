@@ -261,6 +261,8 @@ pub(super) struct Trust {
     trusted: HashMap<PathBuf, u64>,
     /// `git` 不支持 `--show-scope` 的仓库：按范围分别读配置（见 [`Git::config_by_scope`]）。
     unscoped: std::collections::HashSet<PathBuf>,
+    /// 是否信任所有仓库的配置，见 [`Git::trust_all`]。
+    all: bool,
 }
 
 impl Git {
@@ -339,6 +341,11 @@ impl Git {
         ]))
     }
 
+    /// 设置是否信任所有仓库的配置：开启时各仓库的配置照常使用，不再要求用户确认。
+    pub fn trust_all(&self, on: bool) {
+        self.lock().all = on;
+    }
+
     /// 记下用户信任了仓库 `root` 的 `fingerprint` 所对应的配置。
     ///
     /// 之后的命令在检查出的指纹与它相同时仍然运行；配置变化后指纹不同，需要重新确认。
@@ -346,13 +353,20 @@ impl Git {
         self.lock().trusted.insert(root.to_path_buf(), fingerprint);
     }
 
-    /// 仓库 `root` 的配置是否可以继续使用：没有会运行命令的设置，或者用户信任了现在的设置。
+    /// 仓库 `root` 的配置是否可以继续使用：没有会运行命令的设置，用户信任了现在的设置，或者
+    /// 信任所有仓库（[`Git::trust_all`]）。
     ///
     /// 还没检查过时先检查；检查失败时按不可信处理。
     ///
     /// 返回不可信时检查出的 [`Risks`]，可以继续使用时返回 `None`。
     pub fn untrusted(&self, root: &Path) -> Option<Arc<Risks>> {
-        let cached = self.lock().risks.get(root).cloned();
+        let cached = {
+            let trust = self.lock();
+            if trust.all {
+                return None;
+            }
+            trust.risks.get(root).cloned()
+        };
         let risks = match cached {
             Some(risks) => risks,
             None => self.inspect(root).unwrap_or_else(|_| {
@@ -372,6 +386,9 @@ impl Git {
     /// 只读取检查结果，不运行 `git`，界面线程可以调用；还没检查过时返回 `None`。
     pub fn known_untrusted(&self, root: &Path) -> Option<Arc<Risks>> {
         let trust = self.lock();
+        if trust.all {
+            return None;
+        }
         let risks = trust.risks.get(root)?;
         let trusted = trust.trusted.get(root) == Some(&risks.fingerprint);
         (!risks.is_empty() && !trusted).then(|| Arc::clone(risks))

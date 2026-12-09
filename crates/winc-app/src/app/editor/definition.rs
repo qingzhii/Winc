@@ -1,9 +1,10 @@
 //! 转到定义（`F12`、`⌘` 单击、右键菜单）和查找引用（`⇧F12`）。
 //!
-//! 不使用语言服务：定义按常见的声明写法在文本中查找（见 `winc_editor::definition`），先查当前文件，
-//! 没有再在后台搜索整个项目；查找引用是全字匹配、区分大小写的全局搜索。光标原本就在定义上时，
-//! 转到定义改为列出该名字的用法：局部变量只在当前文件中找，其余在项目中全字搜索后，再在后台
-//! 按词法分析剔除注释、字符串、无关语言和其他同名定义中的命中（见 `winc_editor::usages`）。
+//! 文本查找作为语言服务器的回退：定义按常见的声明写法在文本中查找（见 `winc_editor::definition`），
+//! 先查当前文件，没有再在后台搜索整个项目；查找引用是全字匹配、区分大小写的全局搜索。
+//! 光标原本就在定义上时，转到定义改为列出该名字的用法：局部变量只在当前文件中找，
+//! 其余在项目中全字搜索后，再在后台按词法分析剔除注释、字符串、
+//! 无关语言和其他同名定义中的命中（见 `winc_editor::usages`）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -15,7 +16,7 @@ use winc_editor::definition::{self, Finder, Kind};
 use winc_editor::usages::{self, Filter};
 use winc_editor::{FileResult, MAX_SEARCH_THREADS, ProjectSearch, Query};
 use winc_i18n::t;
-use winc_syntax::{Language, LineState};
+use winc_syntax::{Language, Token};
 
 use super::*;
 use crate::layout::SidebarView;
@@ -31,6 +32,8 @@ pub struct Place {
     pub line: usize,
     /// 名字在该行的列（字符偏移，从 0 起）；为 `None` 时打开后按定义的写法在该行里找。
     pub col: Option<usize>,
+    /// 语言服务器返回的范围及其编码，打开目标文档后换算为字符偏移。
+    pub protocol_range: Option<(winc_lsp::PositionEncoding, winc_lsp::Range)>,
     /// 该行的内容（去掉行首空白）。
     pub preview: String,
     /// 名字在 `preview` 中出现的各个范围（字符偏移），浮窗中铺上底色；书签没有。
@@ -53,6 +56,16 @@ pub enum PlacesKind {
 }
 
 impl PlacesKind {
+    /// 返回放进辅助栏时标签页的名字。
+    pub fn title(self) -> &'static str {
+        match self {
+            PlacesKind::Definitions => t!("editor-places-definitions"),
+            PlacesKind::Usages => t!("editor-places-usages"),
+            PlacesKind::Bookmarks => t!("editor-places-bookmarks"),
+            PlacesKind::Search => t!("workspace-search-dock-tab"),
+        }
+    }
+
     /// 返回卡片右上角显示的数量文字，`n` 为条目数。
     pub fn count(self, n: usize) -> String {
         match self {
@@ -93,6 +106,20 @@ impl Places {
             anchor: 0,
             widest_label: Default::default(),
         }
+    }
+
+    /// 返回还没有条目的书签列表，由调用方按文档的书签填入。
+    pub fn bookmarks() -> Places {
+        Places {
+            kind: PlacesKind::Bookmarks,
+            ..Places::search(String::new(), Vec::new())
+        }
+    }
+
+    /// 换成条目 `items`，其余（种类、名字、来源）不变。
+    pub fn set_items(&mut self, items: Vec<Place>) {
+        self.items = items;
+        self.widest_label = Default::default();
     }
 
     /// 返回全部条目中最宽的「文件名 + 行号」的宽度（逻辑像素），由 `measure` 量出。
@@ -160,27 +187,48 @@ pub struct DefinitionSearch {
 }
 
 impl App {
-    /// 返回绘制 `path` 第 `line` 行代码（浮窗、搜索结果中的一行）用的语言和行首的高亮状态。
-    ///
-    /// 文件已打开时用文档的语言和已推算出的状态：块注释、Vue 的 `<script>` 这类跨行结构中的行
-    /// 也能着色。文件没有打开时用搜索结果在后台推算好的状态（见 `search_dialog/rows.rs`）；都没有
-    /// 时按文件名识别语言，从 `Normal` 开始。
-    pub(crate) fn place_highlight(
-        &self,
-        path: &Path,
-        line: usize,
-    ) -> (&'static Language, LineState) {
-        let open = (self.editor.documents.iter()).find(|d| d.path.as_deref() == Some(path));
-        match open {
-            Some(doc) => (
-                doc.highlighter.language(),
-                doc.known_highlight_state(line).unwrap_or(LineState::Normal),
-            ),
-            None => (
-                winc_syntax::detect(&winc_editor::display_name(path)),
-                (self.search_dialog.rows.state(path, line)).unwrap_or(LineState::Normal),
-            ),
-        }
+    /// 返回预览文字内的着色范围，按原文中的起点换算。
+    pub(crate) fn place_highlight(&self, place: &Place) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        let open = self
+            .editor
+            .documents
+            .iter()
+            .find(|d| d.path.as_ref() == Some(&place.path));
+        let indent = match open {
+            Some(doc)
+                if place.line < doc.text().line_count()
+                    && doc.known_highlight_tokens(place.line, &mut tokens) =>
+            {
+                crate::app::workspace::search_dialog::rows::indent(doc, place.line)
+            }
+            _ => match self.search_dialog.rows.tokens(&place.path, place.line) {
+                Some(row) => {
+                    tokens.clone_from(&row.tokens);
+                    row.indent
+                }
+                None => {
+                    let language = winc_syntax::detect(&winc_editor::display_name(&place.path));
+                    return winc_syntax::highlight_block(language, &place.preview)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                }
+            },
+        };
+        let offset = place
+            .col
+            .zip(place.marks.first())
+            .map_or(indent as isize, |(col, mark)| {
+                col as isize - mark.start as isize
+            });
+        let len = place.preview.chars().count();
+        tokens.retain_mut(|token| {
+            token.start = (token.start as isize - offset).clamp(0, len as isize) as usize;
+            token.end = (token.end as isize - offset).clamp(0, len as isize) as usize;
+            token.start < token.end
+        });
+        tokens
     }
 
     /// 返回光标所在名字的字符范围（有选区时为选区）；光标处没有名字时返回 `None`。
@@ -228,7 +276,19 @@ impl App {
     /// 时取第一处；没有定义时在项目中后台搜索，只有一处就直接跳转，有多处则列出供选择。光标原本就在
     /// 定义上时改为列出用法：局部变量只在当前文件中找（见 [`Self::show_local_usages`]），其余在项目
     /// 中找（见 [`Self::show_usages`]）；重新赋值（之前已有同名的定义）时不算在定义上。
+    ///
+    /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
     pub(in crate::app) fn go_to_definition(&mut self) {
+        if self.navigate_in_diff(false) {
+            return;
+        }
+        if !self.lsp_navigate(false) {
+            self.text_definition();
+        }
+    }
+
+    /// 按语言的声明写法查找定义。
+    pub(in crate::app) fn text_definition(&mut self) {
         let Some(name) = self.name_at_caret() else {
             return;
         };
@@ -308,18 +368,42 @@ impl App {
             return;
         }
 
-        let Some(root) = root else {
-            return self.no_definition(&name, !here.is_empty());
+        let at_caret = !here.is_empty();
+        let from = path.unwrap_or_default();
+        self.search_definition((name, language, filter), from, at_caret, receiver);
+    }
+
+    /// 在项目中查找名字 `name` 的定义，不看当前文件（差异中只读的一侧没有对应的文档）；
+    /// `language` 决定声明的写法。
+    pub(in crate::app) fn definition_by_name(&mut self, name: String, language: &'static Language) {
+        let Some(filter) = Filter::new(&name, language) else {
+            return;
         };
-        let query = definition::query(&name, ignore_case);
+        self.search_definition((name, language, filter), PathBuf::new(), false, None);
+    }
+
+    /// 在项目中后台查找名字 `name`（语言 `language`，判断器 `filter`）的定义：`from` 是发起查找的
+    /// 文件，`at_caret` 为该文件中是否有这个名字的定义，`receiver` 见
+    /// [`DefinitionSearch::receiver`]。没有打开目录时提示没有定义。
+    fn search_definition(
+        &mut self,
+        (name, language, filter): (String, &'static Language, Filter),
+        from: PathBuf,
+        at_caret: bool,
+        receiver: Option<(String, Option<Place>)>,
+    ) {
+        let Some(root) = self.editor.root().map(Path::to_path_buf) else {
+            return self.no_definition(&name, at_caret);
+        };
+        let query = definition::query(&name, filter.ignore_case());
         let search = DefinitionSearch {
             engine: ProjectSearch::default(),
             name,
             filter: Arc::new(filter),
             filtering: None,
             language,
-            from: path.unwrap_or_default(),
-            at_caret: !here.is_empty(),
+            from,
+            at_caret,
             usages_of: None,
             receiver,
             origin: None,
@@ -440,7 +524,7 @@ impl App {
             false => search.engine.start(root, query, dirty, wake),
         }
         search.scope = Some((root.to_path_buf(), query.clone()));
-        search.origin = self.editor.active().map(|d| (d.id, d.selection.head));
+        search.origin = self.navigation_here();
         self.jumps.definitions = Some(search);
         // 测试中没有事件循环，同步等待搜索结束。
         if self.link.proxy.is_none()
@@ -498,8 +582,14 @@ impl App {
 
     /// 列出搜索并剔除后的结果，或跳转、提示，见 [`Self::poll_definitions`]。
     fn finish_place_search(&mut self, search: DefinitionSearch) {
-        let here = self.editor.active().map(|d| (d.id, d.selection.head));
-        if here != search.origin {
+        if self.navigation_here() != search.origin {
+            return;
+        }
+        // 从差异右侧的文件发起：结果在该文件的文档中处理，见 `App::in_diff_navigation`。
+        if self.diff_navigation_doc().is_some() {
+            self.in_active_diff(|app| {
+                app.in_diff_navigation(|app| app.finish_place_search(search))
+            });
             return;
         }
 
@@ -522,6 +612,7 @@ impl App {
                         relative: file.relative.clone(),
                         line: m.line,
                         col: usages.map(|_| m.cols.start),
+                        protocol_range: None,
                         preview: m.preview.clone(),
                         marks: name_in_preview(&m.preview, m.highlight.clone(), &name)
                             .into_iter()
@@ -628,8 +719,41 @@ impl App {
         });
     }
 
-    /// 打开 `place` 所在的文件，并选中其中的名字 `name`。
-    pub(super) fn open_place(&mut self, place: &Place, name: &str) {
+    /// 打开 `place` 所在的文件，并选中其中的名字 `name`；服务器给出的范围跨行时只放光标。
+    ///
+    /// 当前是差异、`place` 在其右侧的文件中时，光标移到该处，差异随之滚动，不离开差异。
+    pub(in crate::app) fn open_place(&mut self, place: &Place, name: &str) {
+        if self.diff_shows(&place.path) {
+            let (here, name) = (place.clone(), name.to_owned());
+            let moved = self
+                .in_active_diff(|app| app.in_diff_navigation(|app| app.open_place(&here, &name)));
+            if moved.flatten().is_some() {
+                return;
+            }
+        }
+        if let Some((encoding, range)) = place.protocol_range {
+            self.open_path_then(&place.path, move |app| {
+                let Some(rope) = app.editor.active().and_then(|doc| doc.text().rope()) else {
+                    return;
+                };
+                // 目标在请求发出或生成预览后可能已改变，按读入后的文本检查起始行。
+                let line = range.start.line;
+                if line >= rope.len_lines() {
+                    return;
+                }
+                if let Some(chars) = encoding.char_range(rope, range) {
+                    let col = chars.start - rope.line_to_char(line);
+                    // 跨行的范围是整个文件或整段声明，不是名字：只把光标放到开头。
+                    let len = if range.end.line == line {
+                        chars.len()
+                    } else {
+                        0
+                    };
+                    app.jump_to(line, col, len);
+                }
+            });
+            return;
+        }
         let (line, col, name) = (place.line, place.col, name.to_owned());
         self.open_path_then(&place.path, move |app| {
             let col = col.or_else(|| {
@@ -655,8 +779,24 @@ impl App {
         self.when_loaded(move |app| app.go_to(line, col, len));
     }
 
+    /// 选中 `target` 指定的位置或范围，并滚动到可见（见 [`App::go_to_target`]）。
+    ///
+    /// 当前标签刚打开、还在读时，焦点马上给编辑区，读好再跳（[`App::when_loaded`]）。
+    pub(in crate::app) fn jump_to_target(&mut self, target: winc_editor::goto::TargetPos) {
+        if self.editor.active().is_none() {
+            return;
+        }
+        self.focus = Focus::Editor;
+        self.when_loaded(move |app| app.go_to_target(target));
+    }
+
     /// 在挂在光标所在名字下方的浮窗中列出 `items`，直接打字可以筛选。
-    pub(super) fn show_places(&mut self, kind: PlacesKind, name: String, items: Vec<Place>) {
+    pub(in crate::app) fn show_places(
+        &mut self,
+        kind: PlacesKind,
+        name: String,
+        items: Vec<Place>,
+    ) {
         let Some(doc) = self.editor.active() else {
             return;
         };
@@ -673,7 +813,10 @@ impl App {
         self.overlays.picker.branch_rows = None;
         self.overlays.picker.location_rows = None;
         self.overlays.picker.folders = false;
+        self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.python = None;
+        self.overlays.picker.notices = false;
         self.overlays.picker.vim_list = None;
         self.overlays.picker.remote = None;
         self.overlays.picker.places = Some(Places {
@@ -736,20 +879,39 @@ impl App {
     /// 查找引用（`⇧F12`）：对光标所在的名字做全字匹配、区分大小写的全局搜索。
     ///
     /// 结果显示在侧栏的搜索面板中。没有打开目录时在状态栏提示。
+    ///
+    /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
     pub(in crate::app) fn find_references(&mut self) {
+        if self.navigate_in_diff(true) {
+            return;
+        }
+        if !self.lsp_navigate(true) {
+            self.text_references();
+        }
+    }
+
+    /// 在侧栏中查找全字匹配。
+    pub(in crate::app) fn text_references(&mut self) {
         if self.editor.workspace.is_none() {
             self.flash(t!("editor-open-folder-first"));
             return;
         }
-        let Some(name) = self.name_at_caret() else {
-            return;
-        };
+        if let Some(name) = self.name_at_caret() {
+            self.references_of(&name);
+        }
+    }
 
+    /// 在侧栏的搜索面板中全字匹配、区分大小写地查找名字 `name`；没有打开目录时提示。
+    pub(in crate::app) fn references_of(&mut self, name: &str) {
+        if self.editor.workspace.is_none() {
+            self.flash(t!("editor-open-folder-first"));
+            return;
+        }
         self.panels.global.case_sensitive = true;
         self.panels.global.whole_word = true;
         self.panels.global.regex = false;
         self.panels.global.query.remember();
-        self.panels.global.query.set_text(&name);
+        self.panels.global.query.set_text(name);
         self.set_sidebar_view(SidebarView::Search);
         if !self.panels.sidebar.visible {
             self.set_sidebar(true);
@@ -828,7 +990,7 @@ fn filter_file(
 }
 
 /// 把同一文件同一行的几处用法合并成一项，名字的范围合在一起；`items` 已按文件和行号排序。
-fn merge_lines(items: &mut Vec<Place>) {
+pub(in crate::app) fn merge_lines(items: &mut Vec<Place>) {
     items.dedup_by(|next, kept| {
         let same = next.path == kept.path && next.line == kept.line;
         if same {
@@ -840,7 +1002,7 @@ fn merge_lines(items: &mut Vec<Place>) {
 
 /// 返回当前文件中第 `line` 行第 `col` 列（均从 0 起）起、长 `len` 个字符的名字所在的位置，
 /// 预览是去掉行首空白的那一行。
-fn local_place(
+pub(in crate::app) fn local_place(
     path: &Path,
     relative: &str,
     text: &Rope,
@@ -862,6 +1024,7 @@ fn local_place(
         relative: relative.to_owned(),
         line,
         col: Some(col),
+        protocol_range: None,
         preview,
         marks: vec![mark],
     }

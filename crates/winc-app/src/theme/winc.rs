@@ -16,7 +16,9 @@ const fn hex(rgb: u32) -> Color {
 ///
 /// 橙色关键字、浅蓝函数、青色类型、海绿字符串、兰紫数字、浅金装饰器、粉色属性名；底色不用纯黑，
 /// 避免长时间阅读时纯黑底与亮字之间的强对比。
-pub static WINC_NIGHT: Palette = Palette::build(Tokens {
+pub static WINC_NIGHT: Palette = Palette::build(WINC_NIGHT_TOKENS);
+
+pub(super) const WINC_NIGHT_TOKENS: Tokens = Tokens {
     dark: true,
     frame: hex(0x15171C),
     card: hex(0x1B1E24),
@@ -42,6 +44,7 @@ pub static WINC_NIGHT: Palette = Palette::build(Tokens {
         hex(0x6FB7F0),
         hex(0xE4CF7A),
         hex(0xF9AEB9),
+        hex(0x78AEF2),
     ],
     ansi: [
         hex(0x2A2E36),
@@ -61,11 +64,13 @@ pub static WINC_NIGHT: Palette = Palette::build(Tokens {
         hex(0x80DAD6),
         hex(0xEEF0F4),
     ],
-});
+};
 
 /// 「Winc 远山」：「Winc 夜航」的柔和版，底色亮一档的岩灰、正文稍暗，明暗反差小，适合白天开灯的
 /// 房间；色相和「Winc 夜航」一一对应。
-pub static WINC_SLATE: Palette = Palette::build(Tokens {
+pub static WINC_SLATE: Palette = Palette::build(WINC_SLATE_TOKENS);
+
+pub(super) const WINC_SLATE_TOKENS: Tokens = Tokens {
     dark: true,
     frame: hex(0x1E2127),
     card: hex(0x252930),
@@ -91,6 +96,7 @@ pub static WINC_SLATE: Palette = Palette::build(Tokens {
         hex(0x76BCF2),
         hex(0xE6D282),
         hex(0xF9B3BE),
+        hex(0x9ECBFF),
     ],
     ansi: [
         hex(0x343943),
@@ -110,13 +116,15 @@ pub static WINC_SLATE: Palette = Palette::build(Tokens {
         hex(0x86DCD8),
         hex(0xF0F2F5),
     ],
-});
+};
 
 /// 「Winc 晴昼」：默认的浅色主题，略带灰的白底。
 ///
 /// 砖红关键字、蓝色函数、钢青类型、深绿字符串、靛紫数字、橄榄装饰器、梅红属性名；底色不用纯白，
 /// 以降低屏幕亮度高时的眩光。
-pub static WINC_DAY: Palette = Palette::build(Tokens {
+pub static WINC_DAY: Palette = Palette::build(WINC_DAY_TOKENS);
+
+pub(super) const WINC_DAY_TOKENS: Tokens = Tokens {
     dark: false,
     frame: hex(0xE9EBEF),
     card: hex(0xFBFBFC),
@@ -142,6 +150,7 @@ pub static WINC_DAY: Palette = Palette::build(Tokens {
         hex(0x0A59CA),
         hex(0x574504),
         hex(0x7E2166),
+        hex(0x0A59CA),
     ],
     ansi: [
         hex(0x24272E),
@@ -161,12 +170,14 @@ pub static WINC_DAY: Palette = Palette::build(Tokens {
         hex(0x1A8794),
         hex(0xB4B9C2),
     ],
-});
+};
 
 /// 「Winc 宣纸」：「Winc 晴昼」的暖色版，米白的纸底、暖灰的字。
 ///
 /// 色相与「Winc 晴昼」一一对应，再按纸底略微压暗，使在暖色底上的对比度与「Winc 晴昼」一致。
-pub static WINC_PAPER: Palette = Palette::build(Tokens {
+pub static WINC_PAPER: Palette = Palette::build(WINC_PAPER_TOKENS);
+
+pub(super) const WINC_PAPER_TOKENS: Tokens = Tokens {
     dark: false,
     frame: hex(0xEAE6DE),
     card: hex(0xF7F4EE),
@@ -192,6 +203,7 @@ pub static WINC_PAPER: Palette = Palette::build(Tokens {
         hex(0x0954C0),
         hex(0x524000),
         hex(0x781E5F),
+        hex(0x0954C0),
     ],
     ansi: [
         hex(0x2A2824),
@@ -211,4 +223,4 @@ pub static WINC_PAPER: Palette = Palette::build(Tokens {
         hex(0x18818D),
         hex(0xB3ADA2),
     ],
-});
+};

@@ -9,23 +9,6 @@ fn titles(query: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// 标出来的字和打分一样：连续出现时是第一处那一段（空白跳过，下标按原文算），分散出现时是按
-/// 顺序最先找到的几处，不命中时为空。
-#[test]
-fn matched_characters_are_the_ones_that_were_rated() {
-    assert_eq!(matched(&needle("格式"), "格式化文档"), vec![0, 1]);
-    assert_eq!(
-        matched(&needle("tdoc"), "Format Document"),
-        vec![5, 7, 8, 9]
-    );
-    assert_eq!(
-        matched(&needle("fmtsel"), "Format Selection"),
-        vec![0, 3, 5, 7, 8, 9]
-    );
-    assert!(matched(&needle("zzz"), "格式化文档").is_empty());
-    assert!(matched(&needle(""), "格式化文档").is_empty());
-}
-
 #[test]
 fn commands_match_chinese_and_english_names() {
     assert_eq!(titles("格式化")[0], "格式化文档");

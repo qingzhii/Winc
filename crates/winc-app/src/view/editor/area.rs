@@ -7,13 +7,15 @@ mod line;
 
 pub(in crate::view) use gutter::{blame_ages, draw_blame_cell};
 
+use cpui_render::Color;
+use winc_config::BracketGuides;
 use winc_core::diff::LineHunk;
 use winc_core::text::Columns;
 use winc_core::wrap::Breaks;
 use winc_editor::Document;
 use winc_editor::git::Blame;
 use winc_editor::git::merge::Conflict;
-use winc_syntax::{Language, Token};
+use winc_syntax::Token;
 
 use super::*;
 use crate::app::FoldMotion;
@@ -27,6 +29,8 @@ use crate::app::git::merge::MergeTarget;
 /// `index` 超出 `documents` 的范围时 panic。
 pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let layout = app.layout;
+    let pad = app.text_pad();
+    let line_numbers = app.line_numbers_shown();
 
     // 折叠或展开动画进行中，按展开后的位置与高度绘制：临时替换为该状态的折叠与滚动位置，
     // 绘制后恢复。
@@ -58,26 +62,29 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
     // CSV 按列对齐时需要每一列的起始位置。
     let tab_width = doc.tab_width(app.editor.tab_width);
     let columns = doc.columns(tab_width);
-    let origin_x = layout.text.x + TEXT_PAD - doc.scroll_x;
+    let origin_x = layout.text.x + pad - doc.scroll_x;
     let span = (origin_x, layout.text.right(), app.metrics.cell);
     let read_cap = line_read_cap(doc, columns.is_some(), span, (layout.text.x, tab_width));
-    let mut pending = false;
-    let states: Vec<Option<LineState>> = segments
-        .iter()
-        .map(|range| {
-            let start = doc.highlight_state(range.start, HIGHLIGHT_BUDGET);
-            // 行未读全时，下一行的高亮状态无法由该行顺推：先推算到本段最后一行，绘制时逐行取用。
-            if read_cap < MAX_LINE_BYTES {
-                doc.highlight_state(range.end.saturating_sub(1), HIGHLIGHT_BUDGET);
-            }
-            // 精确的状态尚未推算到时（远距离跳转之后），先按附近的内容推算的近似状态着色。
-            pending |= start.is_none();
-            start.or_else(|| Some(doc.approx_highlight_state(range.start)))
-        })
-        .collect();
-    app.caches.highlight_pending |= pending;
-    // 鼠标在行号栏上时，所有可折叠的行都绘制箭头（已折叠的行始终绘制）。
-    let foldable: Vec<usize> = if app.pointer.hover == Hover::Gutter {
+    // 括号对解析只在需要绘制引导线时构建，每帧最多分析 `BRACKET_BUDGET` 行；大文件不解析，
+    // 也不绘制引导线。
+    let vertical_guides = app.config.bracket_pair_guides.unwrap_or_default();
+    if vertical_guides == BracketGuides::Off || doc.is_large() {
+        doc.clear_brackets();
+    } else {
+        app.caches.highlight_pending |= doc.update_brackets(tab_width, BRACKET_BUDGET);
+    }
+    let mut visible_tokens = Vec::new();
+    for range in &segments {
+        let last = range.end.saturating_sub(1);
+        app.caches.highlight_pending |= !doc.prepare_highlight(last);
+        for line in range.clone() {
+            let mut tokens = Vec::new();
+            doc.highlight_tokens(line, &mut tokens);
+            visible_tokens.push(tokens);
+        }
+    }
+    // 鼠标在行号栏上时，所有可折叠的行都绘制箭头（已折叠的行始终绘制）；隐藏行号时不画箭头。
+    let foldable: Vec<usize> = if line_numbers && app.pointer.hover == Hover::Gutter {
         let tab_width = doc.tab_width(app.editor.tab_width);
         doc.block_starts(segments.iter().flat_map(|r| r.clone()), tab_width)
     } else {
@@ -89,7 +96,8 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
     let conflicts = app.conflicts(index);
     let mut merge_hits = Vec::new();
 
-    // 与 `HEAD` 比较得到的改动绘制在行号右侧；改动卡片打开的一处在文字区铺一层底色。
+    // 与 `HEAD` 或已保存的版本比较得到的改动绘制在行号右侧；改动卡片打开的一处在文字区铺一层
+    // 底色。
     app.update_line_changes(index);
     let id = app.editor.documents[index].id;
 
@@ -123,9 +131,11 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         let text = doc.text();
         let tab_width = doc.tab_width(app.editor.tab_width);
         let lh = app.fonts.line_height;
-        // 查找对象是分栏右侧的预览时，匹配位置属于预览文字，不在左侧标注。
-        let show_matches =
-            (layout.search.h > 0.0 || app.vim_highlights()) && !app.markdown_focused();
+        // 查找对象是分栏右侧的预览时，匹配位置属于预览文字，不在左侧标注；其他窗格中的文档
+        // 不属于查找结果，不标注，也不计入窗口应覆盖的范围（见 `Search::matches_in`）。
+        let show_matches = (layout.search.h > 0.0 || app.vim_highlights())
+            && !app.markdown_focused()
+            && app.bars.search.document() == Some(doc.id);
 
         let selection = doc.selection;
         // Vim 的可视模式下光标画在选区的光标一端所含的字符上。
@@ -158,6 +168,23 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             Indent::Spaces(n) => n,
         };
         let visible = segments.first().map_or(0, |r| r.start)..segments.last().map_or(0, |r| r.end);
+        // 包含各个光标的最内层括号对（含同一行内的括号对）都是激活对。
+        let mut active_pairs: Vec<u32> = Vec::new();
+        // 光标在多行括号对内时由该括号对的引导线标出所在的代码块，缩进参考线不再加深。
+        let mut block_marked = false;
+        if let Some(brackets) = doc.brackets() {
+            let carets =
+                std::iter::once((caret_line, caret_col)).chain(extra_carets.iter().copied());
+            for (line, col) in carets {
+                if let Some(open) = brackets.innermost_pair_at(line, col)
+                    && !active_pairs.contains(&open)
+                {
+                    active_pairs.push(open);
+                    block_marked |= brackets.guide(open).is_some_and(|guide| !guide.single_line);
+                }
+            }
+        }
+        let renamed = (!show_matches).then(|| app.lsp_rename_marks(doc)).flatten();
         let screen = Screen {
             app,
             doc,
@@ -178,18 +205,21 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             tab_width,
             // 缩进参考线使用该文件自身的缩进宽度，与按 Tab 键插入的缩进一致。
             indent_unit,
-            active_guide: line::active_guide(text, caret_line, &visible, tab_width, indent_unit),
+            active_guide: (!block_marked)
+                .then(|| line::active_guide(text, caret_line, &visible, tab_width, indent_unit))
+                .flatten(),
             columns: columns.as_deref(),
-            language: doc.highlighter.language(),
             focused: app.focus == Focus::Editor,
             show_matches,
-            // 光标所在的词在屏幕上其他位置的出现。查找条打开时只标注查找结果，避免两种底色混杂；
-            // 屏幕上只有该词本身时不标注。
-            occurrences: (!show_matches)
+            // 光标所在的词在屏幕上其他位置的出现。查找条打开时只标注查找结果，重命名时只标注
+            // 服务器给出的出现，避免两种底色混杂；屏幕上只有该词本身时不标注。
+            renamed,
+            occurrences: (!show_matches && renamed.is_none())
                 .then(|| Occurrences::of(doc))
                 .flatten()
                 .filter(|o| o.count(text, &segments) >= 2),
             brace,
+            active_pairs: &active_pairs,
             foldable: &foldable,
             selection,
             extra: &extra,
@@ -217,6 +247,10 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             problems: app.latex_problem_lines(id),
             http_requests: app.http_request_lines(doc),
             http_mark: app.http_mark(id),
+            lsp_action: app
+                .lsp_action_line()
+                .filter(|(doc, _)| *doc == id)
+                .map(|(_, line)| line),
         };
 
         screen.draw_conflict_tints(frame, &conflicts);
@@ -233,22 +267,27 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             Rect::new(layout.editor.x, top, layout.editor.w, h.max(0.0))
         });
         // 专注模式：光标所在段落以外的行画得淡一些。
-        let focus = (app.markdown_focus() && app.focus == Focus::Editor)
+        let at = doc.selection.head;
+        let focus = (app.focus == Focus::Editor)
             .then(|| text.rope())
             .flatten()
-            .map(|rope| crate::app::preview::markdown::paragraph_lines(rope, doc.selection.head));
-        // 每一段都从行首的高亮状态开始绘制：精确状态，或尚未推算到时的近似状态。
-        for (range, start) in segments.iter().zip(&states) {
-            let mut state = start.unwrap_or(LineState::Normal);
+            .and_then(|rope| {
+                if app.markdown_focus() {
+                    Some(crate::app::preview::markdown::paragraph_lines(rope, at))
+                } else {
+                    app.latex_focus()
+                        .then(|| crate::app::preview::latex::paragraph_lines(rope, at))
+                }
+            });
+        let mut visible_tokens = visible_tokens.iter();
+        for range in &segments {
             text.visit_lines(range.start, read_cap, |line, line_start, content| {
                 if line >= range.end {
                     return ControlFlow::Break(());
                 }
-                if read_cap < MAX_LINE_BYTES {
-                    state = doc.known_highlight_state(line).unwrap_or(state);
-                }
+                let tokens = visible_tokens.next().map_or(&[][..], Vec::as_slice);
                 let mut draw = |frame: &mut Frame<'_>| {
-                    screen.draw_line(frame, &mut scratch, line, line_start, content, &mut state)
+                    screen.draw_line(frame, &mut scratch, line, line_start, content, tokens)
                 };
                 let opacity = match focus {
                     Some((first, last)) if line < first || line > last => FOCUS_DIM,
@@ -267,6 +306,11 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         screen.draw_conflict_markers(frame, &conflicts, &mut merge_hits);
     }
     app.hits.merge = merge_hits;
+    app.hits.lsp_diagnostics.extend(scratch.lsp_hits);
+    app.hits.inlays.extend(scratch.inlay_hits);
+    if scratch.lsp_actions.is_some() {
+        app.hits.lsp_actions = scratch.lsp_actions;
+    }
 
     // 主光标的移动动画在行都画完之后绘制：滑动途中经过其他行时不会被后面绘制的行遮住。
     // 前台以外的窗格没有光标，动画状态属于前台的文档。
@@ -286,6 +330,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
 
     app.hits.folded = scratch.folded_hits;
     app.hits.long_lines = scratch.long_hits;
+    app.hits.inline_blame = scratch.inline_blame_hit;
     app.hits.http_runs = scratch.http_hits;
     draw_sticky(app, frame, index);
     minimap::draw_minimap(app, frame, index);
@@ -336,14 +381,17 @@ struct Screen<'a> {
     active_guide: Option<(usize, Range<usize>)>,
     /// CSV 按列对齐时各列的位置。
     columns: Option<&'a Columns>,
-    language: &'static Language,
     /// 是否绘制光标；仅编辑区有焦点时为真。
     focused: bool,
     /// 是否标注查找结果。
     show_matches: bool,
+    /// 就地重命名时该符号在文档中的各处出现；未在重命名时为 `None`。
+    renamed: Option<&'a crate::app::lsp::RenameMarks>,
     occurrences: Option<Occurrences>,
     /// 光标旁的括号和与之配对的括号（字符偏移）。
     brace: Option<(usize, usize)>,
+    /// 包含各个光标的最内层括号对（开括号在解析结果中的下标），用激活色绘制。
+    active_pairs: &'a [u32],
     /// 绘制折叠箭头的行（鼠标在行号栏上时）。
     foldable: &'a [usize],
     /// 主选区，以及位于可见范围内的其余选区和光标（行，列）。
@@ -380,10 +428,31 @@ struct Screen<'a> {
     http_requests: Option<std::rc::Rc<[usize]>>,
     /// 正在发送或刚结束的请求：（请求行的行号，按钮的样子）。
     http_mark: Option<(usize, crate::app::editor::http::RunMark)>,
+    /// 本文档显示快速修复灯泡的行（从 0 起）；每帧查询一次，供各行共用。
+    lsp_action: Option<usize>,
 }
 
 /// 行尾可点击的区域及其所在的行。
 type LineHits = Vec<(Rect, usize)>;
+
+/// 一行上的一条括号对竖线。
+struct VerticalGuide {
+    /// 所在的显示列（从 0 起）。
+    cells: u32,
+    /// 颜色。
+    color: Color,
+}
+
+/// 一行上的一条括号对横线：从竖线所在的列连到括号。
+struct HorizontalGuide {
+    /// 横向的起止坐标（逻辑像素）。
+    x0: f32,
+    x1: f32,
+    /// 顶边（逻辑像素）。
+    y: f32,
+    /// 颜色。
+    color: Color,
+}
 
 /// 逐行绘制时复用的缓冲区，以及从各行收集的结果。
 struct Scratch {
@@ -392,15 +461,31 @@ struct Scratch {
     cells: Vec<usize>,
     fields: Vec<usize>,
     tokens: Vec<Token>,
+    /// 逐行复用的语义标记合并缓冲区。
+    merged_tokens: Vec<Token>,
     number: String,
     /// 上一个非空行的缩进（单元格）；空行按该缩进绘制缩进参考线。
     guide_indent: usize,
+    /// 本行的括号对竖线。
+    vertical_guides: Vec<VerticalGuide>,
+    /// 本行的括号对横线。
+    horizontal_guides: Vec<HorizontalGuide>,
     /// 折叠行之后的小块及其所在的行，点击小块后展开。
     folded_hits: LineHits,
     /// 截断说明中「显示整行」的位置及其所在的行。
     long_hits: LineHits,
+    /// 行尾当前行追溯标注的位置及其所在的行。
+    inline_blame_hit: Option<(Rect, usize)>,
     /// `.http` 文件行号栏中发送请求的按钮及其所在的请求行。
     http_hits: LineHits,
+    /// 这一帧所绘制的诊断及其提示。
+    lsp_hits: Vec<crate::app::hits::DiagnosticHit>,
+    /// 本帧绘制的内联提示各部分的命中范围。
+    inlay_hits: Vec<crate::app::hits::InlayHit>,
+    /// 逐行复用：本行标为未使用的诊断覆盖的列（相对 `Row::chars`），升序且互不重叠。
+    faded: Vec<Range<usize>>,
+    /// 当前文档可用的快速修复按钮。
+    lsp_actions: Option<Rect>,
     /// 主光标的位置；输入法候选框跟随该位置。
     ime_cursor: Option<Rect>,
     /// 主光标这一帧的绘制方式。
@@ -426,11 +511,19 @@ impl Scratch {
             cells: Vec::new(),
             fields: Vec::new(),
             tokens: Vec::with_capacity(32),
+            merged_tokens: Vec::new(),
             number: String::new(),
             guide_indent: 0,
+            vertical_guides: Vec::new(),
+            horizontal_guides: Vec::new(),
             folded_hits: Vec::new(),
             long_hits: Vec::new(),
+            inline_blame_hit: None,
             http_hits: Vec::new(),
+            lsp_hits: Vec::new(),
+            inlay_hits: Vec::new(),
+            faded: Vec::new(),
+            lsp_actions: None,
             ime_cursor: None,
             caret: CaretDraw::default(),
         }
@@ -477,10 +570,12 @@ struct Row<'r> {
     breaks: Breaks,
     /// 按列对齐时各字符的单元格位置、所属的列和分隔符。
     aligned: Option<(&'r [usize], &'r [usize], char)>,
+    /// 各字符之前内联提示的虚拟宽度；按窗口读取的长行和截断的行没有提示。
+    gaps: text::Gaps<'r>,
     /// 本行是否已折叠。
     collapsed: bool,
-    /// 第 `i` 项是 `chars` 的前 `i` 个字符末尾所在的单元格（含 `base`）；首次使用时计算
-    /// （见 `Screen::place`），一行中的标记无论多少只计算一次。
+    /// 第 `i` 项是 `chars` 的前 `i` 个字符末尾所在的单元格（含 `base` 和内联提示，不含第 `i` 列
+    /// 之前的提示）；首次使用时计算（见 `Screen::place`），一行中的标记无论多少只计算一次。
     prefix: std::cell::OnceCell<Vec<usize>>,
 }
 
@@ -562,17 +657,21 @@ impl Screen<'_> {
         if !self.app.merge_panes_placed() {
             return;
         }
-        let p = self.app.palette;
+        let p = &*self.app.palette;
         let editor = self.app.layout.editor;
         let clip = Rect::new(editor.x, self.text_rect.y, editor.w, self.text_rect.h);
-        // 冲突在两侧各有一段，底色半透明，只按第一侧绘制，避免叠加后颜色加深。
+        // 冲突和审阅出来的冲突解决在两侧各有一段，底色半透明，只按第一侧绘制，避免叠加后
+        // 颜色加深。
         let segments = (aligned.iter().enumerate()).flat_map(|(side, align)| {
-            (align.segments().iter()).filter(move |segment| side == 0 || segment.conflict.is_none())
+            (align.segments().iter()).filter(move |segment| {
+                side == 0 || (segment.conflict.is_none() && !segment.resolved)
+            })
         });
         for segment in segments {
             let shade = match segment.conflict {
                 Some(_) if !self.doc.folds().is_collapsed(segment.file.start) => continue,
                 Some(_) => git::merge::conflict_shade(p),
+                None if segment.resolved => git::merge::conflict_shade(p),
                 None => git::merge::merged_shade(p, segment),
             };
             let (color, edge) = (shade.line, shade.edge);
@@ -580,7 +679,7 @@ impl Screen<'_> {
                 let line = segment.file.start;
                 if self.visible.contains(&line) && self.shown(line) {
                     let mark = Rect::new(editor.x, self.row_y(line) - 1.0, editor.w, 2.0);
-                    frame.rect_clipped(mark, edge, 0.0, clip);
+                    frame.rect_clipped(mark, 0.0, edge, clip);
                 }
                 continue;
             }
@@ -589,7 +688,7 @@ impl Screen<'_> {
                 if self.shown(line) {
                     let h = self.doc.rows_of(line) as f32 * self.lh;
                     let band = Rect::new(editor.x, self.row_y(line), editor.w, h);
-                    frame.rect_clipped(band, color, 0.0, clip);
+                    frame.rect_clipped(band, 0.0, color, clip);
                 }
             }
         }
@@ -597,7 +696,7 @@ impl Screen<'_> {
 
     /// 为合并冲突的当前、对方、共同祖先各铺一种底色；标记行在文字绘制后绘制为标题。
     fn draw_conflict_tints(&self, frame: &mut Frame<'_>, conflicts: &[Conflict]) {
-        let p = self.app.palette;
+        let p = &*self.app.palette;
         let text_rect = self.text_rect;
         for conflict in conflicts {
             let lines = conflict.lines();
@@ -607,7 +706,7 @@ impl Screen<'_> {
                 {
                     let h = self.doc.rows_of(line) as f32 * self.lh;
                     let band = Rect::new(text_rect.x, self.row_y(line), text_rect.w, h);
-                    frame.rect_clipped(band, color, 0.0, text_rect);
+                    frame.rect_clipped(band, 0.0, color, text_rect);
                 }
             }
         }
@@ -620,7 +719,7 @@ impl Screen<'_> {
             return;
         };
         let (text, text_rect) = (self.doc.text(), self.text_rect);
-        let shade = diff::hunk_shade(self.app.palette, h);
+        let shade = diff::hunk_shade(&self.app.palette, h);
         if h.new.is_empty() {
             let line = h.new.start.min(text.line_count() - 1);
             if self.shown(line) {
@@ -630,14 +729,14 @@ impl Screen<'_> {
                     self.row_y(line)
                 };
                 let mark = Rect::new(text_rect.x, y - 1.0, text_rect.w, 2.0);
-                frame.rect_clipped(mark, shade.edge, 0.0, text_rect);
+                frame.rect_clipped(mark, 0.0, shade.edge, text_rect);
             }
         } else {
             for line in h.new.start.max(self.visible.start)..h.new.end.min(self.visible.end) {
                 if self.shown(line) {
                     let h = self.doc.rows_of(line) as f32 * self.lh;
                     let band = Rect::new(text_rect.x, self.row_y(line), text_rect.w, h);
-                    frame.rect_clipped(band, shade.line.alpha(0.6), 0.0, text_rect);
+                    frame.rect_clipped(band, 0.0, shade.line.alpha(0.6), text_rect);
                 }
             }
         }
@@ -650,7 +749,7 @@ impl Screen<'_> {
         for &column in &self.app.config.editor_rulers {
             let x = (self.origin_x + column as f32 * self.cell).round();
             let line = Rect::new(x, self.text_rect.y, 1.0, self.text_rect.h);
-            frame.rect_clipped(line, color, 0.0, self.text_rect);
+            frame.rect_clipped(line, 0.0, color, self.text_rect);
         }
     }
 
@@ -701,7 +800,7 @@ impl Screen<'_> {
         let editor = self.editor;
         let y = self.part_y(line, part);
         let row = Rect::new(editor.x + 6.0, y, editor.w - 12.0, self.lh);
-        frame.rect_clipped(row, self.app.palette.current_line, RADIUS_ROW, editor);
+        frame.rect_clipped(row, RADIUS_ROW, self.app.palette.current_line, editor);
     }
 
     /// 绘制主选区和其余选区。

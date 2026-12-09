@@ -11,8 +11,8 @@ use winc_editor::git::recent::{Recent, Side};
 use std::collections::HashMap;
 
 use super::*;
-use crate::app::Hover;
 use crate::app::scroll::ScrollTarget;
+use crate::app::{Hover, NoticeKind};
 
 mod card;
 pub(crate) use card::{CardState, CommitCard};
@@ -307,7 +307,7 @@ impl App {
                 self.flash(t!("git-log-copied-message"));
                 self.set_clipboard(message, false);
             }
-            HistoryOutcome::Message(Err(e)) => self.flash(e),
+            HistoryOutcome::Message(Err(e)) => self.notify(NoticeKind::Error, e),
             HistoryOutcome::Card(oid, card) => self.history_card_arrived(oid, card),
         }
         self.request_redraw();

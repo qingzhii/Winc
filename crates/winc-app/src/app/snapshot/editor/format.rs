@@ -101,7 +101,7 @@ fn formatting_replaces_the_text_as_one_undo_step() {
     // 选区仍然落在原来的词上。
     let s = app.editor.active().unwrap().selection;
     assert_eq!(&after[s.from()..s.to()], "stop");
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
 
     // ⌘Z 一次即可还原。
     app.run(Command::Undo);
@@ -186,7 +186,7 @@ fn a_selection_can_be_formatted_on_its_own() {
     app.format_selection();
     assert_eq!(app.formatting_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：「rustfmt」不支持格式化所选内容")
     );
     assert_eq!(text(&app), before);
@@ -256,7 +256,7 @@ fn closing_the_tab_stops_the_tool() {
     // 工具进程被终止，后台线程很快送回「已取消」的结果，且不弹出提示。
     app.wait_formatting();
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -280,18 +280,18 @@ fn failures_explain_themselves_and_leave_the_text_alone() {
     app.wait_formatting();
     assert_eq!(text(&app), before);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：expected expression（2:3）")
     );
 
     // 点击提示条上的「查看输出」：在只读标签中打开完整输出，提示条收起。
     paint(&mut app);
-    let button = app.hits.notice_button.expect("提示条上有按钮");
+    let button = app.hits.notices[0].button.expect("提示条上有按钮");
     app.on_mouse_move(button.x + 4.0, button.y + 4.0);
-    assert_eq!(app.pointer.hover, Hover::NoticeButton);
+    assert!(matches!(app.pointer.hover, Hover::NoticeButton(_)));
     app.on_mouse_down(MouseButton::Left);
     app.on_mouse_up(MouseButton::Left);
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
     let output = app.editor.active().unwrap();
     assert_eq!(output.name(), "格式化输出");
     let shown = text(&app);
@@ -311,14 +311,14 @@ fn failures_explain_themselves_and_leave_the_text_alone() {
     app.format_active();
     app.wait_formatting();
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：未安装 JavaScript 格式化工具（Prettier 或 Biome）")
     );
     assert!(matches!(
-        &app.notice.action,
+        &app.notices.action().cloned(),
         Some(NoticeAction::Install { tools, .. }) if tools == &["prettier", "biome"]
     ));
-    app.run_notice_action();
+    app.run_top_notice_action();
     assert_eq!(app.editor.active().unwrap().name(), "安装格式化工具");
     assert!(text(&app).contains("npm install --global @biomejs/biome"));
 
@@ -328,11 +328,14 @@ fn failures_explain_themselves_and_leave_the_text_alone() {
     app.format_active();
     app.wait_formatting();
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：Makefile 无可自动使用的格式化工具，请在设置中指定命令")
     );
-    assert_eq!(app.notice.action, Some(NoticeAction::FormatSettings));
-    app.run_notice_action();
+    assert_eq!(
+        app.notices.action().cloned(),
+        Some(NoticeAction::FormatSettings)
+    );
+    app.run_top_notice_action();
     assert!(app.settings.open);
     assert_eq!(app.settings.selected.page(), SettingsPage::Format);
     app.close_settings();
@@ -357,29 +360,17 @@ fn failures_explain_themselves_and_leave_the_text_alone() {
         .format_commands
         .insert("javascript".to_owned(), "./scripts/fmt.sh".to_owned());
     app.format_active();
-    assert_eq!(
-        app.notice.text.as_deref(),
-        Some("无法格式化：未找到「fmt.sh」")
-    );
+    assert_eq!(app.notices.text(), Some("无法格式化：未找到「fmt.sh」"));
     assert_eq!(app.formatting_count(), 0);
 
     // 无法识别语言的文件和只读文档，同样提示原因。
     app.open_path(&dir.join("a.txt"));
     app.format_active();
-    assert_eq!(
-        app.notice.text.as_deref(),
-        Some("无法格式化：无法识别文件的语言")
-    );
+    assert_eq!(app.notices.text(), Some("无法格式化：无法识别文件的语言"));
     app.open_path(&dir.join("src/main.rs"));
     app.editor.active_mut().unwrap().readonly = true;
     app.format_active();
-    assert!(
-        app.notice
-            .text
-            .as_deref()
-            .unwrap()
-            .starts_with("无法格式化：")
-    );
+    assert!(app.notices.text().unwrap().starts_with("无法格式化："));
     assert_eq!(app.formatting_count(), 0);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -397,7 +388,7 @@ fn project_tools_run_only_after_asking() {
     app.format_active();
     assert_eq!(app.formatting_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：需要先确认是否允许运行项目中的「prettier」")
     );
     assert_eq!(text(&app), "let a = 1\n");
@@ -420,11 +411,11 @@ fn project_tools_run_only_after_asking() {
 
     // 用户选择「使用系统中安装的」：到 `PATH` 中查找；找不到时说明项目使用的是哪种工具。
     app.state.set_tool_choice(&root, false);
-    app.notice.text = None;
+    app.notices.clear();
     app.format_active();
     app.wait_formatting();
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：项目使用 Prettier（.prettierrc），但未找到「prettier」")
     );
 
@@ -456,7 +447,7 @@ fn project_settings_win_but_run_only_after_asking() {
     app.format_active();
     assert_eq!(app.formatting_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：需要先确认是否允许运行项目设置中的格式化命令")
     );
 
@@ -504,11 +495,11 @@ fn project_settings_win_but_run_only_after_asking() {
     )
     .unwrap();
     app.open_path(&dir.join("app.js"));
-    app.notice.text = None;
+    app.notices.clear();
     app.format_active();
     assert_eq!(app.formatting_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：需要先确认是否允许运行项目设置中的格式化命令")
     );
     assert_eq!(text(&app), "LET A = 1\n");
@@ -561,7 +552,7 @@ fn project_enabling_format_on_save_asks_first() {
 
     // 不允许：仍然保存，不格式化，也不提示。
     app.state.set_tool_choice(&key, false);
-    app.notice.text = None;
+    app.notices.clear();
     app.run(Command::Insert("d".into()));
     app.save_active();
     assert_eq!(app.formatting_count(), 0);
@@ -612,6 +603,21 @@ fn saving_formats_first_and_always_saves() {
         Some("已保存 main.rs，使用 reindent 格式化了 2 行")
     );
 
+    // 「保存但不格式化」（#1204）：这一次不格式化，也不按 `.editorconfig` 删行尾空白，原样写出。
+    let config = dir.join(".editorconfig");
+    std::fs::write(
+        &config,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\n",
+    )
+    .unwrap();
+    app.run(Command::Insert("// raw  \n".into()));
+    app.run_action(crate::keymap::Action::SaveWithoutFormatting);
+    assert_eq!(app.formatting_count(), 0);
+    assert!(on_disk().contains("// raw  \n"), "{}", on_disk());
+    assert!(!app.editor.active().unwrap().is_dirty());
+    std::fs::remove_file(&config).unwrap();
+    app.run(Command::Undo);
+
     // 格式化失败仍然保存，只在状态栏提示，不弹出提示条。
     let broken = fake_tool(&dir.join("bin"), "broken", "echo 'bad input' >&2; exit 2");
     warm_up(&broken);
@@ -626,7 +632,7 @@ fn saving_formats_first_and_always_saves() {
         app.status.message.as_deref(),
         Some("已保存 main.rs，未格式化：bad input")
     );
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
 
     // 被排除的语言，以及项目中无法判断使用哪种工具且候选工具都未安装的语言：直接保存，
     // 不给任何提示。
@@ -640,7 +646,7 @@ fn saving_formats_first_and_always_saves() {
     app.save_active();
     app.wait_formatting();
     assert_eq!(app.status.message.as_deref(), Some("已保存 app.js"));
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -698,34 +704,6 @@ fn saving_from_the_close_prompt_formats_too() {
 }
 
 #[test]
-fn the_caret_line_stays_put_on_screen() {
-    let dir = format_folder("format-scroll");
-    // 样本：`main` 函数内有 200 行两格缩进的语句，格式化后缩进变为四格，行数不变。
-    let long: String = (0..200).map(|i| format!("  line{i}();\n")).collect();
-    std::fs::write(dir.join("src/main.rs"), format!("fn main() {{\n{long}}}\n")).unwrap();
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("src/main.rs"));
-    use_reindent(&mut app, &dir);
-    paint(&mut app);
-
-    let line = |app: &App| {
-        let doc = app.editor.active().unwrap();
-        doc.text().line_of(doc.selection.head)
-    };
-    let pos = text(&app).find("line120").unwrap();
-    app.select(pos, pos);
-    app.editor.active_mut().unwrap().scroll_line = 110.0;
-    app.format_active();
-    app.wait_formatting();
-    let doc = app.editor.active().unwrap();
-    assert_eq!(line(&app), 121);
-    assert_eq!(doc.scroll_line, 110.0, "行数没变，页面不动");
-    assert_eq!(text(&app)[doc.selection.head..].get(..7), Some("line120"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn fixing_is_separate_and_runs_before_formatting_on_save() {
     let dir = format_folder("format-fix");
     std::fs::write(dir.join("a.py"), "import os\nx=1\n").unwrap();
@@ -737,10 +715,10 @@ fn fixing_is_separate_and_runs_before_formatting_on_save() {
     app.fix_active();
     assert_eq!(app.formatting_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法修复：项目未配置 Python 的修复工具（Ruff），可在设置中指定")
     );
-    app.notice.text = None;
+    app.notices.clear();
 
     // 冒充的修复工具删除未使用的 `import`，冒充的格式化工具在等号两侧加空格。
     let fixer = fake_tool(&dir.join("bin"), "unused", "sed '/^import os$/d'");
@@ -801,7 +779,7 @@ fn fixing_is_separate_and_runs_before_formatting_on_save() {
         app.status.message.as_deref(),
         Some("已保存 a.py，未修复：bad config")
     );
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
 
     // 项目中无法判断使用哪种修复工具：保存时不给任何提示。
     app.config.fix_commands.clear();
@@ -830,12 +808,12 @@ fn untitled_files_format_after_choosing_a_language_in_the_status_bar() {
     // 没保存、认不出语言：提示先在状态栏选择语言。
     app.format_active();
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("无法格式化：文件尚未保存，无法确定语言，请在状态栏中选择语言")
     );
 
     // 点状态栏上的语言：弹出语言菜单，纯文本打勾；没有文件名，没有「按文件名识别」。
-    app.notice.text = None;
+    app.notices.clear();
     paint(&mut app);
     let (rect, _) = *app
         .hits
@@ -868,50 +846,6 @@ fn untitled_files_format_after_choosing_a_language_in_the_status_bar() {
         app.editor.root().unwrap().join("untitled.json").display()
     );
     assert_eq!(text(&app), expected);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_language_menu_can_go_back_to_detection() {
-    let dir = format_folder("language-detect");
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("src/main.rs"));
-    let language = |app: &App| app.editor.active().unwrap().highlighter.language().id;
-
-    // 状态栏上的语言菜单：先是「自动检测」「纯文本」，当前的语言打勾。
-    paint(&mut app);
-    app.open_status_menu(crate::app::StatusItem::Language);
-    let commands = menu_commands(&app);
-    assert_eq!(
-        commands[..2],
-        [
-            (MenuCommand::DetectLanguage, true),
-            (MenuCommand::UsePlainText, true)
-        ]
-    );
-    let rust = (winc_syntax::languages().iter())
-        .position(|l| l.id == "rust")
-        .unwrap();
-    assert!(app.menu_checked(MenuCommand::UseLanguage(rust)));
-    app.run_menu_command(MenuCommand::UsePlainText);
-    assert_eq!(language(&app), "text");
-
-    // 命令「更改文件的语言」在面板中列出同样的各项，停在当前的语言上。
-    app.run_action(crate::keymap::Action::ChangeLanguageMode);
-    assert!(app.overlays.picker.open && app.overlays.picker.languages);
-    use crate::app::LanguageRow;
-    let rows: Vec<_> = (app.overlays.picker.hits.iter())
-        .filter_map(|&h| LanguageRow::of(h))
-        .collect();
-    assert_eq!(rows[..2], [LanguageRow::Detect, LanguageRow::Plain]);
-    let selected = app.overlays.picker.hits[app.overlays.picker.selected];
-    assert_eq!(LanguageRow::of(selected), Some(LanguageRow::Plain));
-    // 回车：与菜单中选中同一项相同。
-    app.picker_move(false);
-    app.picker_accept();
-    assert_eq!(language(&app), "rust");
-    assert!(!app.overlays.picker.open);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

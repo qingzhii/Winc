@@ -43,6 +43,36 @@ fn numbered(lines: usize) -> String {
 }
 
 #[test]
+fn command_line_positions_reveal_the_target_after_layout() {
+    let dir = sample_folder("loading-launch-viewport-jump");
+    let path = dir.join("long.txt");
+    std::fs::write(&path, numbered(300)).unwrap();
+    let path = winc_config::files::canonicalize(&path).unwrap();
+    for line in [1, 221] {
+        let target = format!("{}:{line}:1", path.display());
+        let args = crate::cli::parse([target.into()]).unwrap();
+        let mut editor = Editor::default();
+        let opened = crate::open_targets(&mut editor, &args);
+        let mut app = blank_app(false);
+        app.editor = editor;
+        app.state
+            .set_place(&path, |place| place.text = Some((2, 1, 120)));
+        app.restore_text_places();
+        app.load_at_launch(opened.jumps);
+        app.prepare_frame();
+        paint(&mut app);
+        let doc = app.editor.active().unwrap();
+        assert_eq!(
+            doc.text().pos_to_line_col(doc.selection.head),
+            (line - 1, 0)
+        );
+        assert!(doc.scroll_line <= (line - 1) as f64);
+        assert!(doc.scroll_line + app.visible_lines() as f64 > (line - 1) as f64);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn jumps_wait_until_the_file_is_read() {
     let dir = sample_folder("loading-jump");
     let path = dir.join("long.txt");
@@ -137,46 +167,5 @@ fn changes_on_disk_while_reading_are_picked_up() {
         .to_string();
     assert_eq!(text, "after, and longer\n");
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_slow_read_shows_what_is_being_read() {
-    let dir = sample_folder("loading-slow");
-    let path = dir.join("slow.txt");
-    std::fs::write(&path, "x\n").unwrap();
-    let mut app = app_with(&dir, false);
-
-    // 超过留帧的时间还没读好：画出「正在读取」，不画空白的编辑区。
-    let load = open_unloaded(&mut app, &path);
-    app.disk.loads.since = Some((load.0, Instant::now() - Duration::from_secs(1)));
-    assert!(app.holding_frame(Instant::now()).is_none());
-    shoot(&mut app, "loading-slow");
-    assert!(app.hits.placeholder.is_empty());
-
-    // 知道读了多少时带上百分数和进度条；读到新的位置才重画。
-    let id = load.0;
-    let progress = load.2.progress();
-    app.disk.loads.progress.insert(id, progress.clone());
-    progress.begin(200);
-    progress.add(84);
-    assert_eq!(app.reading_progress(id), Some(0.42));
-    let now = Instant::now();
-    app.frame.dirty = false;
-    assert_eq!(app.reading_bar(id), Some(0.0));
-    assert!(app.reading_tick(now).is_some());
-    assert!(app.frame.dirty);
-    // 测试中没有窗口，不播放过渡：进度条直接到位。
-    assert_eq!(app.reading_bar(id), Some(0.42));
-    app.frame.dirty = false;
-    app.reading_tick(now);
-    assert!(!app.frame.dirty);
-    shoot(&mut app, "loading-progress");
-
-    deliver(&mut app, load);
-    assert!(!app.editor.active().unwrap().is_pending());
-    assert_eq!(app.reading_progress(id), None);
-    assert!(app.disk.loads.bar.is_none());
-    assert_eq!(app.reading_tick(Instant::now()), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

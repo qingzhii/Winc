@@ -14,7 +14,7 @@ mod ignore;
 mod reformat;
 mod strip;
 pub(in crate::app) use actions::COMMITTED_SHOWN;
-pub(crate) use actions::{PUSH_PREVIEW, PushIntent, RollbackTo, SyncState};
+pub(crate) use actions::{PUSH_PREVIEW, PushIntent, PushSource, RollbackTo, SyncState};
 pub(crate) use compose::{AUTHOR_COMMITS, OWN_MESSAGES};
 pub use ignore::IgnoreKind;
 mod history;
@@ -22,6 +22,7 @@ mod list;
 pub(crate) use history::HISTORY_LIST_KEEP;
 pub use history::HistoryTarget;
 pub(crate) use history::{CardState, HistoryLine};
+pub(crate) use list::CommitOverflow;
 mod peek;
 pub(crate) use peek::PeekView;
 mod stash;
@@ -59,10 +60,10 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use cpui_render::Rect;
 use winc_editor::DocumentId;
 use winc_editor::git::{Entry, Git, Head, LastCommit, Operation, Status};
 use winc_i18n::t;
-use winc_render::Rect;
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
@@ -153,29 +154,13 @@ pub(crate) struct CommitLabels {
     pub push: f32,
 }
 
-/// 改动列表中悬停行的文件名溢出信息。
-///
-/// 文件名被截短或与右端的状态字母重叠时，悬停时显示全名并隐藏状态字母；超出侧栏的部分绘制
-/// 在编辑区之上。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CommitOverflow {
-    /// 列表里的第几行（[`App::commit_rows`] 的下标）。
-    pub row: usize,
-    /// 这一行的上沿（逻辑像素；固定在顶部的行用固定的位置）。
-    pub y: f32,
-    /// 伸出侧栏的那一段；全名在侧栏里写得下（只是要让开状态字母）时为 `None`。
-    pub spill: Option<Rect>,
-    /// 跟在全名后面的行尾按钮；这一行没有按钮时为 `None`。
-    pub actions: Option<ActionStrip>,
-}
-
 /// 改动列表里一行名字的过渡状态的键（见 `TreeLabels`）：滚动、展开收起前后不变。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CommitName {
     /// 一个目录：同一个目录可以同时出现在几组里，连同组区分。
     Dir(CommitGroup, PathBuf),
-    /// 一个文件（`Status::entries` 里的路径）。
-    File(PathBuf),
+    /// 一个文件：所在的组和 `Status::entries` 里的路径。
+    File(Option<CommitGroup>, PathBuf),
 }
 
 /// 改动列表里的一组。
@@ -283,6 +268,10 @@ pub(crate) struct CommitRows {
     /// 各组、各目录下面的文件（`Status::entries` 的下标）：一组、一个目录（收起的也算）下面的
     /// 文件在这里连成一段，它里面的目录是其中的一小段。
     members: Vec<usize>,
+    /// 各组标题行的行号和组，按行的顺序。
+    heads: Vec<(usize, CommitGroup)>,
+    /// 每个文件在各组里的行号，按 `Status::entries` 的下标排；所在的组或目录收起时为 `None`。
+    file_rows: Vec<[Option<usize>; CommitGroup::COUNT]>,
     /// 每组的文件在 `members` 里的那一段（下标是 `CommitGroup as usize`）。
     groups: [Range<usize>; CommitGroup::COUNT],
     /// 列表里每个目录行的文件在 `members` 里的那一段：下标同上，键是相对仓库根目录的目录。
@@ -308,10 +297,11 @@ impl CommitRows {
 
     /// 返回第 `row` 行所在的组：该行或它之前最近的组标题行；没有这一行时为 `None`。
     pub fn group_of(&self, row: usize) -> Option<CommitGroup> {
-        self.rows.get(..=row)?.iter().rev().find_map(|r| match r {
-            CommitRow::Group(group) => Some(*group),
-            _ => None,
-        })
+        if row >= self.rows.len() {
+            return None;
+        }
+        let at = self.heads.partition_point(|&(head, _)| head <= row);
+        at.checked_sub(1).map(|i| self.heads[i].1)
     }
 
     /// 组 `group` 里的文件（`Status::entries` 的下标）。
@@ -352,14 +342,22 @@ impl CommitRows {
             .or_insert_with(compute)
     }
 
+    /// 排组 `group` 的标题行。
+    fn push_group(&mut self, group: CommitGroup) {
+        self.heads.push((self.rows.len(), group));
+        self.rows.push(CommitRow::Group(group));
+    }
+
     /// 排下一层已经排好序的文件 `files`（下标、相对路径）：每个一行，深 `depth` 层。
-    fn push_files(&mut self, files: &[(usize, &Path)], depth: usize) {
+    fn push_files(&mut self, files: &[(usize, &Path)], group: CommitGroup, depth: usize) {
         self.members.extend(files.iter().map(|&(index, _)| index));
-        self.rows.extend(
-            files
-                .iter()
-                .map(|&(index, _)| CommitRow::File { index, depth }),
-        );
+        for &(index, _) in files {
+            if self.file_rows.len() <= index {
+                self.file_rows.resize(index + 1, [None; CommitGroup::COUNT]);
+            }
+            self.file_rows[index][group.index()] = Some(self.rows.len());
+            self.rows.push(CommitRow::File { index, depth });
+        }
     }
 }
 
@@ -480,6 +478,8 @@ pub enum CommitTarget {
     Log,
     /// 标题行的「刷新」：重新读取状态和分支，读取期间图标旋转。
     Refresh,
+    /// 标题行的「全部折叠」：折叠所有展开的仓库、分组和目录。
+    CollapseAll,
     /// 标题行的「⋯」：弹出同步、储藏、远程仓库和显示方式的菜单。
     More,
     /// 与提交按钮并排的「提交并推送…」：确认后提交并推送。
@@ -541,6 +541,8 @@ pub enum CommitTarget {
     History(HistoryTarget),
     /// 储藏一组的标题：收起或展开。
     Stashes,
+    /// 删除储藏组中的全部条目。
+    StashDropAll,
     /// 第几条储藏（`GitState::stashes` 的下标）那一行：在预览标签里看它的改动。
     Stash(usize),
     /// 正在查看的储藏下面列出的一个文件（`PeekView::files` 的下标）：在预览标签里看它。
@@ -657,8 +659,8 @@ impl CommitSort {
 pub(crate) struct CommitParts {
     /// 标题行（左边是项目和分支的上下文栏，右端是工具按钮）。
     pub header: Rect,
-    /// 标题行右端的「Git 日志」「刷新」「⋯」三个按钮。
-    pub tools: [(Rect, CommitTarget); 3],
+    /// 标题行右端的「Git 日志」「刷新」「全部折叠」「⋯」四个按钮。
+    pub tools: [(Rect, CommitTarget); 4],
     /// 合并、变基等操作暂停时改动列表上方的说明条及其右端的「中止」按钮。
     ///
     /// 没有进行中的操作时为 `None`。
@@ -713,23 +715,24 @@ enum Outcome {
     Last(Option<LastCommit>, PathBuf),
     /// 撤销上一次提交完成：成功或失败的原因、撤销的提交、在哪个仓库里撤销的。
     Undone(Result<(), String>, LastCommit, PathBuf),
-    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的。
-    RolledBack(Result<usize, String>, PathBuf),
+    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的；其中只放弃了勾上的改动的
+    /// 文件，成功后取消勾选。
+    RolledBack(Result<usize, String>, PathBuf, Vec<PathBuf>),
     /// 取回了一条储藏或一个提交改动的文件：请求序号（`peek_request`）、提交号、名字。
     PeekFiles(u64, String, String, peek::PeekFiles),
     /// 写入暂存区的一步操作完成，或者失败的原因；在哪个仓库里进行的。
     Staged(Result<(), String>, PathBuf),
     /// 提交前检查完了新增的内容：其中 TODO、FIXME 的处数，在哪个仓库里检查的。
     TodoChecked(usize, PathBuf),
-    /// 提交前的格式化做完了：改动了几个文件、几个没能格式化，在哪个仓库里进行的。
-    Reformatted(usize, usize, PathBuf),
+    /// 提交前的修复和格式化做完了：改动了几个文件、几个没能整理，做了哪几步，在哪个仓库里进行的。
+    Reformatted(usize, usize, Vec<winc_editor::format::Task>, PathBuf),
     /// 写入其他仓库暂存区的一步操作完成，或者失败的原因。
     OtherStaged(Result<(), String>),
     /// 读到了文件在暂存区中的内容：仓库、文件、发出读取时暂存区的版本、内容（不是文本时为
     /// `None`）。
     IndexText(PathBuf, PathBuf, u64, Option<String>),
-    /// 生成提交信息的结果：生成的编号，以及生成的信息或失败的原因。
-    Generated(u64, Result<String, String>),
+    /// 生成的编号和结果。失败时带有原因，以及是否提示证书设置。
+    Generated(u64, Result<String, (String, bool)>),
     /// 提交历史读取完成。
     History(history::HistoryOutcome),
     /// 准备好了储藏或提交里一个文件的差异：请求序号、标签的标题，或者失败的原因。
@@ -894,22 +897,19 @@ pub(crate) struct CommitState {
     /// 鼠标停着的那一行名字放不下时，这一行写全名（每帧绘制前算，见
     /// `view::commit::commit_overflow`）。
     pub(crate) overflow: Option<CommitOverflow>,
-    /// 文件行写全名时「打开文件」「回滚」两个按钮从原位滑到全名后面的过渡：那一行（`overflow`
-    /// 的 `row`）和时钟。名字无需加长、只为按钮让出位置时，名字不动，过渡表现为按钮的移动。
-    pub(crate) actions_slide: Option<(usize, crate::app::Clock)>,
     /// 各行名字随鼠标展开、收回的过渡，和文件树的名字一样。
     pub(crate) names: crate::app::TreeLabels<CommitName>,
     /// 选中的文件；多选时是当前行（键盘从这里移动，预览的是它）。
     pub selected: Option<PathBuf>,
-    /// 多选时选中的各个文件；为空时只有 `selected` 算选中。
-    marked: HashSet<PathBuf>,
+    /// 多选时选中的文件及优先显示选中状态的组。为空时只有 `selected` 算选中。
+    marked: HashMap<PathBuf, Option<CommitGroup>>,
     /// 选中的另一个仓库中的文件（仓库的根目录，文件）：预览该文件的差异，不切换当前仓库；与
     /// `selected` 只有一个有值。
     pub(crate) other_selected: Option<(PathBuf, PathBuf)>,
     /// 按 ⇧ 扩展选区的起点。
     anchor: Option<PathBuf>,
-    /// 上次用键盘选中的行（各行的下标）：同一个文件有两行时据此确定当前在哪一行。
-    cursor: Option<usize>,
+    /// 当前行的文件和组，列表重新排列时仍能找到同一行。
+    cursor: Option<(PathBuf, CommitGroup)>,
     /// 预览差异的标签；选中别的文件时在该标签里换内容。
     pub(super) preview: Option<DocumentId>,
     /// 是否正在提交或回滚。
@@ -1005,8 +1005,10 @@ impl CommitState {
     /// 清掉选中的文件和多选（换目录时）。
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
+        self.other_selected = None;
         self.marked.clear();
         self.anchor = None;
+        self.cursor = None;
     }
 }
 
@@ -1062,11 +1064,10 @@ impl Default for CommitState {
             motion: None,
             fold_motion: None,
             overflow: None,
-            actions_slide: None,
             names: Default::default(),
             shift: None,
             selected: None,
-            marked: HashSet::new(),
+            marked: HashMap::new(),
             other_selected: None,
             anchor: None,
             cursor: None,
@@ -1413,28 +1414,16 @@ impl App {
     /// 和文件树相同。
     pub(crate) fn over_commit_overflow_row(&self, y: f32) -> bool {
         self.commit_shown()
-            && (self.git.commit.overflow).is_some_and(|o| (o.y..o.y + COMMIT_ROW).contains(&y))
-    }
-
-    /// 每帧算出 `overflow` 之后调用：换了写全名的文件行时，按钮从原位开始滑到全名后面；
-    /// `before` 是上一帧写全名的那一行。
-    pub(crate) fn track_commit_actions(&mut self, before: Option<usize>) {
-        let now = (self.git.commit.overflow)
-            .filter(|o| o.actions.is_some())
-            .map(|o| o.row);
-        if now == before {
-            return;
-        }
-        let animate = self.animate_commit_names();
-        self.git.commit.actions_slide = now
-            .filter(|_| animate)
-            .map(|row| (row, self.git.commit.names.clock()));
+            && self
+                .active_commit_overflow()
+                .is_some_and(|o| (o.y..o.y + COMMIT_ROW).contains(&y))
     }
 
     /// 窗口坐标 (`x`, `y`) 是否在改动行伸出侧栏的那一段名字上。
     pub(in crate::app) fn in_commit_overflow(&self, x: f32, y: f32) -> bool {
         self.commit_shown()
-            && (self.git.commit.overflow)
+            && self
+                .active_commit_overflow()
                 .and_then(|o| o.spill)
                 .is_some_and(|r| r.contains(x, y))
     }

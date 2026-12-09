@@ -4,6 +4,7 @@
 //! 解码在后台线程进行，标签先打开。很大的图先缩到长边不超过 `KEEP_MAX`（2560 像素）再保留：
 //! 一张 4000×3000 的照片按 RGBA8 原样保留要 48 MB，缩小后约 20 MB。PNG 边解码边缩小；macOS
 //! 上要缩小的 JPEG 由 `ImageIO` 按目标大小解码（见 `image/imageio.rs`）。
+//! 复制到剪贴板时按原图解码全部像素（[`load_full`]）。
 
 use std::io::Cursor;
 use std::path::Path;
@@ -19,6 +20,8 @@ mod imageio;
 ///
 /// 取自调参：长边超过该值的图在解码后缩小，限制内存占用。
 const KEEP_MAX: u32 = 2560;
+/// 表示不缩小的边长上限（像素）：复制图片时保留原图的全部像素。
+const FULL: u32 = u32::MAX;
 /// 允许解码的最大像素数（宽 × 高，像素）。
 ///
 /// 超过时不解码：按 RGBA8 计算，解码结果约需 400 MB（1 亿像素 × 4 字节）。
@@ -39,6 +42,116 @@ pub struct Pixels {
     pub height: u32,
     /// 像素数据，每 4 字节一个像素，按 R、G、B、A 排列，不预乘。
     pub rgba: Vec<u8>,
+}
+
+impl Pixels {
+    /// 坐标处的像素，返回预乘不透明度的 RGBA，分量范围为 0..=255；越界时取最近的边缘。
+    pub(crate) fn texel(&self, x: isize, y: isize) -> [f32; 4] {
+        let x = x.clamp(0, self.width as isize - 1) as usize;
+        let y = y.clamp(0, self.height as isize - 1) as usize;
+        premultiply(&self.rgba.as_chunks::<4>().0[y * self.width as usize + x])
+    }
+
+    /// 按双线性插值取预乘的颜色。坐标相对图片左上角，第一个像素的中心为 (0.5, 0.5)。
+    pub(crate) fn bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        bilinear(|x, y| self.texel(x, y), u, v)
+    }
+
+    /// 按双线性插值把位图缩放到 `size`（宽、高），只生成其中从 (x0, y0) 起、宽高为
+    /// (width, height) 的部分，与整张缩放后对应位置的像素相同。颜色按不透明度加权，全透明的像素
+    /// 中存储的颜色不渗入边缘。
+    pub fn bilinear_region(&self, size: (u32, u32), [x0, y0, width, height]: [u32; 4]) -> Pixels {
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        if width == 0 || height == 0 {
+            return Pixels {
+                width,
+                height,
+                rgba,
+            };
+        }
+        let (sx, sy) = (
+            self.width as f32 / size.0 as f32,
+            self.height as f32 / size.1 as f32,
+        );
+        let at = |to: u32, scale: f32| (to as f32 + 0.5) * scale;
+        // 目标像素左上方的原像素：插值取它和右边、下边、右下的共四个。
+        let before = |c: f32| (c - 0.5).floor() as isize;
+        let clamped = |c: isize, size: u32| c.clamp(0, size as isize - 1);
+        let left = clamped(before(at(x0, sx)), self.width);
+        let right = clamped(before(at(x0 + width - 1, sx)) + 1, self.width);
+        let source = self.rgba.as_chunks::<4>().0;
+        let stride = self.width as usize;
+        // 只留相邻两行用到的部分，各预乘一次：放大时每个原像素要被相邻的多个目标像素读取，
+        // 而整片预乘后的副本是原图的 4 倍大。
+        let premultiplied = |row: isize, out: &mut Vec<[f32; 4]>| {
+            let start = row as usize * stride;
+            let span = &source[start + left as usize..=start + right as usize];
+            out.clear();
+            out.extend(span.iter().map(premultiply));
+        };
+        let columns = (right - left + 1) as usize;
+        let mut upper = (-1, Vec::with_capacity(columns));
+        let mut lower = (-1, Vec::with_capacity(columns));
+        for y in y0..y0 + height {
+            let v = at(y, sy);
+            let row = before(v);
+            let (above, below) = (clamped(row, self.height), clamped(row + 1, self.height));
+            if upper.0 != above {
+                if lower.0 == above {
+                    std::mem::swap(&mut upper, &mut lower);
+                } else {
+                    premultiplied(above, &mut upper.1);
+                    upper.0 = above;
+                }
+            }
+            if lower.0 != below {
+                premultiplied(below, &mut lower.1);
+                lower.0 = below;
+            }
+            let texel = |x: isize, y: isize| {
+                let x = (x.clamp(left, right) - left) as usize;
+                if y == row { upper.1[x] } else { lower.1[x] }
+            };
+            for x in x0..x0 + width {
+                let [r, g, b, a] = bilinear(texel, at(x, sx), v);
+                let unmul = if a > 0.0 { 255.0 / a } else { 0.0 };
+                let channel = |c: f32| (c * unmul).round() as u8;
+                rgba.extend_from_slice(&[channel(r), channel(g), channel(b), a.round() as u8]);
+            }
+        }
+        Pixels {
+            width,
+            height,
+            rgba,
+        }
+    }
+}
+
+/// 一个像素（非预乘的 RGBA）预乘不透明度后的分量，范围为 0..=255。
+fn premultiply(p: &[u8; 4]) -> [f32; 4] {
+    let alpha = f32::from(p[3]) / 255.0;
+    [
+        f32::from(p[0]) * alpha,
+        f32::from(p[1]) * alpha,
+        f32::from(p[2]) * alpha,
+        f32::from(p[3]),
+    ]
+}
+
+/// 在 (`u`, `v`) 处按双线性插值，`texel` 返回整数坐标处的预乘颜色。坐标相对图片左上角，第一个
+/// 像素的中心为 (0.5, 0.5)。
+fn bilinear(texel: impl Fn(isize, isize) -> [f32; 4], u: f32, v: f32) -> [f32; 4] {
+    let (u, v) = (u - 0.5, v - 0.5);
+    let (x, y) = (u.floor(), v.floor());
+    let (fx, fy) = (u - x, v - y);
+    let (x, y) = (x as isize, y as isize);
+    let (tl, tr) = (texel(x, y), texel(x + 1, y));
+    let (bl, br) = (texel(x, y + 1), texel(x + 1, y + 1));
+    std::array::from_fn(|i| {
+        let top = tl[i] + (tr[i] - tl[i]) * fx;
+        let bottom = bl[i] + (br[i] - bl[i]) * fx;
+        top + (bottom - top) * fy
+    })
 }
 
 /// 图片内容：位图像素，或 SVG 图形（按显示大小现场绘制，任意缩放都保持清晰）。
@@ -123,20 +236,8 @@ fn format_of(path: &Path) -> Option<&'static str> {
 ///
 /// 格式不支持、文件无法读取、不是普通文件、超过 `FILE_MAX`（256 MiB）或解码失败时返回原因。
 pub fn load(path: &Path) -> Result<Picture, String> {
-    let named = format_of(path).ok_or(winc_i18n::t!("preview-image-format-unsupported"))?;
-    let metadata = winc_backend::fs::metadata(path).map_err(|e| e.to_string())?;
-    // 管道、设备文件即使有图片扩展名也不能读取：读取没有终点，会使后台线程一直阻塞。
-    if !metadata.is_file() {
-        return Err(winc_i18n::t!("preview-image-not-regular-file").to_owned());
-    }
-    let file_size = metadata.len;
-    if file_size > FILE_MAX {
-        return Err(winc_i18n::t!("preview-image-too-large").to_owned());
-    }
-    let bytes = winc_backend::fs::read(path).map_err(|e| e.to_string())?;
-    // 扩展名与内容不符（`.png` 实为 JPEG）时，以内容识别的格式为准。
-    let format = sniff(&bytes).unwrap_or(named);
-    let (pixels, (width, height)) = decode(format, &bytes)
+    let (format, bytes, file_size) = read(path)?;
+    let (pixels, (width, height)) = decode(format, &bytes, KEEP_MAX)
         .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))?;
     // 在缩小后的像素上检查透明度，需要检查的像素少得多。
     let transparent = format != "JPEG" && pixels.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
@@ -149,6 +250,36 @@ pub fn load(path: &Path) -> Result<Picture, String> {
         transparent,
         density: density(Some(path), &bytes),
     })
+}
+
+/// 读取并解码一张图片的全部像素，不缩小，用于复制到剪贴板。应在后台线程调用。
+///
+/// 像素数的上限与 [`load`] 相同（`PIXELS_MAX`），解码结果最多约 400 MB。
+///
+/// # Errors
+///
+/// 同 [`load`]。
+pub fn load_full(path: &Path) -> Result<Pixels, String> {
+    let (format, bytes, _) = read(path)?;
+    decode(format, &bytes, FULL)
+        .map(|(pixels, _)| pixels)
+        .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))
+}
+
+/// 读取图片文件 `path`，返回按内容识别的格式、文件内容和文件大小（字节）。
+fn read(path: &Path) -> Result<(&'static str, Vec<u8>, u64), String> {
+    let named = format_of(path).ok_or(winc_i18n::t!("preview-image-format-unsupported"))?;
+    let metadata = winc_backend::fs::metadata(path).map_err(|e| e.to_string())?;
+    // 管道、设备文件即使有图片扩展名也不能读取：读取没有终点，会使后台线程一直阻塞。
+    if !metadata.is_file() {
+        return Err(winc_i18n::t!("preview-image-not-regular-file").to_owned());
+    }
+    if metadata.len > FILE_MAX {
+        return Err(winc_i18n::t!("preview-image-too-large").to_owned());
+    }
+    let bytes = winc_backend::fs::read(path).map_err(|e| e.to_string())?;
+    // 扩展名与内容不符（`.png` 实为 JPEG）时，以内容识别的格式为准。
+    Ok((sniff(&bytes).unwrap_or(named), bytes, metadata.len))
 }
 
 /// 返回图片的像素密度：每个逻辑像素对应的像素数。
@@ -199,7 +330,7 @@ fn png_dpi(bytes: &[u8]) -> Option<u32> {
 /// 无法识别格式或解码失败时返回原因。
 pub fn load_bytes(bytes: &[u8]) -> Result<Picture, String> {
     let format = sniff(bytes).ok_or(winc_i18n::t!("preview-image-format-unknown"))?;
-    let (pixels, (width, height)) = decode(format, bytes)
+    let (pixels, (width, height)) = decode(format, bytes, KEEP_MAX)
         .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))?;
     let transparent = format != "JPEG" && pixels.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
     Ok(Picture {
@@ -220,21 +351,22 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Picture, String> {
 /// 无法识别格式或解码失败时返回原因。
 pub fn decode_bytes(bytes: &[u8]) -> Result<Pixels, String> {
     let format = sniff(bytes).ok_or(winc_i18n::t!("preview-image-format-unknown"))?;
-    decode(format, bytes).map(|(pixels, _)| pixels)
+    decode(format, bytes, KEEP_MAX).map(|(pixels, _)| pixels)
 }
 
-/// 解码一张图，长边缩到不超过 [`KEEP_MAX`]；返回缩小后的图和原图的大小。
-fn decode(format: &str, bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
+/// 解码一张图，长边缩到不超过 `max`（像素，[`KEEP_MAX`] 或 [`FULL`]）；返回缩小后的图和原图的
+/// 大小。
+fn decode(format: &str, bytes: &[u8], max: u32) -> Result<(Pixels, (u32, u32)), String> {
     let pixels = match format {
-        "PNG" => return decode_png(bytes),
-        "JPEG" => return decode_jpeg_fitted(bytes),
-        "GIF" => return decode_gif(bytes),
+        "PNG" => return decode_png(bytes, max),
+        "JPEG" => return decode_jpeg_fitted(bytes, max),
+        "GIF" => return decode_gif(bytes, max),
         "WebP" => decode_webp(bytes),
         "BMP" => decode_bmp(bytes),
         _ => decode_ico(bytes),
     }?;
     let size = (pixels.width, pixels.height);
-    Ok((shrink(pixels, KEEP_MAX), size))
+    Ok((shrink(pixels, max), size))
 }
 
 /// 按文件开头的魔数识别格式。
@@ -273,13 +405,13 @@ fn check_size(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// 解码 PNG：长边缩到不超过 [`KEEP_MAX`]，返回缩小后的图和原图的大小。
+/// 解码 PNG：长边缩到不超过 `max`（像素），返回缩小后的图和原图的大小。
 ///
 /// 需要缩小时逐行解码、边解码边缩小，内存只需缩小后的图加一行原图。若先解出整张图再缩小，
 /// 一亿像素的 RGB 图需要约 700 MB（解码得到的 RGB 约 300 MB，转换后的 RGBA 约 400 MB）。
 /// 隔行扫描（Adam7）的行不按顺序到达：按各遍的位置把每个像素累加进新图对应的一格
 /// （[`Scatter`]），内存是新图每格 16 字节，2560 × 2560 时约 100 MB。
-fn decode_png(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
+fn decode_png(bytes: &[u8], max: u32) -> Result<(Pixels, (u32, u32)), String> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // 调色板展开为 RGB(A)，低位深灰度扩展为 8 位，16 位降为 8 位，tRNS 展开为透明通道。
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -288,7 +420,7 @@ fn decode_png(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
     let (width, height) = (info.width, info.height);
     check_size(width, height)?;
     let (color, _) = reader.output_color_type();
-    let kept = kept_size(width, height, KEEP_MAX);
+    let kept = kept_size(width, height, max);
 
     if info.interlaced && kept != (width, height) {
         let mut scatter = Scatter::new(width, height, kept);
@@ -334,7 +466,7 @@ fn decode_png(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
             height,
             rgba,
         };
-        return Ok((shrink(pixels, KEEP_MAX), (width, height)));
+        return Ok((shrink(pixels, max), (width, height)));
     }
 
     let mut shrinker = Shrinker::new(width, height, kept);
@@ -526,23 +658,23 @@ impl Scatter {
     }
 }
 
-/// 解码 JPEG：长边缩到不超过 [`KEEP_MAX`]，返回缩小后的图和原图的大小。
+/// 解码 JPEG：长边缩到不超过 `max`（像素），返回缩小后的图和原图的大小。
 ///
 /// macOS 上要缩小的交给 `ImageIO` 按目标大小解码（见 [`imageio`]），不先解出整张原图；`ImageIO`
 /// 解不出来时改用 zune-jpeg 解出整张再缩小。
-fn decode_jpeg_fitted(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
+fn decode_jpeg_fitted(bytes: &[u8], max: u32) -> Result<(Pixels, (u32, u32)), String> {
     #[cfg(target_os = "macos")]
     {
         let (width, height) = jpeg_size(bytes)?;
-        if width.max(height) > KEEP_MAX
-            && let Some(pixels) = imageio::decode_scaled(bytes, KEEP_MAX)
+        if width.max(height) > max
+            && let Some(pixels) = imageio::decode_scaled(bytes, max)
         {
             return Ok((pixels, (width, height)));
         }
     }
     let pixels = decode_jpeg(bytes)?;
     let size = (pixels.width, pixels.height);
-    Ok((shrink(pixels, KEEP_MAX), size))
+    Ok((shrink(pixels, max), size))
 }
 
 /// 只读 JPEG 的头，返回图片大小；大小不合要求（见 [`check_size`]）时返回原因。
@@ -593,12 +725,12 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Pixels, String> {
     })
 }
 
-/// 解码 GIF：只取第一帧，画在整张画布上（第一帧可以比画布小）；长边缩到不超过 [`KEEP_MAX`]，
+/// 解码 GIF：只取第一帧，画在整张画布上（第一帧可以比画布小）；长边缩到不超过 `max`（像素），
 /// 返回缩小后的图和画布的大小。
 ///
 /// 画布大小只取自文件头，数十字节的文件就能声明一亿像素的画布。需要缩小时逐行生成画布、
 /// 边生成边缩小（同 PNG），内存只需缩小后的图加一行画布。
-fn decode_gif(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
+fn decode_gif(bytes: &[u8], max: u32) -> Result<(Pixels, (u32, u32)), String> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = options
@@ -623,7 +755,7 @@ fn decode_gif(bytes: &[u8]) -> Result<(Pixels, (u32, u32)), String> {
         Some((row, left as usize * 4))
     };
 
-    let kept = kept_size(width, height, KEEP_MAX);
+    let kept = kept_size(width, height, max);
     if kept == (width, height) {
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         for y in rows.clone().filter(|_| cols > 0) {
@@ -925,7 +1057,7 @@ fn decode_ico(bytes: &[u8]) -> Result<Pixels, String> {
         .get(offset..offset.saturating_add(size).min(bytes.len()))
         .ok_or(winc_i18n::t!("preview-image-truncated"))?;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(data).map(|(pixels, _)| pixels)
+        decode_png(data, KEEP_MAX).map(|(pixels, _)| pixels)
     } else {
         decode_dib(data, None, true)
     }
@@ -1041,13 +1173,23 @@ fn average([r, g, b, a]: [u64; 4], n: u64) -> [u8; 4] {
     [channel(r), channel(g), channel(b), (a / n) as u8]
 }
 
-/// 把文件大小格式化为「245 KB」「1.4 MB」这样的文字（1 KB = 1024 字节）。
+/// 把文件大小格式化为「245 KB」「1.4 MB」「2.1 GB」这样的文字（1 KB = 1024 字节）：不足 1 KB
+/// 写字节数，KB 取整，更大的取一位小数。
 pub fn size_label(bytes: u64) -> String {
-    match bytes {
-        b if b < 1024 => format!("{b} B"),
-        b if b < 1 << 20 => format!("{} KB", (b + 512) >> 10),
-        b => format!("{:.1} MB", b as f64 / f64::from(1 << 20)),
+    const UNITS: [&str; 3] = ["MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
     }
+    if bytes < 1 << 20 {
+        return format!("{} KB", (bytes + 512) >> 10);
+    }
+    let mut size = bytes as f64 / f64::from(1 << 20);
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
 }
 
 #[cfg(test)]

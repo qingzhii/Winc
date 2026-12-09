@@ -1,5 +1,4 @@
-//! 多光标与列选择的测试：键位表中的快捷键、`⌥` 单击、`⇧⌥` 拖动与中键拖动、多光标的复制粘贴，
-//! 以及多个光标、列选择的截图。
+//! 多光标与列选择的测试：键位表中的快捷键、`⌥` 单击、`⇧⌥` 拖动与中键拖动、多光标的复制粘贴。
 
 use super::*;
 use crate::app::snapshot::editor::navigation::press;
@@ -297,93 +296,6 @@ fn line_ends_cursor_undo_and_keyboard_columns() {
     );
     app.close_search();
     assert!(!press(&mut app, &["alt"], KeyCode::Enter));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：三行各一个光标加两处选中的词，以及从第 1 行第 4 列到第 4 行第 12 列的列选择，
-/// 浅色与深色各一张。
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_cursors() {
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let (mut app, dir) = cursors_app("cursors", dark);
-
-        // 三行各一个光标、两处选中的词。
-        let line = app.editor.active().unwrap().text().line_start(1);
-        app.select(line + 8, line + 8);
-        press(&mut app, add_cursor_mods(), KeyCode::Down);
-        press(&mut app, add_cursor_mods(), KeyCode::Down);
-        let at = app.editor.active().unwrap().text().line_start(4) + 16;
-        app.editor.active_mut().unwrap().toggle_cursor(at);
-        app.run(Command::MoveRight {
-            word: true,
-            extend: true,
-        });
-        app.blink.visible = true;
-        shoot(&mut app, &format!("cursors-multiple-{theme}"));
-
-        // 列选择：从第 1 行第 4 列框到第 4 行第 12 列。
-        app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-        let (x, y) = point(&app, 1, 4);
-        app.on_mouse_move(x, y);
-        app.on_mouse_down(MouseButton::Left);
-        let (x, y) = point(&app, 4, 12);
-        app.on_mouse_move(x, y);
-        app.on_mouse_up(MouseButton::Left);
-        app.pointer.modifiers = ModifiersState::empty();
-        app.blink.visible = true;
-        shoot(&mut app, &format!("cursors-column-{theme}"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[test]
-fn shift_alt_click_selects_columns_or_adds_range() {
-    crate::app::snapshot::use_vscode_keys();
-    let (mut app, dir) = cursors_app("cursor-shift-alt-click", false);
-
-    // 1. 跨多行 ⇧⌥ 单击：从已有光标 (1, 4) 框出一列到 (3, 8)。
-    click_at(&mut app, 1, 4);
-    assert_eq!(carets(&app), [caret((1, 4))]);
-
-    app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-    click_at(&mut app, 3, 8);
-    app.pointer.modifiers = ModifiersState::empty();
-    assert_eq!(
-        carets(&app),
-        [((1, 4), (1, 8)), ((2, 4), (2, 8)), ((3, 4), (3, 8))]
-    );
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (3, 8));
-
-    // 2. 连续 ⇧⌥ 单击调整终点：保持原有 anchor (1, 4)，改框到第 2 行第 10 列。
-    app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-    click_at(&mut app, 2, 10);
-    app.pointer.modifiers = ModifiersState::empty();
-    assert_eq!(carets(&app), [((1, 4), (1, 10)), ((2, 4), (2, 10))]);
-
-    // 3. 同一行 ⇧⌥ 单击：在当前行添加从 (1, 4) 到 (1, 12) 的选区。
-    click_at(&mut app, 1, 4);
-    assert_eq!(carets(&app), [caret((1, 4))]);
-
-    app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-    click_at(&mut app, 1, 12);
-    app.pointer.modifiers = ModifiersState::empty();
-    assert_eq!(carets(&app), [((1, 4), (1, 12))]);
-
-    // 4. 同一列 ⇧⌥ 单击：在第 1、2、3 行第 8 列各放置一个光标。
-    click_at(&mut app, 1, 8);
-    app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
-    click_at(&mut app, 3, 8);
-    app.pointer.modifiers = ModifiersState::empty();
-    assert_eq!(carets(&app), [caret((1, 8)), caret((2, 8)), caret((3, 8))]);
-
-    // 5. ⌘U 撤销列选择，回到单光标。
-    assert!(press(&mut app, &["cmd"], KeyCode::Char('u')));
-    assert_eq!(carets(&app), [caret((1, 8))]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

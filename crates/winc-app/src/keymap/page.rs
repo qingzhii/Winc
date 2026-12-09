@@ -51,7 +51,7 @@ pub(super) fn rows(table: &[Binding], os: Os) -> Vec<(Group, Vec<Row>)> {
                 if mine.is_empty() {
                     mine.push(Row {
                         action,
-                        when: When::Global,
+                        when: action.unbound_scope(),
                         keys: Vec::new(),
                     });
                 }

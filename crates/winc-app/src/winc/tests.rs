@@ -47,4 +47,17 @@ impl Winc {
     pub(crate) fn remember_windows_for_test(&mut self) {
         self.remember_windows();
     }
+
+    /// 测试用：取出各语言服务器进程的事件并交给各窗口，与唤醒事件到达后相同。
+    #[cfg(unix)]
+    pub(crate) fn poll_lsp_for_test(&mut self) {
+        self.shared.lsp.borrow_mut().drain(None);
+        self.deliver_lsp();
+    }
+
+    /// 测试用：是否有语言服务器进程在运行或进行关闭握手。
+    #[cfg(unix)]
+    pub(crate) fn lsp_running_for_test(&self) -> bool {
+        self.shared.lsp.borrow().running()
+    }
 }

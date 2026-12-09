@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use winc_backend::{Location, Target};
 
-use crate::app::App;
+use crate::app::{App, NoticeKind};
 
 /// 远端的文件 `path` 在本机上的位置：按 `folders`（`remote.localFolders`，键为 `目标:/路径`，
 /// 值为本机目录）换算。`path` 是本机路径、不在任何一项之内、或名字无法写成本机路径时返回
@@ -105,6 +105,19 @@ impl App {
     /// 远端的文件 `path` 在本机上的位置（按配置项 `remote.localFolders`），见 [`local_folder`]。
     pub(crate) fn local_folder(&self, path: &Path) -> Option<PathBuf> {
         local_folder(&self.config.remote_local_folders, path)
+    }
+
+    /// 交给本机程序处理的 `path`：本机路径原样返回，远端的文件换成挂载在本机的那一份。没有挂载
+    /// 时提示 `unmapped`，返回 `None`。
+    pub(crate) fn local_copy(&mut self, path: &Path, unmapped: &str) -> Option<PathBuf> {
+        if !winc_backend::is_remote(path) {
+            return Some(path.to_path_buf());
+        }
+        let local = self.local_folder(path);
+        if local.is_none() {
+            self.notify(NoticeKind::Warning, unmapped);
+        }
+        local
     }
 }
 

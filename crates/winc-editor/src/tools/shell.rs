@@ -10,8 +10,13 @@
 )]
 
 pub(crate) mod environment;
+mod lsp;
 pub(crate) mod process;
 
+pub use lsp::{
+    LspCheck, LspPlace, VersionCheck, lsp_local_path, lsp_native_path, lsp_path, lsp_uri,
+    validate_lsp_command,
+};
 pub use process::Cancel;
 
 use std::ffi::{OsStr, OsString};
@@ -117,6 +122,12 @@ impl Shell {
         Some(listing.find(name))
     }
 
+    /// 返回取到的环境中的 `PATH`，不等待：尚未取到环境时返回 `None`。
+    pub fn path_now(&self) -> Option<OsString> {
+        let vars = self.0.fixed.as_ref().or_else(|| self.0.vars.get())?;
+        path_value(vars, cfg!(windows)).map(OsStr::to_os_string)
+    }
+
     /// 重新列出 `PATH` 各目录的文件，返回清单是否有变化。
     ///
     /// 要读取每个目录，应在后台线程调用；第一次调用要先取到环境，会等待。
@@ -141,6 +152,13 @@ impl Shell {
             .env("NO_COLOR", "1");
         command
     }
+}
+
+/// 命令名是否按路径解析：含路径分隔符，或在 Windows 上含盘符前缀。
+///
+/// Windows 上的 `C:server` 相对于 C 盘的当前目录，不能作为程序名在 `PATH` 中查找。
+fn names_a_path(name: &str, windows: bool) -> bool {
+    name.contains('/') || (windows && (name.contains('\\') || name.contains(':')))
 }
 
 /// 返回环境 `vars` 中 `PATH` 的值。

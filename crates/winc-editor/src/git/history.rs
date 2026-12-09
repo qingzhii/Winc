@@ -91,14 +91,20 @@ impl Git {
         }
         // 选项都在前面，最后是从哪些提交往回走、看哪个文件。分支名前面加 `--end-of-options`：
         // 叫 `-x` 的分支也不会被当成选项。
-        match (query.branches.as_slice(), &query.path) {
-            ([], Some(_)) => {
+        match (query.branches.as_slice(), query.branch_scope, &query.path) {
+            ([], BranchScope::All, Some(_)) => {
                 command.arg("HEAD");
             }
-            ([], None) => {
+            ([], BranchScope::All, None) => {
                 command.args(["--exclude=refs/stash", "--all"]);
             }
-            (branches, _) => {
+            ([], BranchScope::Local, _) => {
+                command.arg("--branches");
+            }
+            ([], BranchScope::Remote, _) => {
+                command.arg("--remotes");
+            }
+            (branches, _, _) => {
                 command.arg("--end-of-options").args(branches);
             }
         }
@@ -279,6 +285,28 @@ impl Git {
         self.run(&mut command, SHOW_TIMEOUT, cancel).is_ok()
     }
 
+    /// 返回 `a`、`b` 两个提交的分叉点（最近的公共祖先）。
+    ///
+    /// 两者须为完整的提交号：不以 `-` 开头，不会被当成选项。
+    ///
+    /// # Errors
+    ///
+    /// 两者没有公共祖先（含浅克隆里读不到）或 `git` 运行失败时返回原因。
+    pub fn merge_base(
+        &self,
+        root: &Path,
+        a: &str,
+        b: &str,
+        cancel: &Cancel,
+    ) -> Result<String, String> {
+        let mut command = self.command(root);
+        command.args(["merge-base", a, b]);
+        let stdout = self
+            .run(&mut command, SHOW_TIMEOUT, cancel)
+            .map_err(|_| winc_i18n::t!("git-compare-no-fork").to_owned())?;
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    }
+
     /// 返回 `tip` 相对 `base` 落后和领先的提交数；`git` 运行失败时返回 `None`。
     ///
     /// 两者须为完整的引用名、提交号或 `HEAD`：不以 `-` 开头，不会被当成选项。
@@ -351,6 +379,27 @@ impl Git {
             return Err(winc_i18n::t!("git-stash-gone").to_owned());
         };
         self.operate(root, &["stash", verb, "--end-of-options", &stash.name])
+    }
+
+    /// 删除确认时列出的储藏。按当前储藏编号从大到小删除，避免前一次删除改变后续编号。
+    ///
+    /// # Errors
+    ///
+    /// 列表读取或删除失败时返回 Git 的说明。
+    pub fn drop_stashes(&self, root: &Path, oids: &[String]) -> Result<String, String> {
+        let stashes = self.stashes(root, &Cancel::default())?;
+        if !oids.is_empty() && stashes.iter().map(|s| &s.oid).eq(oids) {
+            self.operate(root, &["stash", "clear"])?;
+        } else {
+            for stash in stashes
+                .iter()
+                .rev()
+                .filter(|stash| oids.contains(&stash.oid))
+            {
+                self.operate(root, &["stash", "drop", "--end-of-options", &stash.name])?;
+            }
+        }
+        Ok(String::new())
     }
 
     /// 逐行追溯：返回每一行最后是哪次提交改的。

@@ -296,14 +296,14 @@ fn blocks_fit_in_one_message() {
 }
 
 #[test]
-fn a_prompt_the_shell_redraws_is_cleared_not_reflowed() {
+fn a_prompt_the_shell_redraws_stays_visible_without_wrapping() {
     // 两行的提示符，第一行用点填满整行宽。
     let prompt = "out\r\n\x1b]133;A;redraw=1\x07TOP-----END\r\n> ";
     let mut t = term(11, 4);
     feed(&mut t, prompt);
     t.resize(size(8, 4));
-    // 提示符擦成空行、不折行，光标还在第二行：shell 往上退一行正好到第一行重画。
-    assert_eq!(t.screen_text(), "out");
+    // 提示符裁切到新宽度，光标留在第二行，shell 往上退一行即可重画。
+    assert_eq!(t.screen_text(), "out\nTOP-----\n>");
     assert_eq!(t.cursor(), (2, 2));
     feed(&mut t, "\x1b[A\r\x1b[JTOP--END\r\n> ");
     assert_eq!(t.screen_text(), "out\nTOP--END\n>");
@@ -331,6 +331,22 @@ fn a_prompt_the_shell_redraws_is_cleared_not_reflowed() {
     feed(&mut t, &prompt.replace(";redraw=1", ""));
     t.resize(size(8, 4));
     assert_eq!(t.screen_text(), "out\nTOP-----\nEND\n>");
+}
+
+#[test]
+fn a_shell_that_redraws_the_last_prompt_line_keeps_only_that_line_in_place() {
+    // bash 改宽度时回到行首、按原来的行数往上退，只重画提示符的最后一行和已输入的命令。
+    let mut t = term(14, 6);
+    feed(
+        &mut t,
+        "out\r\n\x1b]133;A;redraw=last\x07info-line-012\r\n> echo abc",
+    );
+    t.resize(size(6, 6));
+    feed(&mut t, "\r\x1b[K> echo abc");
+    assert_eq!(t.screen_text(), "out\ninfo-l\nine-01\n2\n> echo\n abc");
+    t.resize(size(14, 6));
+    feed(&mut t, "\r\x1b[K\x1b[A> echo abc");
+    assert_eq!(t.screen_text(), "out\ninfo-line-012\n> echo abc");
 }
 
 #[test]
@@ -457,7 +473,7 @@ fn the_prompt_mark_survives_clearing_the_screen() {
     let after = t.take_blocks().unwrap_or_else(|| before.clone());
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].id, before[0].id);
-    // 标记仍在屏幕上：改宽度时仍然先擦掉提示符。
+    // 改宽度时提示符标记仍留在屏幕上。
     t.resize(size(20, 6));
     assert!(history_text(&t).is_empty());
 }
@@ -513,12 +529,16 @@ fn a_prompt_that_repaints_stops_counting_once_a_command_runs() {
 
 #[test]
 fn output_cannot_claim_that_a_prompt_repaints() {
-    // 命令输出里的 `redraw=1`（`cat` 录下的日志）不生效，改宽度时不擦除屏幕。
+    // 命令输出里的 `redraw=1` 参数不生效，其所在的行按普通输出重排。
     let mut t = term(20, 4);
     feed(&mut t, "\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07\r\n");
     feed(&mut t, "\x1b]133;A;redraw=1\x07log line");
-    t.resize(size(10, 4));
-    assert!(t.screen_text().contains("log line"), "{}", t.screen_text());
+    t.resize(size(6, 4));
+    assert!(
+        t.screen_text().contains("log li\nne"),
+        "{}",
+        t.screen_text()
+    );
 }
 
 #[test]
@@ -528,10 +548,18 @@ fn the_local_prompt_repaints_again_after_a_command_finishes() {
         &mut t,
         "\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07\x1b]133;C\x07\r\n",
     );
-    feed(&mut t, "\x1b]133;D;0\x07\x1b]133;A;redraw=1\x07P> ");
+    feed(
+        &mut t,
+        "\x1b]133;D;0\x07\x1b]133;A;redraw=1\x07P> 1234567890",
+    );
     t.resize(size(10, 4));
-    // 提示符被擦除，等待 shell 收到 SIGWINCH 后重画。
-    assert!(!t.screen_text().contains("P>"), "{}", t.screen_text());
+    // 提示符裁切到新宽度，光标留在提示符所在行。
+    assert!(
+        t.screen_text().ends_with("P> 1234567"),
+        "{}",
+        t.screen_text()
+    );
+    assert_eq!(t.cursor().1, 9);
 }
 
 #[test]

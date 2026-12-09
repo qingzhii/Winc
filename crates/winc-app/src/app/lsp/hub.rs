@@ -1,0 +1,825 @@
+//! 进程内各窗口共用的语言服务器：进程句柄、协商的能力、诊断缓存、进度、日志和使用它的窗口。
+//!
+//! [`Hub`] 由 `crate::winc::Shared` 持有，只在界面线程上使用。唤醒事件到达后由 [`Hub::drain`]
+//! 一次取完各进程的事件，按 URI 的所属窗口、请求的发起窗口或使用服务器的全部窗口放入各窗口的
+//! 收件箱；窗口的文档关联、未完成的请求和界面状态由各窗口的 [`super::Manager`] 保存。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+
+use winc_editor::DocumentId;
+use winc_i18n::t;
+use winc_lsp::{
+    Capabilities, Client, Diagnostics, Event, InteractiveRequest, InteractiveResponse,
+    ProgressToken, Request, RequestError, RequestId, Response, ServerRequestId, TsserverRequest,
+    WorkspaceEdit,
+};
+
+use super::{LOG_LINES, ServerKey, track_progress, vue};
+use crate::app::UserEvent;
+
+/// 窗口在 [`Hub`] 中的标识：应用层分配的窗口编号，测试中单独创建的窗口为 `None`。
+pub(crate) type Owner = Option<crate::winc::WindowKey>;
+
+/// 启动服务器进程所需的环境，重新启动时沿用。
+#[derive(Clone)]
+pub(super) struct Launch {
+    /// 解析命令所用的登录环境。
+    pub(super) shell: winc_editor::shell::Shell,
+    /// 进程有事件待取时用于唤醒事件循环；测试中没有事件循环，为 `None`。
+    pub(super) proxy: Option<crate::winc::WindowProxy>,
+    /// 服务器查询的设置的 JSON 原文（见 [`winc_lsp::Setup::settings`]）。
+    pub(super) settings: Option<String>,
+}
+
+/// 一个服务器进程及各窗口共用的会话状态。
+pub(super) struct Server {
+    /// 进程的操作句柄，收到退出事件后释放。
+    pub(super) client: Option<Client>,
+    /// 此次运行的唤醒标识，用于区分重启前后的进程。
+    pub(super) wake: u64,
+    /// 初始化后协商的选项。
+    pub(super) caps: Option<Rc<Capabilities>>,
+    /// 最近的诊断通知，按 URI 缓存以供问题列表使用。
+    pub(super) diagnostics: HashMap<String, Diagnostics>,
+    /// 活动的工作进度，最近更新的任务位于末尾。
+    pub(super) progress: Vec<(ProgressToken, String, Option<u32>)>,
+    /// 是否已经要求关闭。
+    pub(super) stopping: bool,
+    /// 进程结束后再次启动时为发起重新启动的窗口。
+    restart: Option<Owner>,
+    /// 启动、传输或退出错误。
+    pub(super) error: Option<String>,
+    /// 最近的协议日志。
+    pub(super) log: Vec<String>,
+    /// 使用该服务器的窗口：启动它或向它关联过文档的窗口，窗口关闭时移除。
+    users: Vec<Owner>,
+    /// 已向服务器打开的 URI 及打开它的窗口和文档。协议中一个 URI 同时只能打开一次，其他窗口中
+    /// 打开的同一文件不关联，直至该窗口关闭此文档。
+    owners: HashMap<String, (Owner, DocumentId)>,
+    /// 尚未应答的请求及发起请求的窗口。
+    askers: HashMap<RequestId, Owner>,
+    /// 最近发起可能引起服务器编辑请求（执行命令、代码操作、重命名）的窗口。
+    editor: Option<Owner>,
+    /// 已交给窗口、尚未回应的编辑请求：按编号保存协议标识和处理它的窗口。
+    edits: HashMap<u64, (ServerRequestId, Owner)>,
+    /// 代 Vue 服务器执行、尚未应答的 tsserver 命令：按请求标识保存发出命令的 Vue 服务器和原请求。
+    bridged: HashMap<RequestId, (ServerKey, TsserverRequest)>,
+    /// 启动进程所用的环境。
+    launch: Launch,
+}
+
+/// 交给一个窗口处理的服务器事件。
+pub(super) enum Delivery {
+    /// 服务器就绪、进度变化或已重新启动：窗口重绘并关联文档。
+    Changed(ServerKey),
+    /// 服务器开始关闭或已经退出：窗口解除与之关联的文档。
+    Detached(ServerKey),
+    /// 本窗口文档的诊断。
+    Diagnostics(ServerKey, Diagnostics),
+    /// 本窗口发起的请求的应答。
+    Response {
+        /// 服务器。
+        key: ServerKey,
+        /// 服务器此次运行的唤醒标识。
+        wake: u64,
+        /// 请求标识。
+        id: RequestId,
+        /// 发起请求的文档 URI。
+        uri: String,
+        /// 发起请求时的编辑器版本号。
+        revision: u64,
+        /// 返回结果。
+        result: Result<Response, RequestError>,
+    },
+    /// 服务器请求应用的工作区编辑。
+    ApplyEdit {
+        /// 服务器此次运行的唤醒标识。
+        wake: u64,
+        /// 中心分配的编号，回应时交给 [`Hub::reply_edit`]。
+        ticket: u64,
+        /// 已解码的编辑。
+        edit: WorkspaceEdit,
+    },
+    /// 服务器要求重新请求语义标记：窗口作废该服务器文档的标记。
+    SemanticRefresh(ServerKey),
+    /// 服务器要求重新请求内联提示：窗口重新请求该服务器文档的提示。
+    InlayRefresh(ServerKey),
+    /// 本窗口发起的重新启动未能启动进程，附带原因。
+    Failed(String),
+}
+
+/// 进程内全部语言服务器，每个根目录和命令一个进程。
+#[derive(Default)]
+pub(crate) struct Hub {
+    /// 已登记的服务器，包括已退出但保留错误与日志的。
+    servers: HashMap<ServerKey, Server>,
+    /// 最近分配的唤醒标识。
+    last_wake: u64,
+    /// 最近分配的编辑请求编号（见 [`Delivery::ApplyEdit`]）。
+    last_edit: u64,
+    /// 当前活动的进程数，包含正在启动或关闭的进程。
+    running: usize,
+    /// 各窗口尚未处理的事件。
+    inbox: HashMap<Owner, Vec<Delivery>>,
+    /// 当前窗口，服务器的编辑请求没有明确的发起窗口时交给它。
+    focused: Owner,
+    /// 等待 TypeScript 服务器就绪的 tsserver 命令：（目标服务器，发出命令的 Vue 服务器，原请求）。
+    queued: Vec<(ServerKey, ServerKey, TsserverRequest)>,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("servers", &self.servers.len())
+            .field("running", &self.running)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// 是否有可用的进程且未在关闭。
+    pub(super) fn live(&self) -> bool {
+        self.client.is_some() && !self.stopping
+    }
+}
+
+impl Hub {
+    /// 是否有服务器进程在运行或进行关闭握手。
+    pub(crate) fn running(&self) -> bool {
+        self.running != 0
+    }
+
+    /// 返回 `key` 的服务器。
+    pub(super) fn get(&self, key: &ServerKey) -> Option<&Server> {
+        self.servers.get(key)
+    }
+
+    /// 返回 `key` 的服务器。
+    pub(super) fn get_mut(&mut self, key: &ServerKey) -> Option<&mut Server> {
+        self.servers.get_mut(key)
+    }
+
+    /// 返回此次运行的唤醒标识为 `wake`、仍可使用的服务器。
+    pub(super) fn find(&self, wake: u64) -> Option<(&ServerKey, &Server)> {
+        (self.servers.iter()).find(|(_, server)| server.wake == wake && server.live())
+    }
+
+    /// 返回全部服务器。
+    pub(super) fn servers(&self) -> impl Iterator<Item = (&ServerKey, &Server)> {
+        self.servers.iter()
+    }
+
+    /// 记下当前窗口。
+    pub(crate) fn focus(&mut self, owner: Owner) {
+        self.focused = owner;
+    }
+
+    /// 返回可以代替 `key` 的运行中服务器：`key` 尚未运行，另一个服务器的命令、参数和用户设置的
+    /// 启动方式（初始化选项、环境变量）与之相同，根目录包含 `path`。有几个时取根目录最深的。只
+    /// 比较路径前缀，不访问磁盘。
+    pub(super) fn containing(&self, key: &ServerKey, path: &Path) -> Option<ServerKey> {
+        if self.servers.get(key).is_some_and(Server::live) {
+            return None;
+        }
+        let found = self.servers.iter().filter(|(other, server)| {
+            server.live()
+                && other.program == key.program
+                && other.args == key.args
+                && other.user_options == key.user_options
+                && other.env == key.env
+                && path.starts_with(&other.root)
+        });
+        let deepest = found.max_by_key(|(other, _)| other.root.components().count());
+        deepest.map(|(other, _)| other.clone())
+    }
+
+    /// 把窗口 `owner` 记为 `key` 的使用者。
+    pub(super) fn join(&mut self, key: &ServerKey, owner: Owner) {
+        if let Some(server) = self.servers.get_mut(key)
+            && !server.users.contains(&owner)
+        {
+            server.users.push(owner);
+        }
+    }
+
+    /// 启动 `key` 并把 `owner` 记为使用者；已有进程时只记使用者，进程正在关闭时在退出后重新启动。
+    ///
+    /// # Errors
+    ///
+    /// 无法创建后台线程时返回原因，服务器记为启动失败。
+    pub(super) fn start(
+        &mut self,
+        key: &ServerKey,
+        owner: Owner,
+        launch: Launch,
+    ) -> Result<(), String> {
+        if let Some(server) = self.servers.get_mut(key).filter(|s| s.client.is_some()) {
+            if server.stopping {
+                server.restart.get_or_insert(owner);
+            }
+            self.join(key, owner);
+            return Ok(());
+        }
+        self.last_wake += 1;
+        let wake = self.last_wake;
+        let client = spawn(key, wake, &launch);
+        let users = self
+            .servers
+            .remove(key)
+            .map(|s| s.users)
+            .unwrap_or_default();
+        let mut server = Server {
+            client: None,
+            wake,
+            caps: None,
+            diagnostics: HashMap::new(),
+            progress: Vec::new(),
+            stopping: false,
+            restart: None,
+            error: None,
+            log: Vec::new(),
+            users,
+            owners: HashMap::new(),
+            askers: HashMap::new(),
+            editor: None,
+            edits: HashMap::new(),
+            bridged: HashMap::new(),
+            launch,
+        };
+        if !server.users.contains(&owner) {
+            server.users.push(owner);
+        }
+        let result = match client {
+            Ok(client) => {
+                self.running += 1;
+                server.client = Some(client);
+                Ok(())
+            }
+            Err(error) => {
+                server.error = Some(error.clone());
+                Err(error)
+            }
+        };
+        self.servers.insert(key.clone(), server);
+        self.broadcast(key, || Delivery::Changed(key.clone()));
+        result
+    }
+
+    /// 各服务器改用设置 `servers` 中的 `settings`：有变化的通知运行中的进程，之后重新启动时
+    /// 同样使用。
+    pub(super) fn configure(&mut self, servers: &super::configured::Servers) {
+        for (key, server) in &mut self.servers {
+            let settings = super::configured::settings_of(servers, key);
+            if server.launch.settings != settings {
+                if let Some(client) = &server.client {
+                    client.configure(settings.clone());
+                }
+                server.launch.settings = settings;
+            }
+        }
+    }
+
+    /// 开始关闭 `key`，使用它的窗口和 `by` 都收到解除关联的事件。
+    ///
+    /// 没有进程时不做操作，返回是否需要由调用方直接启动（要求重新启动时）。
+    pub(super) fn stop(&mut self, key: &ServerKey, by: Owner, restart: bool) -> bool {
+        let Some(server) = self.servers.get_mut(key) else {
+            return false;
+        };
+        let Some(client) = &server.client else {
+            return restart;
+        };
+        for uri in server.owners.drain().map(|(uri, _)| uri) {
+            client.did_close(uri);
+        }
+        for id in server.askers.drain().map(|(id, _)| id) {
+            client.cancel(id);
+        }
+        let bridged: Vec<_> = server.bridged.drain().map(|(_, bridged)| bridged).collect();
+        server.stopping = true;
+        server.restart = restart.then_some(by);
+        server.diagnostics.clear();
+        client.shutdown();
+        let user = server.users.contains(&by);
+        for (from, request) in bridged {
+            self.answer(&from, &request, None);
+        }
+        self.unqueue(key);
+        if !user {
+            self.post(by, Delivery::Detached(key.clone()));
+        }
+        self.broadcast(key, || Delivery::Detached(key.clone()));
+        false
+    }
+
+    /// 停止 `key` 并移除其记录：各窗口不再使用该服务器，进程退出后不保留日志和状态，之后再次
+    /// 查找到该服务器时可以给出启用提示。
+    pub(super) fn revoke(&mut self, key: &ServerKey, by: Owner) {
+        self.stop(key, by, false);
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        if server.client.is_some() {
+            server.users.clear();
+        } else {
+            self.servers.remove(key);
+        }
+    }
+
+    /// 关闭全部仍在运行的服务器。
+    pub(super) fn stop_all(&mut self, by: Owner) {
+        let keys: Vec<_> = (self.servers.iter())
+            .filter(|(_, server)| {
+                server.client.is_some() && (!server.stopping || server.restart.is_some())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.stop(&key, by, false);
+        }
+    }
+
+    /// 窗口 `owner` 关闭：关闭它打开的文档，取消它的请求，并不再把它记为使用者。
+    ///
+    /// 不再有窗口使用的服务器开始关闭，退出后移除记录。
+    pub(crate) fn leave(&mut self, owner: Owner) {
+        let keys: Vec<_> = self.servers.keys().cloned().collect();
+        for key in keys {
+            let Some(server) = self.servers.get_mut(&key) else {
+                continue;
+            };
+            let Some(i) = server.users.iter().position(|user| *user == owner) else {
+                continue;
+            };
+            server.users.remove(i);
+            if server.editor == Some(owner) {
+                server.editor = None;
+            }
+            // 重新启动交给其余使用者中的一个；没有其余使用者时下面关闭服务器，不再启动。
+            if server.restart == Some(owner) {
+                server.restart = server.users.first().copied();
+            }
+            let edits: Vec<_> = (server.edits.iter())
+                .filter(|(_, (_, o))| *o == owner)
+                .map(|(&ticket, _)| ticket)
+                .collect();
+            for ticket in edits {
+                if let Some((id, _)) = server.edits.remove(&ticket)
+                    && let Some(client) = &server.client
+                {
+                    client.reply_edit(id, Err(t!("lsp-edit-failed").to_owned()));
+                }
+            }
+            let mine: Vec<_> = (server.askers.iter())
+                .filter(|(_, asker)| **asker == owner)
+                .map(|(&id, _)| id)
+                .collect();
+            let opened: Vec<_> = (server.owners.iter())
+                .filter(|(_, (o, _))| *o == owner)
+                .map(|(uri, _)| uri.clone())
+                .collect();
+            let (empty, exited) = (server.users.is_empty(), server.client.is_none());
+            for id in mine {
+                self.cancel(&key, id);
+            }
+            for uri in opened {
+                self.close(&key, &uri, owner);
+            }
+            if empty && exited {
+                self.servers.remove(&key);
+            } else if empty {
+                self.stop(&key, owner, false);
+            }
+        }
+        self.inbox.remove(&owner);
+    }
+
+    /// 是否有 `key` 的记录，且不是因无人使用而正在关闭的进程；有记录时不再给出启用提示。
+    pub(super) fn known(&self, key: &ServerKey) -> bool {
+        (self.servers.get(key)).is_some_and(|s| !(s.stopping && s.users.is_empty()))
+    }
+
+    /// 回应窗口处理完的编辑请求 `ticket`。服务器已退出或请求已回应时不做操作。
+    pub(super) fn reply_edit(&mut self, key: &ServerKey, ticket: u64, result: Result<(), String>) {
+        if let Some(server) = self.servers.get_mut(key)
+            && let Some((id, _)) = server.edits.remove(&ticket)
+            && let Some(client) = &server.client
+        {
+            client.reply_edit(id, result);
+        }
+    }
+
+    /// 移除已经退出的服务器记录，之后重新查找时可以再次给出启用提示。
+    pub(super) fn forget_exited(&mut self) {
+        self.servers.retain(|_, server| server.client.is_some());
+    }
+
+    /// 返回打开 `uri` 的窗口和文档。
+    pub(super) fn owner(&self, key: &ServerKey, uri: &str) -> Option<(Owner, DocumentId)> {
+        self.servers.get(key)?.owners.get(uri).copied()
+    }
+
+    /// 以窗口 `owner` 的文档 `id` 向服务器打开 `uri`，并把 `owner` 记为使用者。
+    pub(super) fn open(
+        &mut self,
+        key: &ServerKey,
+        (owner, id): (Owner, DocumentId),
+        uri: String,
+        language: String,
+        text: ropey::Rope,
+    ) {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        let Some(client) = &server.client else {
+            return;
+        };
+        client.did_open(uri.clone(), language, 1, text);
+        server.owners.insert(uri, (owner, id));
+        self.join(key, owner);
+    }
+
+    /// 窗口 `owner` 打开的 `uri` 不再与服务器关联：发送关闭通知并丢弃其诊断缓存。
+    pub(super) fn close(&mut self, key: &ServerKey, uri: &str, owner: Owner) {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        if server.owners.get(uri).is_none_or(|&(o, _)| o != owner) {
+            return;
+        }
+        server.owners.remove(uri);
+        server.diagnostics.remove(uri);
+        if let Some(client) = &server.client {
+            client.did_close(uri.to_owned());
+        }
+        // 其他窗口中打开的同一文件此时可以关联。
+        let others: Vec<_> = (server.users.iter())
+            .filter(|user| **user != owner)
+            .copied()
+            .collect();
+        for user in others {
+            self.post(user, Delivery::Changed(key.clone()));
+        }
+    }
+
+    /// 窗口 `owner` 是否使用 `key`。
+    pub(super) fn uses(&self, key: &ServerKey, owner: Owner) -> bool {
+        self.servers
+            .get(key)
+            .is_some_and(|server| server.users.contains(&owner))
+    }
+
+    /// 发起请求并记下发起的窗口，应答只交给该窗口。
+    pub(super) fn request(
+        &mut self,
+        key: &ServerKey,
+        owner: Owner,
+        uri: String,
+        revision: u64,
+        request: Request,
+    ) -> Option<RequestId> {
+        let server = self.servers.get_mut(key).filter(|s| !s.stopping)?;
+        let edits = matches!(
+            &request,
+            Request::Interactive(
+                InteractiveRequest::Execute(_)
+                    | InteractiveRequest::Actions { .. }
+                    | InteractiveRequest::ResolveAction(_)
+                    | InteractiveRequest::Rename { .. }
+            )
+        );
+        let timeout = match &request {
+            Request::Interactive(
+                InteractiveRequest::Execute(_) | InteractiveRequest::Rename { .. },
+            ) => super::features::WORKSPACE_REQUEST_TIMEOUT,
+            _ => super::features::REQUEST_TIMEOUT,
+        };
+        let client = server.client.as_mut()?;
+        let id = client.request(uri, revision, request, timeout)?;
+        server.askers.insert(id, owner);
+        if edits {
+            server.editor = Some(owner);
+        }
+        Some(id)
+    }
+
+    /// 取消请求，之后到达的应答不再交给窗口。
+    pub(super) fn cancel(&mut self, key: &ServerKey, id: RequestId) {
+        if let Some(server) = self.servers.get_mut(key) {
+            server.askers.remove(&id);
+            if let Some(client) = &server.client {
+                client.cancel(id);
+            }
+        }
+    }
+
+    /// 窗口 `owner` 是否有尚未处理的事件。
+    pub(crate) fn has_mail(&self, owner: Owner) -> bool {
+        self.inbox.contains_key(&owner)
+    }
+
+    /// 取走窗口 `owner` 尚未处理的事件。
+    pub(super) fn take(&mut self, owner: Owner) -> Vec<Delivery> {
+        self.inbox.remove(&owner).unwrap_or_default()
+    }
+
+    /// 把事件放入窗口 `owner` 的收件箱，相同的状态变化只保留一条。
+    fn post(&mut self, owner: Owner, delivery: Delivery) {
+        let inbox = self.inbox.entry(owner).or_default();
+        if let Delivery::Changed(key) = &delivery
+            && inbox
+                .iter()
+                .any(|d| matches!(d, Delivery::Changed(k) if k == key))
+        {
+            return;
+        }
+        inbox.push(delivery);
+    }
+
+    /// 把事件交给使用 `key` 的每个窗口。
+    fn broadcast(&mut self, key: &ServerKey, delivery: impl Fn() -> Delivery) {
+        let users = self
+            .servers
+            .get(key)
+            .map(|s| s.users.clone())
+            .unwrap_or_default();
+        for owner in users {
+            self.post(owner, delivery());
+        }
+    }
+
+    /// 成批取出协议事件并分发给各窗口；`wake` 为空时处理全部服务器。
+    ///
+    /// 诊断交给打开该 URI 的窗口，应答交给发起请求的窗口；服务器的编辑请求交给最近发起执行命令、
+    /// 代码操作或重命名的窗口，其次是当前窗口；其余事件交给使用该服务器的全部窗口。
+    pub(crate) fn drain(&mut self, wake: Option<u64>) {
+        let keys: Vec<_> = (self.servers.iter())
+            .filter(|(_, s)| s.client.is_some() && wake.is_none_or(|wake| wake == s.wake))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.drain_one(&key);
+        }
+    }
+
+    /// 取出 `key` 的协议事件并分发。
+    fn drain_one(&mut self, key: &ServerKey) {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        let Some(client) = &server.client else {
+            return;
+        };
+        let mut mail = Vec::new();
+        let mut changed = false;
+        let mut refresh = false;
+        let mut inlay_refresh = false;
+        let mut stopped = false;
+        let mut ready = false;
+        let mut asked = Vec::new();
+        let mut answered = Vec::new();
+        for event in client.drain() {
+            match event {
+                Event::Ready(caps) => {
+                    server.caps = Some(Rc::new(caps));
+                    changed = true;
+                    ready = true;
+                }
+                Event::TsserverRequest(request) if !server.stopping => asked.push(request),
+                Event::Diagnostics(diagnostics) if !server.stopping => {
+                    match server.owners.get(&diagnostics.uri) {
+                        Some(&(owner, _)) => {
+                            mail.push((owner, Delivery::Diagnostics(key.clone(), diagnostics)));
+                        }
+                        None => {
+                            server
+                                .diagnostics
+                                .insert(diagnostics.uri.clone(), diagnostics);
+                        }
+                    }
+                }
+                Event::SemanticRefresh if !server.stopping => refresh = true,
+                Event::InlayRefresh if !server.stopping => inlay_refresh = true,
+                Event::Progress(progress) => {
+                    track_progress(&mut server.progress, progress);
+                    changed = true;
+                }
+                Event::Log(log) => {
+                    if server.log.len() == LOG_LINES {
+                        server.log.remove(0);
+                    }
+                    server.log.push(log.message);
+                }
+                Event::Stopped { error } => {
+                    let stderr = client.stderr();
+                    if !stderr.is_empty() {
+                        server.log.push(stderr);
+                    }
+                    server.error =
+                        error.or_else(|| (!server.stopping).then(|| t!("lsp-exited").to_owned()));
+                    stopped = true;
+                }
+                Event::Response { id, result, .. } if server.bridged.contains_key(&id) => {
+                    let body = match result {
+                        Ok(Response::Interactive(InteractiveResponse::Tsserver(body))) => body,
+                        _ => None,
+                    };
+                    answered.extend(server.bridged.remove(&id).map(|b| (b, body)));
+                }
+                Event::Response {
+                    id,
+                    uri,
+                    revision,
+                    result,
+                } => {
+                    if let Some(owner) = server.askers.remove(&id)
+                        && server.users.contains(&owner)
+                    {
+                        let wake = server.wake;
+                        let key = key.clone();
+                        let response = Delivery::Response {
+                            key,
+                            wake,
+                            id,
+                            uri,
+                            revision,
+                            result,
+                        };
+                        mail.push((owner, response));
+                    }
+                }
+                Event::ApplyEdit { id, edit } if !server.stopping => {
+                    let users = &server.users;
+                    let owner = (server.editor.filter(|o| users.contains(o)))
+                        .or_else(|| users.contains(&self.focused).then_some(self.focused))
+                        .or_else(|| users.first().copied());
+                    match owner {
+                        Some(owner) => {
+                            self.last_edit += 1;
+                            let (wake, ticket) = (server.wake, self.last_edit);
+                            server.edits.insert(ticket, (id, owner));
+                            mail.push((owner, Delivery::ApplyEdit { wake, ticket, edit }));
+                        }
+                        None => client.reply_edit(id, Err(t!("lsp-edit-failed").to_owned())),
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (owner, delivery) in mail {
+            self.post(owner, delivery);
+        }
+        for ((from, request), body) in answered {
+            self.answer(&from, &request, body.as_deref());
+        }
+        for request in asked {
+            self.bridge(key, request);
+        }
+        if ready {
+            let queued = self
+                .queued
+                .extract_if(.., |(to, ..)| to == key)
+                .collect::<Vec<_>>();
+            for (to, from, request) in queued {
+                self.send_bridged(&to, from, request);
+            }
+        }
+        if changed {
+            self.broadcast(key, || Delivery::Changed(key.clone()));
+        }
+        if refresh {
+            self.broadcast(key, || Delivery::SemanticRefresh(key.clone()));
+        }
+        if inlay_refresh {
+            self.broadcast(key, || Delivery::InlayRefresh(key.clone()));
+        }
+        if stopped {
+            self.exited(key);
+        }
+    }
+
+    /// 进程退出后释放句柄、清空会话状态，按要求重新启动或移除无人使用的记录。
+    fn exited(&mut self, key: &ServerKey) {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        self.running -= 1;
+        server.client = None;
+        server.caps = None;
+        server.diagnostics.clear();
+        server.progress.clear();
+        server.owners.clear();
+        server.askers.clear();
+        server.editor = None;
+        server.edits.clear();
+        let bridged: Vec<_> = server.bridged.drain().map(|(_, bridged)| bridged).collect();
+        let restart = server.restart.take();
+        let users = &server.users;
+        let empty = users.is_empty();
+        // 要求重新启动的窗口已不再使用该服务器时，由其余使用者中的一个启动。
+        let restart =
+            restart.and_then(|by| users.contains(&by).then_some(by).or(users.first().copied()));
+        for (from, request) in bridged {
+            self.answer(&from, &request, None);
+        }
+        self.unqueue(key);
+        self.broadcast(key, || Delivery::Detached(key.clone()));
+        if empty {
+            self.servers.remove(key);
+            return;
+        }
+        if let Some(by) = restart {
+            let launch = self.servers[key].launch.clone();
+            if let Err(error) = self.start(key, by, launch) {
+                self.post(by, Delivery::Failed(error));
+            }
+        }
+    }
+}
+
+impl Hub {
+    /// 把 Vue 服务器 `from` 的 tsserver 命令交给同一根目录下加载了 Vue 插件的 TypeScript 服务器；
+    /// 该服务器正在启动时排队等待，未运行时立即以空结果回复：Vue 服务器等到回复才继续处理。
+    fn bridge(&mut self, from: &ServerKey, request: TsserverRequest) {
+        let target = (self.servers.iter())
+            .find(|(key, server)| key.root == from.root && vue::hosts_plugin(key) && server.live())
+            .map(|(key, server)| (key.clone(), server.caps.is_some()));
+        match target {
+            Some((to, true)) => self.send_bridged(&to, from.clone(), request),
+            Some((to, false)) => self.queued.push((to, from.clone(), request)),
+            None => self.answer(from, &request, None),
+        }
+    }
+
+    /// 向 TypeScript 服务器 `to` 发出 `from` 的 tsserver 命令；无法发出时以空结果回复。
+    fn send_bridged(&mut self, to: &ServerKey, from: ServerKey, request: TsserverRequest) {
+        let call = Request::Interactive(InteractiveRequest::Tsserver(request.clone()));
+        let timeout = super::features::WORKSPACE_REQUEST_TIMEOUT;
+        let server = self.servers.get_mut(to).filter(|server| !server.stopping);
+        let sent = server.and_then(|server| {
+            let id = server
+                .client
+                .as_mut()?
+                .request(String::new(), 0, call, timeout)?;
+            Some((server, id))
+        });
+        match sent {
+            Some((server, id)) => {
+                server.bridged.insert(id, (from, request));
+            }
+            None => self.answer(&from, &request, None),
+        }
+    }
+
+    /// 以 `body` 回复 Vue 服务器 `from` 的 tsserver 命令；该服务器已退出时不做操作。
+    fn answer(&self, from: &ServerKey, request: &TsserverRequest, body: Option<&str>) {
+        if let Some(client) = self.servers.get(from).and_then(|s| s.client.as_ref()) {
+            client.tsserver_response(request, body);
+        }
+    }
+
+    /// TypeScript 服务器 `to` 不再运行：等待它就绪的命令以空结果回复。
+    fn unqueue(&mut self, to: &ServerKey) {
+        let queued = self
+            .queued
+            .extract_if(.., |(key, ..)| key == to)
+            .collect::<Vec<_>>();
+        for (_, from, request) in queued {
+            self.answer(&from, &request, None);
+        }
+    }
+}
+
+/// 在后台启动 `key` 的进程，事件到达时以 `wake` 唤醒事件循环。
+///
+/// 服务器运行在根目录所在的主机上（见 [`winc_editor::shell::LspPlace`]），只在本机时由客户端
+/// 监视文件。
+fn spawn(key: &ServerKey, wake: u64, launch: &Launch) -> Result<Client, String> {
+    let proxy = launch.proxy.clone();
+    let shell = launch.shell.clone();
+    let (root, program, env) = (key.root.clone(), key.program.clone(), key.env.clone());
+    let args: Vec<String> = (key.args.iter())
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let place = winc_editor::shell::LspPlace::of(&root);
+    let uri = winc_editor::shell::lsp_uri(&root).ok_or_else(|| t!("lsp-unavailable").to_owned())?;
+    let setup = winc_lsp::Setup {
+        root: root.clone(),
+        uri,
+        options: key.initialization_options(),
+        settings: launch.settings.clone(),
+        watch: place.watches(),
+    };
+    Client::start(
+        setup,
+        move || shell.lsp_launch(&root, &program, &args, &env),
+        move || {
+            if let Some(proxy) = &proxy {
+                let _ = proxy.send_event(UserEvent::Lsp(wake));
+            }
+        },
+    )
+    .map_err(|error| error.to_string())
+}

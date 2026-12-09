@@ -135,6 +135,7 @@ pub(in crate::app) fn restore_session_panes(
                     active: session.active,
                 }],
                 focused: 0,
+                expanded: false,
             };
             &single
         }
@@ -219,6 +220,8 @@ pub(in crate::app) fn restore_session_panes(
         .collect();
     editor.restore_panes(tree, tabs);
     editor.focus_pane(PaneId(panes.focused as u32));
+    // 恢复后只剩一个窗格（其余窗格的文件都不在了）时不展开。
+    editor.panes.expanded = panes.expanded && editor.panes.is_split();
     markers
 }
 
@@ -295,8 +298,9 @@ pub(crate) fn restore_tabs(
 ///
 /// 标签按原来的顺序重新打开，激活当时的标签；现场中没有记录的备份（进程中止前来不及记录现场）
 /// 也会恢复，排在已记录的标签之后。现场中已不存在的文件跳过，除非该文件还有未保存的内容。恢复
-/// 之前已打开的标签（命令行给出、双击打开或恢复期间打开的文件）排在恢复的标签之后，其中原来的
-/// 当前标签仍是当前标签。文件树是否展开到当前文件由调用方按设置决定（[`App::reveal_restored`]）。
+/// 之前已打开的标签（命令行给出、双击打开或恢复期间打开的文件）中，现场里有的留在现场中的位置，
+/// 其余排在恢复的标签之后；原来的当前标签仍是当前标签。文件树是否展开到当前文件由调用方按设置
+/// 决定（[`App::reveal_restored`]）。
 pub(crate) fn restore_prepared(
     editor: &mut Editor,
     session: Option<&Session>,
@@ -372,6 +376,25 @@ pub(crate) fn restore_prepared(
             doc.set_locked(true);
         }
     }
+    // 尚未读取的标签读取后仍沿用此处选择的语言。
+    for (path, id) in session.iter().flat_map(|session| &session.languages) {
+        let at = |doc: &&mut Document| doc.path.as_deref() == Some(path.as_path());
+        let doc = editor.documents.iter_mut().find(at);
+        if let (Some(doc), Some(language)) = (doc, winc_syntax::by_id(id)) {
+            doc.choose_language(language);
+        }
+    }
+    // 尚未读取的标签读取时按选过的编码解码，取自备份的标签之后从磁盘重读时按该编码解码；恢复
+    // 之前已读取的标签不受影响。
+    for (path, key) in session.iter().flat_map(|session| &session.encodings) {
+        let from_backup = |doc: &Document| restored.backups.iter().any(|(id, _)| *id == doc.id);
+        let doc = (editor.documents.iter_mut())
+            .find(|doc| doc.path.as_deref() == Some(path.as_path()))
+            .filter(|doc| doc.is_pending() || from_backup(doc));
+        if let (Some(doc), Some(encoding)) = (doc, winc_editor::Encoding::from_key(key)) {
+            doc.restore_chosen_encoding(encoding);
+        }
+    }
 
     let mut terminal_active = None;
     if let Some(session) = session {
@@ -386,9 +409,10 @@ pub(crate) fn restore_prepared(
             .map(|(group, id)| (group.share, id))
             .collect();
     }
-    // 恢复之前已打开的标签依次移到前台窗格的末尾，相对顺序不变。
+    // 恢复之前已打开、现场中没有的标签依次移到前台窗格的末尾，相对顺序不变；现场中有的留在
+    // 现场中的位置。
     let tabs = editor.tab_count();
-    for id in &earlier {
+    for id in earlier.iter().filter(|id| !opened.contains(&Some(**id))) {
         if let Some(at) = editor.index_of(*id).filter(|&at| at < tabs) {
             editor.move_document(at, tabs - 1);
         }
@@ -836,7 +860,7 @@ impl App {
     ///
     /// 本进程不再记着这些备份，之后关闭标签时不会删除，以后打开该目录时由 `restore_tabs` 读回；
     /// 锁放开以后，在本进程中重新打开该目录时也能再取到锁。在已记下现场、准备关闭所有标签时
-    /// 调用（macOS 上关闭窗口）。
+    /// 调用（切换目录或在 macOS 上关闭窗口）。
     pub(super) fn leave_backups_on_disk(&mut self) {
         self.collect_backups(true);
         self.backup.written.clear();

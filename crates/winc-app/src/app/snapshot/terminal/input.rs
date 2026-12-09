@@ -74,7 +74,7 @@ fn clipboard_images_saved_as_files_paste_their_path() {
     let before = sent_input(&app, &log).len();
     app.terminal_image_saved(id + 1, Ok(path.into()));
     assert_eq!(sent_input(&app, &log).len(), before);
-    let notice = app.notice.text.take().unwrap();
+    let notice = app.notices.take_text().unwrap();
     assert!(notice.contains("已存为"), "{notice}");
     app.clipboard.copied_image = None;
     assert!(!app.save_clipboard_image(id));
@@ -105,24 +105,6 @@ fn alt_is_meta_unless_the_platform_types_with_it() {
     let report = format!("\x1b[<{button};1;1M\x1b[<{button};1;1m");
     assert_eq!(String::from_utf8_lossy(&sent_input(&app, &log)), report);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 终端中组字时候选框随输入法报告的光标移动；输入法要求隐藏光标时对齐组字文字的左边。
-#[test]
-fn the_terminal_composition_caret_follows_the_input_method() {
-    use winit::event::Ime;
-
-    let mut app = blank_app(true);
-    show_terminal(&mut app, "");
-    let at = |app: &mut App, cursor: Option<(usize, usize)>| {
-        app.on_ime(Ime::Preedit("abc".into(), cursor));
-        paint(app);
-        app.ime.cursor.unwrap().x
-    };
-    let (start, end) = (at(&mut app, Some((0, 0))), at(&mut app, Some((3, 3))));
-    let cell = app.metrics.terminal_cell;
-    assert!((end - start - 3.0 * cell).abs() < 0.5, "{start} {end}");
-    assert!((at(&mut app, None) - start).abs() < 0.5);
 }
 
 /// 右键单击：默认弹出终端菜单。设为「复制或粘贴」后，有所选内容时复制并取消选择，没有时粘贴；

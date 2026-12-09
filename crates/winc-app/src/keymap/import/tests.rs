@@ -47,6 +47,10 @@ fn idea_keymaps_follow_their_parents() {
   <action id="SomePluginAction"><keyboard-shortcut first-keystroke="meta Y" /></action>
   <action id="FindUsages"><keyboard-shortcut first-keystroke="meta U" /></action>
   <action id="ShowUsages"><keyboard-shortcut first-keystroke="meta shift U" /></action>
+  <action id="GotoDeclaration">
+    <mouse-shortcut keystroke="control button2" />
+    <mouse-shortcut keystroke="meta button1" />
+  </action>
   <action id="ShowSettings">
     <keyboard-shortcut first-keystroke="meta K" second-keystroke="meta OPEN_BRACKET" />
   </action>
@@ -54,7 +58,8 @@ fn idea_keymaps_follow_their_parents() {
     );
     let imported = idea::read(&dir, Os::Mac).unwrap();
     assert_eq!(imported.preset, Preset::Idea);
-    assert_eq!(imported.skipped, 1);
+    // 认不出的操作和左键的鼠标快捷键跳过；中键、侧键的鼠标快捷键导入（#1049）。
+    assert_eq!(imported.skipped, 2);
     let custom = &imported.custom;
     assert_eq!(keys(custom, Action::QuickOpen).unwrap(), ["cmd+p"]);
     assert_eq!(keys(custom, Action::Format).unwrap(), ["ctrl+alt+f"]);
@@ -63,13 +68,17 @@ fn idea_keymaps_follow_their_parents() {
         Vec::<String>::new()
     );
     assert_eq!(keys(custom, Action::Settings).unwrap(), ["cmd+k cmd+["]);
+    assert_eq!(
+        keys(custom, Action::GoToDefinition).unwrap(),
+        ["ctrl+mouse_middle"]
+    );
     // 对应同一个命令的几个操作，键合在一起。
     assert_eq!(
         keys(custom, Action::FindReferences).unwrap(),
         ["cmd+u", "shift+cmd+u"]
     );
 
-    // 当前方案是内置方案：只换方案；内置的其他编辑器方案不支持。
+    // 当前方案是内置方案：只换方案；没有对应方案的内置方案不支持。
     let default = scratch("idea-default");
     write(
         &default.join("options/keymap.xml"),
@@ -78,6 +87,15 @@ fn idea_keymaps_follow_their_parents() {
     let imported = idea::read(&default, Os::Mac).unwrap();
     assert_eq!(imported.preset, Preset::VsCode);
     assert!(imported.custom.is_empty());
+    // 改自 Eclipse 方案的也能导入（#1063）。
+    write(
+        &default.join("options/keymap.xml"),
+        r#"<component name="KeymapManager"><active_keymap name="Eclipse (Mac OS X)"/></component>"#,
+    );
+    assert_eq!(
+        idea::read(&default, Os::Mac).unwrap().preset,
+        Preset::Eclipse
+    );
     write(
         &default.join("options/keymap.xml"),
         r#"<component name="KeymapManager"><active_keymap name="Emacs"/></component>"#,

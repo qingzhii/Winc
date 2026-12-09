@@ -13,7 +13,7 @@ use winc_config::{PROJECT_EXTENSION, ProjectError, ProjectKind, read_project, wr
 use winc_i18n::t;
 
 use super::files::Pick;
-use crate::app::lifecycle::notice::NoticeAction;
+use crate::app::lifecycle::notice::{NoticeAction, NoticeKey};
 use crate::app::{App, NoticeKind};
 
 /// 从项目文件读出的一组目录。
@@ -81,9 +81,16 @@ pub(crate) fn project_error(file: &Path, error: &ProjectError) -> String {
 impl App {
     /// 窗口现场和最近列表的键：有项目文件时为项目文件，否则为打开的目录。
     pub(crate) fn session_key(&self) -> Option<PathBuf> {
-        let workspace = self.editor.workspace.as_ref()?;
-        let project = workspace.project().map(Path::to_path_buf);
-        project.or_else(|| self.editor.root().map(Path::to_path_buf))
+        self.session_path().map(Path::to_path_buf)
+    }
+
+    /// 返回当前项目的会话路径。
+    pub(crate) fn session_path(&self) -> Option<&Path> {
+        self.editor
+            .workspace
+            .as_ref()?
+            .project()
+            .or_else(|| self.editor.root())
     }
 
     /// 窗口的现场（见 [`Self::session_key`]）；还没有记下时为 `None`。
@@ -110,12 +117,10 @@ impl App {
             Some(file) => {
                 let name = winc_editor::display_name(&file).into_owned();
                 let message = t!("workspace-project-file-opened", name = name);
-                self.notify_pinned(message, NoticeAction::OpenProject(file));
+                let action = NoticeAction::OpenProject(file);
+                self.pin_notice(NoticeKey::ProjectFile, message, action);
             }
-            None if matches!(self.notice.action, Some(NoticeAction::OpenProject(_))) => {
-                self.dismiss_notice();
-            }
-            None => {}
+            None => self.dismiss_notice(NoticeKey::ProjectFile),
         }
     }
 

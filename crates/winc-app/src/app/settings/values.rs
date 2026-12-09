@@ -3,6 +3,15 @@
 use super::*;
 
 impl App {
+    /// 返回「光标样式」设置项 `setting` 当前的选择：终端页的取终端设置，其余取编辑器设置。
+    pub(in crate::app) fn cursor_style_of(&self, setting: Setting) -> winc_config::CursorStyle {
+        if setting == Setting::TerminalCursorStyle {
+            self.terminal_cursor_style()
+        } else {
+            self.config.cursor_style.unwrap_or_default()
+        }
+    }
+
     /// 返回点击后弹出菜单的设置项 `setting` 显示的文字，以及是否写成淡色（没有选择时）。
     pub(crate) fn choice_text(&self, setting: Setting) -> (String, bool) {
         if setting == Setting::Language {
@@ -11,11 +20,22 @@ impl App {
         } else if setting == Setting::RenderWhitespace {
             let choice = self.config.render_whitespace.unwrap_or_default();
             (crate::layout::whitespace_label(choice).to_owned(), false)
+        } else if setting == Setting::BracketGuides {
+            (
+                crate::layout::bracket_guides_label(self.bracket_pair_guides()).to_owned(),
+                false,
+            )
+        } else if setting == Setting::BracketGuidesHorizontal {
+            (
+                crate::layout::bracket_guides_label(self.bracket_pair_guides_horizontal())
+                    .to_owned(),
+                false,
+            )
         } else if setting == Setting::AutoSave {
             let choice = self.config.auto_save.unwrap_or_default();
             (crate::layout::auto_save_label(choice).to_owned(), false)
-        } else if setting == Setting::CursorStyle {
-            let choice = self.config.cursor_style.unwrap_or_default();
+        } else if matches!(setting, Setting::CursorStyle | Setting::TerminalCursorStyle) {
+            let choice = self.cursor_style_of(setting);
             (crate::layout::cursor_style_label(choice).to_owned(), false)
         } else if setting == Setting::SmoothCaret {
             let choice = self.config.smooth_caret_movement.unwrap_or_default();
@@ -23,6 +43,12 @@ impl App {
         } else if setting == Setting::DropFolder {
             let choice = self.config.drop_folder.unwrap_or_default();
             (crate::layout::drop_folder_label(choice).to_owned(), false)
+        } else if setting == Setting::TreeSortOrder {
+            let choice = self.config.tree_sort_order.unwrap_or_default();
+            (
+                crate::layout::tree_sort_order_label(choice).to_owned(),
+                false,
+            )
         } else if setting == Setting::FindInFiles {
             let choice = self.search_style();
             (crate::layout::search_style_label(choice).to_owned(), false)
@@ -60,6 +86,15 @@ impl App {
                 None => crate::app::MenuCommand::UsePlainText.label(),
             };
             (name.to_owned(), false)
+        } else if setting == Setting::SplitPreviewPosition {
+            let text = crate::layout::split_preview_position_label(self.split_position());
+            (text.to_owned(), false)
+        } else if setting == Setting::OutlinePosition {
+            let position = self.config.outline_position.unwrap_or_default();
+            (
+                crate::layout::outline_position_label(position).to_owned(),
+                false,
+            )
         } else if setting == Setting::TextWidth {
             let choice = self.config.markdown_text_width.unwrap_or_default();
             (crate::layout::text_width_label(choice).to_owned(), false)
@@ -106,8 +141,56 @@ impl App {
         }
     }
 
+    /// 返回联网命令当前的代理方式。
+    pub(crate) fn proxy_mode(&self) -> ProxyMode {
+        let address = self.config.network_proxy.as_deref().unwrap_or_default();
+        if !address.is_empty() {
+            ProxyMode::Custom
+        } else if self.config.system_proxy == Some(false)
+            || !ProxyMode::LISTED.contains(&ProxyMode::System)
+        {
+            ProxyMode::Environment
+        } else {
+            ProxyMode::System
+        }
+    }
+
+    /// 返回代理一行显示的文字：方式的名称，或去掉用户名、密码和末尾 `/` 的自定义地址。
+    pub(crate) fn proxy_text(&self) -> String {
+        match self.proxy_mode() {
+            ProxyMode::System => t!("settings-proxy-system").to_owned(),
+            ProxyMode::Environment => t!("settings-proxy-environment").to_owned(),
+            ProxyMode::Custom => {
+                let address = self.config.network_proxy.as_deref().unwrap_or_default();
+                let address = address.trim_end_matches('/');
+                match address.split_once('@') {
+                    Some((user, host)) => match user.split_once("://") {
+                        Some((scheme, _)) => format!("{scheme}://{host}"),
+                        None => host.to_owned(),
+                    },
+                    None => address.to_owned(),
+                }
+            }
+        }
+    }
+
+    /// 设置自定义地址及其留空时是否跟随系统，并让后续的联网命令使用新配置。
+    pub(in crate::app) fn set_proxy(&mut self, address: Option<String>, system: Option<bool>) {
+        if self.config.network_proxy != address || self.config.system_proxy != system {
+            self.config.network_proxy = address;
+            self.config.system_proxy = system;
+            winc_editor::proxy::configure(&self.config);
+            self.save_config();
+        }
+        self.settings.error = None;
+        self.request_redraw();
+    }
+
     /// `setting` 是否写在配置文件里；没有对应配置项的为否。
     pub(crate) fn setting_is_set(&self, setting: Setting) -> bool {
+        if setting == Setting::Proxy {
+            return self.config.network_proxy.is_some() || self.config.system_proxy.is_some();
+        }
         setting.key().is_some_and(|key| self.config.is_set(key))
     }
 
@@ -130,9 +213,17 @@ impl App {
         let modules = crate::layout::Modules {
             git: true,
             terminal: true,
+            remote: true,
+            lsp: true,
         };
         let mut changed = Vec::new();
         for setting in Setting::all(&self.settings.listed, modules) {
+            if setting == Setting::Proxy {
+                if self.proxy_mode() != ProxyMode::DEFAULT {
+                    changed.push(setting);
+                }
+                continue;
+            }
             let Some(key) = setting.key().filter(|key| self.config.is_set(key)) else {
                 continue;
             };
@@ -157,6 +248,11 @@ impl App {
 
     /// 把 `setting` 恢复为默认：去掉配置文件中的这一项，效果与在设置页中改回默认相同。
     pub(in crate::app) fn settings_reset(&mut self, setting: Setting) {
+        if setting == Setting::Proxy {
+            self.settings_cancel_field();
+            self.set_proxy(None, None);
+            return;
+        }
         if let Setting::VimKey(c) = setting {
             self.settings_leave_field();
             self.reset_vim_key(c);
@@ -172,4 +268,28 @@ impl App {
         self.settings.error = None;
         self.save_config();
     }
+}
+
+/// 联网命令的代理方式，由 `network.proxy` 和 `network.systemProxy` 两项决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProxyMode {
+    /// 使用代理环境变量，没有时使用系统设置中的代理。
+    System,
+    /// 只使用代理环境变量。
+    Environment,
+    /// 使用自定义地址，覆盖代理环境变量。
+    Custom,
+}
+
+impl ProxyMode {
+    /// 菜单列出的方式。只有 macOS 和 Windows 能读到系统设置中的代理，其他平台上「系统」与
+    /// 「环境变量」效果相同，不单独列出。
+    pub(crate) const LISTED: &[ProxyMode] = if cfg!(any(target_os = "macos", windows)) {
+        &[ProxyMode::System, ProxyMode::Environment, ProxyMode::Custom]
+    } else {
+        &[ProxyMode::Environment, ProxyMode::Custom]
+    };
+
+    /// 配置中没有这两项时的方式，即菜单的第一项。
+    pub(crate) const DEFAULT: ProxyMode = ProxyMode::LISTED[0];
 }

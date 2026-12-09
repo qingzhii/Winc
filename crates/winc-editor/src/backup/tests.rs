@@ -444,3 +444,125 @@ fn a_backup_read_ahead_is_restored_without_the_disk() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 回归：备份头未记选择的语言时，改成 Markdown 的未命名文档恢复后回到纯文本。
+#[test]
+fn chosen_languages_survive_a_restore() {
+    let dir = scratch("language");
+    let file = dir.join("notes.txt");
+    fs::write(&file, "# 标题\n").unwrap();
+    fs::write(dir.join("plain.rs"), "fn main() {}\n").unwrap();
+    let backups = Backups::new(&dir.join("backups"), None);
+    let markdown = winc_syntax::by_id("markdown").unwrap();
+    let json = winc_syntax::by_id("json").unwrap();
+
+    // 未命名文档和文件各选一种语言；第三个文档的语言按文件名识别，头中不记。
+    let mut editor = Editor::default();
+    editor.new_untitled();
+    editor.open(&file);
+    editor.open(&dir.join("plain.rs"));
+    editor.documents[0].choose_language(markdown);
+    editor.documents[1].choose_language(json);
+    for (tab, doc) in editor.documents.iter_mut().enumerate() {
+        type_into(doc, 0, "x");
+        let name = untitled_name();
+        backups.snapshot(doc, &name, tab).unwrap().write().unwrap();
+    }
+    let read = backups.read_all();
+    let ids: Vec<_> = read.iter().map(|b| b.language).collect();
+    assert_eq!(ids, [Some("markdown"), Some("json"), None]);
+
+    let mut next = Editor::default();
+    for backup in &read {
+        next.restore_backup(backup).unwrap();
+    }
+    let languages = next.documents.iter().map(|d| d.highlighter.language().id);
+    assert_eq!(languages.collect::<Vec<_>>(), ["markdown", "json", "rust"]);
+    let chosen = next
+        .documents
+        .iter()
+        .map(|d| d.chosen_language().map(|l| l.id));
+    assert_eq!(
+        chosen.collect::<Vec<_>>(),
+        [Some("markdown"), Some("json"), None]
+    );
+
+    // 没有 `language` 的旧头和不认识的 id 一律按文件名识别。
+    for (n, extra) in ["", r#","language":"cobol""#].into_iter().enumerate() {
+        let old = dir.join("backups").join(format!("old-{n}"));
+        let header = format!(r#"{{"anchor":0,"head":0,"tab":9{extra}}}"#);
+        fs::write(&old, format!("{MAGIC}{header}\nbody")).unwrap();
+        let backup = read_header(&old).unwrap();
+        assert_eq!(backup.language, None);
+        let (i, _) = next.restore_backup(&backup).unwrap();
+        assert_eq!(next.documents[i].highlighter.language().id, "text");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backups_during_provisional_edits_keep_the_earlier_content() {
+    let dir = scratch("provisional");
+    let backups = Backups::new(&dir.join("backups"), None);
+    let mut editor = Editor::default();
+    editor.new_untitled();
+    let doc = &mut editor.documents[0];
+    type_into(doc, 0, "foo(foo)\n");
+    doc.begin_provisional();
+    doc.set_selections(vec![Selection::new(0, 3), Selection::new(4, 7)], 0);
+    doc.execute_provisional(
+        crate::Command::Paste("quux".into()),
+        10,
+        4,
+        Default::default(),
+    );
+    let name = untitled_name();
+    backups.snapshot(doc, &name, 0).unwrap().write().unwrap();
+    assert_eq!(backups.read_all()[0].text().unwrap(), "foo(foo)\n");
+    // 开始时没有未保存的修改：临时修改不需要备份。
+    let mut clean = Document::from_text(crate::DocumentId(9), "foo\n");
+    clean.begin_provisional();
+    clean.set_selections(vec![Selection::new(0, 3)], 0);
+    clean.execute_provisional(
+        crate::Command::Paste("bar".into()),
+        10,
+        4,
+        Default::default(),
+    );
+    assert!(!Backups::wanted(&clean));
+    // 结束之后照常备份当前内容。
+    let doc = &mut editor.documents[0];
+    doc.end_provisional();
+    type_into(doc, 0, "x");
+    backups.snapshot(doc, &name, 0).unwrap().write().unwrap();
+    assert_eq!(backups.read_all()[0].text().unwrap(), "xfoo(foo)\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backup_cursors_during_provisional_edits_point_into_the_earlier_content() {
+    let dir = scratch("provisional-cursor");
+    let backups = Backups::new(&dir.join("backups"), None);
+    let mut editor = Editor::default();
+    editor.new_untitled();
+    let doc = &mut editor.documents[0];
+    type_into(doc, 0, "foo(foo)\n");
+    doc.begin_provisional();
+    doc.set_selections(vec![Selection::new(0, 3), Selection::new(4, 7)], 1);
+    doc.execute_provisional(
+        crate::Command::Paste("longer".into()),
+        10,
+        4,
+        Default::default(),
+    );
+    assert_eq!(doc.selection, Selection::point(13));
+    backups
+        .snapshot(doc, &untitled_name(), 0)
+        .unwrap()
+        .write()
+        .unwrap();
+    // 光标在第二处名称之后：换算到开始前的内容中同一处名称之后。
+    assert_eq!(backups.read_all()[0].selection, Selection::point(7));
+    let _ = fs::remove_dir_all(&dir);
+}

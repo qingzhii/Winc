@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::tests::fixtures::{init_repo, remove_repo};
 use crate::git::tests::real_git;
 
 /// 一个提交：提交号 `oid`、父提交 `parents`、引用 `refs`。
@@ -65,7 +66,7 @@ fn recent_reads_the_branch_and_its_upstream_with_a_graph() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     for message in ["one", "two"] {
         sh(&["commit", "-q", "--allow-empty", "-m", message]);
     }
@@ -93,5 +94,5 @@ fn recent_reads_the_branch_and_its_upstream_with_a_graph() {
     assert_eq!(recent.graph.len(), 4);
     assert!(recent.graph.iter().any(|row| row.lane == 1));
     assert!(!recent.more);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }

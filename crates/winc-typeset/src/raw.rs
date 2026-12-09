@@ -59,6 +59,23 @@ impl Cx<'_, '_> {
         }
     }
 
+    /// 列表项 `item` 的记号是否随正文显示为原文：光标在记号上时，光标所在的段落从记号所在行的
+    /// 行首显示原文（见 [`Raw::leaf`]），记号就在其中。
+    pub(super) fn shows_list_marker(&self, item: &ListItem) -> bool {
+        let Some(raw) = (self.raw.as_ref()).filter(|r| !r.done && r.kind == RawKind::Prose) else {
+            return false;
+        };
+        let Some(Block::Paragraph(body) | Block::Heading(_, body)) = item.blocks.first() else {
+            return false;
+        };
+        let body = raw.drift.moved(body.source);
+        body <= raw.parsed_end
+            && raw.block.get(raw.leaf.start..body).is_some_and(|prefix| {
+                !prefix.contains(['\n', '\r'])
+                    && winc_preview::markdown::enter::has_list_marker(prefix)
+            })
+    }
+
     /// 返回光标所在的表格（`rows` 是解析出的各行）里光标所在的单元格。
     ///
     /// 按现在的原文切分（见 `winc_preview::markdown::cells`）；光标在表头下面那一行上、原文的
@@ -186,7 +203,7 @@ impl Cx<'_, '_> {
         let text = block.get(leaf.clone()).unwrap_or_default();
         let size = self.base * 0.85;
         let line_h = (size * 1.45).round();
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: width.max(size),
             size,
@@ -195,13 +212,13 @@ impl Cx<'_, '_> {
             descent: m.descent,
         };
         let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, text));
         let (mut top, mut first_baseline) = (y, None);
         let mut start = leaf.start;
-        for line in text.split('\n') {
+        for (i, line) in text.split('\n').enumerate() {
             let source = u32::try_from(start).unwrap_or(0);
             start += line.len() + 1;
-            let piece = self.code_piece(line, source, "markdown", language, &mut state, row);
+            let piece = self.code_piece(line, source, super::code::line_tokens(&tokens, i), row);
             first_baseline.get_or_insert(top + piece.first_baseline.unwrap_or(0.0));
             self.paste(&piece, x, top, source, out);
             top += piece.height;
@@ -212,10 +229,11 @@ impl Cx<'_, '_> {
         }
     }
 
-    /// 排版光标所在的分隔线：原文（`---`）以次要色写在左侧，分隔线从原文之后画到右边缘。
+    /// 排版光标所在的分隔线：只显示原文（`---`），以次要色写出，不画分隔线；光标离开这一行后
+    /// 按排版画成整条分隔线。
     ///
     /// 高度与排版后的分隔线相同，原文的一行在分隔线上下的外边距中垂直居中：光标移入、移出
-    /// 分隔线时其下方的内容不移动，修改原文时仍可看出这是一条分隔线。
+    /// 分隔线时其下方的内容不移动。
     pub(super) fn raw_rule(&mut self, x: f32, y: f32, width: f32, out: &mut Out) -> Flow {
         let h = rule_height(self.base);
         let flow = Flow {
@@ -230,7 +248,7 @@ impl Cx<'_, '_> {
         let line = text.split('\n').next().unwrap_or_default();
         let line = line.trim_end_matches('\r');
         let size = self.base * 0.85;
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: width.max(size),
             size,
@@ -239,9 +257,9 @@ impl Cx<'_, '_> {
             descent: m.descent,
         };
         let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, line));
         let source = u32::try_from(leaf.start).unwrap_or(0);
-        let piece = self.code_piece(line, source, "markdown", language, &mut state, row);
+        let piece = self.code_piece(line, source, super::code::line_tokens(&tokens, 0), row);
         let first = out.items.len();
         self.paste(
             &piece,
@@ -250,20 +268,10 @@ impl Cx<'_, '_> {
             source,
             &mut out.items,
         );
-        let mut right = x;
         for item in &mut out.items[first..] {
-            right = right.max(item.span_x().1);
             if let Item::Text { color, .. } = item {
                 *color = self.colors.muted;
             }
-        }
-        let gap = (self.base * 0.6).round();
-        if right + gap < x + width {
-            out.items.push(Item::Fill {
-                rect: Rect::new(right + gap, y, x + width - right - gap, h),
-                color: self.colors.border,
-                radius: 0.0,
-            });
         }
         flow
     }
@@ -294,7 +302,7 @@ impl Cx<'_, '_> {
         let text = &text[..text.trim_end().len()];
         let pad = self.base;
         let size = self.base * 0.85;
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: (width - pad * 2.0).max(size),
             size,
@@ -304,7 +312,8 @@ impl Cx<'_, '_> {
         };
         let language = winc_syntax::find(lang);
         let markdown = winc_syntax::find("markdown");
-        let mut state = language.map_or(winc_syntax::LineState::Normal, |l| l.start_state());
+        let body = if fenced { fenced_code(text) } else { text };
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, body));
         let bg_at = out.len();
         let (mut top, mut first_baseline) = (y + pad, None);
         let mut start = leaf.start;
@@ -320,10 +329,16 @@ impl Cx<'_, '_> {
                 continue;
             }
             let piece = if fence {
-                let mut fence_state = winc_syntax::LineState::default();
-                self.code_piece(line, source, "markdown", markdown, &mut fence_state, row)
+                let tokens =
+                    markdown.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, line));
+                self.code_piece(line, source, super::code::line_tokens(&tokens, 0), row)
             } else {
-                self.code_piece(line, source, lang, language, &mut state, row)
+                self.code_piece(
+                    line,
+                    source,
+                    super::code::line_tokens(&tokens, i.saturating_sub(usize::from(fenced))),
+                    row,
+                )
             };
             first_baseline.get_or_insert(top + piece.first_baseline.unwrap_or(0.0));
             let at = out.len();
@@ -355,6 +370,7 @@ impl Cx<'_, '_> {
                 rect,
                 text: fenced_code(text).into(),
                 diagram: false,
+                command: runs_in_terminal(lang),
             });
         }
         let mut blank_out = Out::default();

@@ -10,13 +10,15 @@ mod control;
 mod editing;
 mod history;
 mod perform;
+mod record;
 mod reflow;
 mod row;
+mod status;
 pub mod width;
 
 use std::collections::HashMap;
 
-use blocks::Blocks;
+use blocks::{Blocks, Redraw};
 use history::History;
 use row::Row;
 
@@ -74,6 +76,11 @@ impl Terminal {
             emu: Emulator::new(cols.max(1), rows.max(1), scrollback),
             osc: Osc::Outside,
         }
+    }
+
+    /// 终端里的进程退出了：程序报告的运行中、等用户处理的状态随之结束。
+    pub fn process_exited(&mut self) {
+        self.emu.end_transient_status();
     }
 
     /// 取走上次调用以来重复序列（`CSI b`）写入的格数。
@@ -185,9 +192,23 @@ impl Terminal {
     ///
     /// 主屏按新宽度重排，备用屏只截断或补齐。
     pub fn resize(&mut self, size: Size) {
+        self.resize_with_policy(size, false);
+    }
+
+    /// 同 [`Terminal::resize`]，但回滚缓冲中的行留在原处，不拉回屏幕：伪终端改完尺寸后自己按新
+    /// 尺寸重画整个屏幕时（Windows 系统的 ConPTY），拉回屏幕的行会被盖掉。跨过回滚缓冲与屏幕
+    /// 分界的逻辑行从分界处断开，两边各自按新宽度折行。
+    pub fn resize_keeping_history(&mut self, size: Size) {
+        self.resize_with_policy(size, true);
+    }
+
+    fn resize_with_policy(&mut self, size: Size, keep_history: bool) {
         self.emu.pixels = (size.width, size.height);
-        self.emu
-            .resize(usize::from(size.cols).max(1), usize::from(size.rows).max(1));
+        self.emu.resize(
+            usize::from(size.cols).max(1),
+            usize::from(size.rows).max(1),
+            keep_history,
+        );
     }
 
     /// 清空屏幕和回滚缓冲，光标所在行（一般是提示符）保留并移到第一行（⌘K）。
@@ -472,10 +493,10 @@ struct Emulator {
     modes: Modes,
     /// 光标是否显示（DECTCEM）。
     cursor_visible: bool,
-    /// 光标形状（DECSCUSR）。
-    shape: CursorShape,
-    /// 程序是否要求光标闪烁。
-    blink: bool,
+    /// 程序指定的光标形状（DECSCUSR）。
+    shape: Option<CursorShape>,
+    /// 程序指定的光标闪烁状态。
+    blink: Option<bool>,
     /// 制表位，每列一项，`true` 表示该列是制表位。
     tabs: Vec<bool>,
     /// G0、G1 是否切换到 DEC 制图字符集（框线字符）。
@@ -520,6 +541,8 @@ struct Emulator {
     title: String,
     /// 程序保存的窗口标题（`CSI 22 t`），供退出时恢复（`CSI 23 t`）。
     titles: Vec<String>,
+    /// 程序报告的状态（OSC 7501）。
+    status: status::Records,
 }
 
 impl Emulator {
@@ -542,8 +565,8 @@ impl Emulator {
             insert: false,
             modes: Modes(Modes::ALT_SCROLL),
             cursor_visible: true,
-            shape: CursorShape::Block,
-            blink: true,
+            shape: None,
+            blink: None,
             tabs: Vec::new(),
             charsets: [false; 2],
             shift_out: false,
@@ -566,6 +589,7 @@ impl Emulator {
             verified: false,
             title: String::new(),
             titles: Vec::new(),
+            status: status::Records::default(),
         };
         emu.reset_tabs();
         emu.damage.clear(rows);

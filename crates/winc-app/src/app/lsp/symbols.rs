@@ -1,0 +1,300 @@
+//! 服务器符号的版本缓存，以及大纲和粘滞滚动所需的范围。
+
+use std::time::{Duration, Instant};
+
+use ropey::Rope;
+use winc_editor::scopes::Scope;
+use winc_editor::symbols::{Symbol, SymbolKind};
+use winc_lsp::{DocumentSymbol, InteractiveRequest, PositionEncoding, Request};
+
+use super::features::Feature;
+use super::*;
+
+/// 编辑后重新查询符号的等待时间（毫秒，240）。
+///
+/// 合并相邻编辑，避免为输入过程中的每个版本重新构建大纲。
+const SYMBOL_DELAY: Duration = Duration::from_millis(240);
+
+/// 可固定显示的符号范围及区间索引。
+struct Block {
+    /// 块的第一行。
+    start: usize,
+    /// 块的最后一行。
+    end: usize,
+    /// 自开头到本项为止的最大结束行。
+    max_end: usize,
+}
+
+/// 某一文档版本的符号结果。
+struct Entry {
+    /// 已请求或返回的版本。
+    revision: u64,
+    /// 已返回且有效的符号。没有可用结果时由词法识别。
+    symbols: Vec<Symbol>,
+    /// 按起点排序的块。
+    blocks: Vec<Block>,
+}
+
+/// 各文档缓存以及当前文档的查询计时。
+#[derive(Default)]
+pub(super) struct Symbols {
+    /// 最近观察到的文档和版本。
+    source: Option<(DocumentId, u64)>,
+    /// 重新查询的时间。
+    due: Option<Instant>,
+    /// 当前版本或等待替换的旧版本缓存。
+    cache: HashMap<DocumentId, Entry>,
+}
+
+impl App {
+    /// 粘滞滚动或大纲可见时，停稳后查询当前文档的符号。
+    pub(super) fn lsp_symbols_tick(&mut self, now: Instant) -> Option<Instant> {
+        if self.config.sticky_scroll == Some(false) && !self.outline_shown() {
+            return None;
+        }
+        let doc = self.editor.active()?;
+        let source = (doc.id, doc.revision);
+        if self.lsp.symbols.source != Some(source) {
+            self.lsp.symbols.source = Some(source);
+            self.lsp.symbols.due = Some(now + SYMBOL_DELAY);
+        }
+        let due = self.lsp.symbols.due?;
+        if now < due {
+            return Some(due);
+        }
+        self.lsp.symbols.due = None;
+        self.ask_lsp_symbols();
+        None
+    }
+
+    /// 按需请求符号。在同一版本上只发一次。
+    pub(in crate::app) fn ask_lsp_symbols(&mut self) {
+        if !self.lsp_any(|caps| caps.interactive.symbols) {
+            return;
+        }
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        let (id, revision) = (doc.id, doc.revision);
+        if self
+            .lsp
+            .symbols
+            .cache
+            .get(&id)
+            .is_some_and(|entry| entry.revision == revision)
+        {
+            return;
+        }
+        if self.request_lsp(Feature::Symbols, |_, caps| {
+            (caps.interactive.symbols).then_some(Request::Interactive(InteractiveRequest::Symbols))
+        }) {
+            self.lsp
+                .symbols
+                .cache
+                .retain(|other, entry| *other == id || !entry.symbols.is_empty());
+            self.lsp.symbols.source = Some((id, revision));
+            self.lsp.symbols.due = None;
+            self.lsp.symbols.cache.insert(
+                id,
+                Entry {
+                    revision,
+                    symbols: Vec::new(),
+                    blocks: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// 返回当前版本中可用的服务器符号。
+    pub(in crate::app) fn lsp_symbols(&self, doc: &Document) -> Option<&[Symbol]> {
+        if !doc.lsp_attached() {
+            return None;
+        }
+        let entry = self.lsp.symbols.cache.get(&doc.id)?;
+        (entry.revision == doc.revision && !entry.symbols.is_empty())
+            .then_some(entry.symbols.as_slice())
+    }
+
+    /// 接收与服务器及文档版本仍一致的符号，更新已打开的符号列表。
+    pub(super) fn accept_lsp_symbols(
+        &mut self,
+        id: DocumentId,
+        revision: u64,
+        encoding: PositionEncoding,
+        symbols: Vec<DocumentSymbol>,
+    ) {
+        let Some(rope) = self
+            .editor
+            .document(id)
+            .filter(|doc| doc.revision == revision && doc.lsp_attached())
+            .and_then(|doc| doc.text().rope())
+        else {
+            return;
+        };
+        let mut entry = Entry {
+            revision,
+            symbols: Vec::new(),
+            blocks: Vec::new(),
+        };
+        collect(&mut entry, rope, encoding, symbols, 0, None);
+        entry
+            .symbols
+            .sort_by_key(|symbol| (symbol.line, symbol.col));
+        entry
+            .blocks
+            .sort_by_key(|block| (block.start, std::cmp::Reverse(block.end)));
+        let mut max = 0;
+        for block in &mut entry.blocks {
+            max = max.max(block.end);
+            block.max_end = max;
+        }
+        self.lsp.symbols.cache.insert(id, entry);
+        if self.editor.active().is_some_and(|doc| doc.id == id) {
+            self.caches.sticky_cache = None;
+            self.outline_source_changed();
+            if self.overlays.picker.open && self.picker_lists_symbols() {
+                self.replace_lsp_symbols();
+            }
+            self.request_redraw();
+        }
+    }
+
+    /// 返回当前屏幕顶部各行的服务器符号范围，供现有粘滞行定位器使用。
+    pub(in crate::app) fn lsp_sticky(
+        &self,
+        doc: &Document,
+        rows: &[usize],
+        partial: bool,
+        max: usize,
+    ) -> Option<Vec<Scope>> {
+        self.lsp_symbols(doc)?;
+        let entry = self.lsp.symbols.cache.get(&doc.id)?;
+        let mut scopes = Vec::new();
+        for (depth, &probe) in rows.iter().take(max).enumerate() {
+            let boundary = entry
+                .blocks
+                .partition_point(|block| block.start < probe || (partial && block.start == probe));
+            let mut path: Vec<_> = entry.blocks[..boundary]
+                .iter()
+                .rev()
+                .take_while(|block| block.max_end >= probe)
+                .filter(|block| block.end >= probe)
+                .collect();
+            path.reverse();
+            path.dedup_by_key(|block| block.start);
+            if !path
+                .iter()
+                .zip(&scopes)
+                .all(|(block, scope): (_, &Scope)| block.start == scope.start)
+            {
+                break;
+            }
+            let Some(block) = path.get(depth) else { break };
+            let after = rows.partition_point(|line| *line <= block.end);
+            let last_row = (after < rows.len()).then(|| after.saturating_sub(1));
+            scopes.push(Scope {
+                start: block.start,
+                end: Some(block.end),
+                last_row,
+            });
+        }
+        Some(scopes)
+    }
+
+    /// 文档离开服务器后清除缓存和查询条件。
+    pub(super) fn forget_symbols(&mut self, id: DocumentId) {
+        self.lsp.symbols.cache.remove(&id);
+        if self.lsp.symbols.source.is_some_and(|source| source.0 == id) {
+            self.lsp.symbols.source = None;
+        }
+    }
+}
+
+/// 将层级符号转为公共大纲和列表使用的结构。
+///
+/// 服务器给出的位置可能已经过时：名称所在的行超出当前文本的符号连同下级一起略去。
+fn collect(
+    entry: &mut Entry,
+    rope: &Rope,
+    encoding: PositionEncoding,
+    items: Vec<DocumentSymbol>,
+    depth: usize,
+    parent: Option<&str>,
+) {
+    for item in items {
+        let line = item.selection.start.line;
+        // 行号超出文本时 `offset` 取文末，不能据此判断位置是否有效。
+        if line >= rope.len_lines() {
+            continue;
+        }
+        let Some(offset) = encoding.offset(rope, item.selection.start) else {
+            continue;
+        };
+        let kind = match item.kind {
+            2..=4 => SymbolKind::Module,
+            5 | 10 | 11 | 23 | 26 => SymbolKind::Type,
+            6 | 9 => SymbolKind::Method,
+            12 => SymbolKind::Function,
+            _ => SymbolKind::Variable,
+        };
+        let start = item.range.start.line;
+        let end = item.range.end.line.min(rope.len_lines().saturating_sub(1));
+        let end = end.saturating_sub(usize::from(item.range.end.character == 0));
+        if end > start && kind != SymbolKind::Variable {
+            entry.blocks.push(Block {
+                start,
+                end,
+                max_end: end,
+            });
+        }
+        entry.symbols.push(Symbol {
+            name: item.name.clone(),
+            kind,
+            line,
+            col: offset - rope.line_to_char(line),
+            container: parent.map(str::to_owned),
+            depth,
+            heading: 0,
+        });
+        collect(
+            entry,
+            rope,
+            encoding,
+            item.children,
+            depth + 1,
+            Some(&item.name),
+        );
+    }
+}
+
+/// 回归：位置超出当前文本的符号（服务器的结果已经过时）略去，其余照常收下，不因行号越界而
+/// 崩溃。
+#[cfg(test)]
+#[test]
+fn symbols_beyond_the_text_are_skipped() {
+    use winc_lsp::{Position, Range};
+    let at = |line| Range {
+        start: Position { line, character: 3 },
+        end: Position { line, character: 8 },
+    };
+    let symbol = |name: &str, line| DocumentSymbol {
+        name: name.to_owned(),
+        kind: 12,
+        range: at(line),
+        selection: at(line),
+        children: Vec::new(),
+    };
+    let rope = Rope::from_str(
+        "fn alpha() {}
+",
+    );
+    let mut entry = Entry {
+        revision: 0,
+        symbols: Vec::new(),
+        blocks: Vec::new(),
+    };
+    let items = vec![symbol("alpha", 0), symbol("stale", 39)];
+    collect(&mut entry, &rope, PositionEncoding::Utf16, items, 0, None);
+    let names: Vec<&str> = entry.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["alpha"]);
+}

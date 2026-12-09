@@ -1,9 +1,13 @@
-name: Release · Windows x64
+name: Release · Windows
 
 on:
   workflow_call:
     inputs:
       source-sha:
+        required: true
+        type: string
+      arch:
+        description: arm64 or x64
         required: true
         type: string
 
@@ -14,11 +18,19 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-2022
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
+    # and after a maintainer approves the run. No deployment is recorded.
+    environment:
+      name: release
+      deployment: false
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: 0
-      TARGET: x86_64-pc-windows-msvc
+      ARCH: ${{ inputs.arch }}
+      PLATFORM: windows-${{ inputs.arch }}
+      TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      WATCH_TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-unknown-linux-musl' || 'x86_64-unknown-linux-musl' }}
     defaults:
       run:
         shell: bash
@@ -26,6 +38,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+      - name: Validate architecture
+        run: '[[ "$ARCH" == arm64 || "$ARCH" == x64 ]]'
       - uses: ./.github/actions/build-setup
         with:
           target: ${{ env.TARGET }}
@@ -57,25 +71,33 @@ jobs:
             args+=(--thumbprint "$WINDOWS_CERTIFICATE_THUMBPRINT")
           fi
           node release/common/config.mjs "${args[@]}" --output "$RUNNER_TEMP/build-config.json"
+      # The packages do not carry the remote servers. The build records their sizes and SHA-256
+      # (WINC_REMOTE_SERVERS), and the app downloads the one an SSH host needs; the remote-servers
+      # and windows-servers jobs build them once, and the server-assets job publishes them.
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
         run: |
           cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
           cargo xtask icons "target/$TARGET/release/bundle/icons"
-      # The remote server runs on Linux hosts whatever system this package is for. It is static and
-      # has no C code, so the linker bundled with Rust builds every architecture on any runner.
-      - name: Compile remote server
-        run: cargo xtask server
       # The file watcher runs inside WSL distributions. It is static and has no C code, so the
       # linker bundled with Rust is enough to build it on Windows.
       - name: Compile WSL file watcher
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo build --release --locked --target x86_64-unknown-linux-musl -p winc-watch
+          rustup target add "$WATCH_TARGET"
+          cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
       - name: Fetch console host
         shell: pwsh
-        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release"
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
       - name: Install native packaging tools
         shell: pwsh
         run: |
@@ -95,8 +117,8 @@ jobs:
         env:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
         run: |
-          node release/common/sign-updates.mjs --platform windows-x64 --bundle "target/$TARGET/release/bundle"
-          cargo test --locked -p winc-app updates::tests::release_appcast_matches_packages -- --ignored
+          node release/common/sign-updates.mjs --platform "$PLATFORM" --bundle "target/$TARGET/release/bundle"
+          cargo test --locked --target "$TARGET" -p winc-app updates::tests::release_appcast_matches_packages -- --ignored
       - name: Verify Windows signatures
         shell: pwsh
         run: |
@@ -131,7 +153,7 @@ jobs:
         run: ./release/windows/verify.ps1 -Target $env:TARGET
       - name: Stage release assets
         run: |
-          node release/common/collect-assets.mjs --platform windows-x64 \
+          node release/common/collect-assets.mjs --platform "$PLATFORM" \
             --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
       # GitHub provides attestations for public repositories only, so private builds skip this.
       # The action records the workflow, commit, and run as SLSA provenance.
@@ -145,7 +167,7 @@ jobs:
             ${{ runner.temp }}/release-assets/*.zip
       - uses: actions/upload-artifact@v7
         with:
-          name: release-assets-windows-x64
+          name: release-assets-windows-${{ inputs.arch }}
           path: ${{ runner.temp }}/release-assets
           compression-level: 0
           if-no-files-found: error

@@ -1,6 +1,7 @@
 //! 「未提交的更改」中的查找：各段接成一份快照交给查找，选中的匹配交回它所在的那一段。
 
 use super::*;
+use winc_core::Lines;
 
 /// 查找用的快照：各段可查的一侧（右侧；右侧已删除时为左侧）依次接成的文字，段与段之间隔一个
 /// 换行，以及每段在其中的起点。
@@ -49,6 +50,25 @@ impl App {
         Some((doc.id, selection))
     }
 
+    /// 返回该段查找的一侧及文字在快照中的起点。
+    pub(crate) fn combined_search_start(&self, section: usize) -> Option<(usize, usize)> {
+        let tab = self.combined_tab()?;
+        let find = tab
+            .find
+            .as_ref()
+            .filter(|f| f.generation == tab.generation)?;
+        let doc = self.editor.document(tab.doc)?;
+        if self.bars.search.snapshot_side(doc) != Some(FIND_SIDE + tab.generation as usize) {
+            return None;
+        }
+        let i = find
+            .parts
+            .binary_search_by_key(&section, |part| part.0)
+            .ok()?;
+        let (_, side, start) = find.parts[i];
+        Some((side, start))
+    }
+
     /// 选中查找快照中 `start..end` 处的匹配：展开它所在的段和折叠的未更改内容，标为选区，看不见
     /// 时滚到视口上部三分之一处。
     pub(in crate::app) fn combined_reveal_match(&mut self, start: usize, end: usize) {
@@ -65,11 +85,7 @@ impl App {
             return;
         };
         tab.found = Some((start, end));
-        for section in &mut tab.sections {
-            if let Body::Ready(view) = &mut section.body {
-                view.read_selection = None;
-            }
-        }
+        tab.select_section(i);
         let section = &mut tab.sections[i];
         section.folded = false;
         let Body::Ready(view) = &mut section.body else {
@@ -77,23 +93,28 @@ impl App {
         };
         let range = (start - base, end - base);
         view.read_selection = Some(winc_editor::diff_view::ReadSelection { side, range });
-        let line = view
-            .side(side)
-            .text
-            .char_to_line(range.0.min(view.side(side).text.len_chars()));
+        let text = &view.side(side).text;
+        let (line, col) = text.pos_to_line_col(range.0);
         view.reveal_line(side, line);
-        let row = view.row_of(side, line) as f64;
+        let row = view.row_of_col(side, line, col) as f64;
         let map = view.unified_map();
         let local = if view.is_unified() {
             map.pos_of(side, row)
         } else {
             map.aligned_pos(side, row)
         };
-        let pos = self.combined_starts()[i] + self.combined_header_rows() + local;
+        let pos = self.combined_starts()[i] + self.combined_header_rows(i) + local;
         let scroll = self.combined_scroll();
-        let visible = f64::from(self.combined_parts().body.h / self.fonts.line_height);
-        if pos < scroll || pos + 1.0 > scroll + visible {
-            self.set_combined_scroll((pos - visible / 3.0).max(0.0));
+        let (body, lh) = (self.combined_parts().body, self.fonts.line_height);
+        let visible = f64::from(body.h / lh);
+        let search = self.layout.search;
+        let covered = if search.h > 0.0 {
+            f64::from((search.bottom() - body.y).max(0.0) / lh)
+        } else {
+            0.0
+        };
+        if pos < scroll + covered || pos + 1.0 > scroll + visible {
+            self.set_combined_scroll((pos - (visible / 3.0).max(covered)).max(0.0));
         }
         self.request_redraw();
     }
@@ -108,11 +129,18 @@ fn find_text(sections: &[Section], generation: u64) -> FindText {
             continue;
         };
         let side = if view.new.missing { LEFT } else { RIGHT };
+        if !parts.is_empty() {
+            let end = text.len_chars();
+            let separator = if text.get_char(end.saturating_sub(1)) == Some('\r') {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            text.insert(end, separator);
+        }
         parts.push((i, side, text.len_chars()));
         let end = text.len_chars();
         text.insert(end, &view.side(side).text.to_string());
-        let end = text.len_chars();
-        text.insert(end, "\n");
     }
     FindText {
         generation,

@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use winc_render::{Color, Frame, Rect};
+use cpui_render::{Color, Frame, Rect};
 
 use winc_config::ThemeChoice;
 
@@ -45,6 +45,8 @@ pub struct Layout {
     pub tree: Rect,
     /// 文件视图底部的大纲：标题行连同展开时的符号列表；不在文件视图时为空。
     pub outline: Rect,
+    /// 文件树上方的过滤框；关着时为空。
+    pub tree_filter: Rect,
     /// 侧栏和编辑区之间可拖动的分隔条。
     pub splitter: Rect,
     /// 侧栏开关按钮：固定在红绿灯右侧，侧栏展开、收起时都不动。
@@ -62,9 +64,12 @@ pub struct Layout {
     /// 标签栏右端「在浏览器中打开」按钮（仅当前文件是网页时有）；没有时为空矩形，由
     /// `App::relayout` 放置。
     pub browser: Rect,
+    /// 标签栏右端「运行当前文件」按钮（仅当前文件能在终端中运行时有）；没有时为空矩形，由
+    /// `App::relayout` 放置。
+    pub run_file: Rect,
     /// 终端或日志标签在标签栏右端的「移至面板」按钮；当前标签不是两者时为空矩形。
     pub terminal_return: Rect,
-    /// 分栏预览时编辑区右半部分的预览区域（编辑区、文本区不含该区域）；不分栏时为空矩形。
+    /// 分栏模式下的预览区域，与源代码所在的编辑区分开。不分栏时为空矩形。
     pub split: Rect,
     /// 分栏预览时左右两半之间可拖动的范围，比分隔线两侧各宽出数个逻辑像素；不分栏时为空矩形。
     pub split_divider: Rect,
@@ -76,6 +81,8 @@ pub struct Layout {
     pub text: Rect,
     /// 编辑区右侧的缩略图；没有显示时宽度为 0。
     pub minimap: Rect,
+    /// 缩略图中一行的高度（逻辑像素）：[`MINIMAP_ROW`] 向下取整到整物理像素，至少两个物理像素。
+    pub minimap_row_height: f32,
     /// 悬浮在编辑区右上角的查找条，展开替换时为两行高；关闭时尺寸为 0。
     pub search: Rect,
     /// 快速打开面板（⌘P）：输入框加结果列表；关闭时尺寸为 0。
@@ -89,6 +96,10 @@ pub struct Layout {
     pub terminal: Rect,
     /// 编辑区和终端面板之间的间距：面板在下方时上下拖动调整高度，在右侧时左右拖动调整宽度。
     pub terminal_divider: Rect,
+    /// 默认位置另一侧的终端面板卡片，关闭时尺寸为 0。
+    pub other_terminal: Rect,
+    /// 编辑区和另一侧终端面板之间的间距，拖动时调整该面板尺寸。
+    pub other_terminal_divider: Rect,
     /// 编辑区一栏（顶栏那一行连同下面的编辑区），终端面板最大化时铺满这一栏；面板关闭时尺寸
     /// 为 0。
     pub column: Rect,
@@ -197,10 +208,10 @@ impl Layout {
         };
 
         let picker = if picker_rows > 0 {
-            // 面板宽度以编辑区为基准，左右合计留出 48 像素（与查找条相同）；窄窗口下随编辑区收窄。
-            let w = PICKER_WIDTH.min(editor.w - 48.0).max(0.0);
+            // 面板在窗口中居中，不随侧栏、终端移动；左右合计至少留出 48 像素，窄窗口下随之收窄。
+            let w = PICKER_WIDTH.min(window.w - 48.0).max(0.0);
             let h = BAR_HEIGHT + picker_rows as f32 * PICKER_ROW + 2.0 * PICKER_PAD;
-            let x = (editor.x + (editor.w - w) / 2.0).round();
+            let x = (window.x + (window.w - w) / 2.0).round();
             Rect::new(x, editor.y + 8.0, w, h)
         } else {
             Rect::default()
@@ -212,6 +223,7 @@ impl Layout {
             sidebar_header,
             tree,
             outline: Rect::default(),
+            tree_filter: Rect::default(),
             splitter,
             sidebar_button,
             top_bar,
@@ -219,6 +231,7 @@ impl Layout {
             tabs,
             preview: Rect::default(),
             browser: Rect::default(),
+            run_file: Rect::default(),
             terminal_return: Rect::default(),
             split: Rect::default(),
             split_divider: Rect::default(),
@@ -226,15 +239,23 @@ impl Layout {
             gutter,
             text,
             minimap: Rect::default(),
+            minimap_row_height: MINIMAP_ROW,
             search,
             picker,
             status,
             terminal: Rect::default(),
             terminal_divider: Rect::default(),
+            other_terminal: Rect::default(),
+            other_terminal_divider: Rect::default(),
             column: Rect::default(),
             git_panel: Rect::default(),
             git_divider: Rect::default(),
         }
+    }
+
+    /// 返回缩略图容纳的显示行数，包含底部部分可见的一行。
+    pub fn minimap_visible_rows(&self) -> usize {
+        (self.minimap.h / self.minimap_row_height).ceil() as usize
     }
 }
 
@@ -353,7 +374,7 @@ pub fn scrollbar_thumb(track: Rect, scroll: f32, content: f32) -> Option<Rect> {
 /// 也不超出滚动条的可点击区域（[`SCROLLBAR_HIT`]）。
 pub const GIT_LANE: (f32, f32) = (11.0, 3.0);
 
-/// 概览标尺中查找结果、选中文字出现位置与书签一列标记的参数（离轨道右边的距离，宽度），
+/// 概览标尺中诊断、查找结果、选中文字出现位置与书签一列标记的参数（离轨道右边的距离，宽度），
 /// 逻辑像素。
 ///
 /// 宽度与 [`GIT_LANE`] 相同，居中于滑块所在的一列；该列绘制为圆头，
@@ -388,6 +409,11 @@ impl Ruler {
         }
     }
 
+    /// 轨道上 1 逻辑像素对应的显示行数，向上取整，至少为 1。
+    pub fn rows_per_pixel(&self) -> usize {
+        (self.total as f32 / self.height.max(1.0)).ceil().max(1.0) as usize
+    }
+
     /// 第 `row` 个显示行的上沿在轨道上的位置。
     fn y(&self, row: usize) -> f32 {
         self.top + row as f32 / self.total as f32 * self.height
@@ -410,7 +436,7 @@ impl Ruler {
         rows: std::ops::Range<usize>,
         color: Color,
     ) {
-        frame.rect_clipped(self.rect(lane, rows), color, 0.0, self.clip);
+        frame.rect_clipped(self.rect(lane, rows), 0.0, color, self.clip);
     }
 
     /// 在第 `row` 个显示行的中间绘制横跨两列标记、高 2 逻辑像素的细线，标出光标所在行。
@@ -421,7 +447,7 @@ impl Ruler {
             self.right - MARK_LANE.0 + MARK_LANE.1,
         );
         let rect = Rect::new(left, (y - 1.0).round(), right - left, 2.0);
-        frame.rect_clipped(rect, color, 1.0, self.clip);
+        frame.rect_clipped(rect, 1.0, color, self.clip);
     }
 
     /// 在 `lane` 上为每个显示行绘制 [`RULER_MIN`] 高的标记；间隔不到 1 逻辑像素的相邻标记
@@ -438,7 +464,7 @@ impl Ruler {
         let mut run: Option<(f32, f32)> = None;
         let flush = |frame: &mut Frame<'_>, (y0, y1): (f32, f32)| {
             let rect = Rect::new(self.right - lane.0, y0.round(), lane.1, (y1 - y0).round());
-            frame.rect_clipped(rect, color, lane.1 / 2.0, self.clip);
+            frame.rect_clipped(rect, lane.1 / 2.0, color, self.clip);
         };
         for row in rows {
             let y = self.y(row);
@@ -486,6 +512,10 @@ pub enum Scrollbar {
     TreeHorizontal,
     /// 全局搜索结果列表的竖直滚动条。
     Panel,
+    /// 快速打开面板、位置浮窗等选择面板的结果列表的竖直滚动条。
+    Picker,
+    /// 「在文件中查找」对话框或底部「搜索」标签中结果列表的竖直滚动条。
+    SearchResults,
     /// 提交视图改动列表的竖直滚动条。
     Commit,
     /// 文件视图底部大纲符号列表的竖直滚动条。
@@ -514,6 +544,8 @@ pub enum Scrollbar {
     TableHorizontal,
     /// 设置页（含快捷键列表）的竖直滚动条。
     Settings,
+    /// 设置浮层的分类列表滚动条。
+    SettingsNav,
 }
 
 /// 返回缩略图最上方显示的行：`total` 行超出 `shown` 行时，随滚动位置 `scroll`（最大为 `max`）

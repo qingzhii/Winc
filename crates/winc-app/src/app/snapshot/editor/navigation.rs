@@ -1,5 +1,5 @@
-//! 导航与键位的测试：命令面板（⇧⌘P）、转到定义（F12）、查找引用（⇧F12）、转到符号、后退与前进、
-//! 快捷键、编辑命令，以及粘滞滚动。
+//! 导航与键位的测试：命令面板（⇧⌘P）、转到定义（F12）、查找引用（⇧F12）、转到符号（⌘F12、⇧⌘O）、
+//! 后退与前进、快捷键、编辑命令，以及粘滞滚动。
 
 use super::*;
 use crate::app::editor::definition::PlacesKind;
@@ -135,6 +135,40 @@ fn go_to_definition_tries_this_file_then_the_project() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 后接代码块的 C 宏调用跳到头文件中的 `#define`；从定义查找用法时列出各处调用。
+#[test]
+fn c_macro_calls_jump_to_the_header_and_remain_in_references() {
+    let dir = sample_folder("c-macro-navigation");
+    let file = dir.join("main.c");
+    let main = "#include \"loop.h\"\n\nint sum_indexes(void) {\n    int sum = 0;\n\
+                    each_index(i, 3) {\n        sum += i;\n    }\n\
+                    each_index(i, 2) {\n        sum += i;\n    }\n    return sum;\n}\n";
+    std::fs::write(&file, main).unwrap();
+    std::fs::write(
+        dir.join("loop.h"),
+        "#define each_index(i, n) for (int i = 0; i < (n); ++i)\n",
+    )
+    .unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&file);
+
+    caret_on(&mut app, "each_index", 0);
+    app.go_to_definition();
+    assert_eq!(active_name(&app), "loop.h");
+    assert_eq!(selected_text(&app), "each_index");
+
+    app.go_to_definition();
+    let places = app.overlays.picker.places.as_ref().unwrap();
+    assert_eq!(places.kind, PlacesKind::Usages);
+    let listed: Vec<_> = places
+        .items
+        .iter()
+        .map(|p| (p.relative.as_str(), p.line))
+        .collect();
+    assert_eq!(listed, [("main.c", 4), ("main.c", 7)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 转到定义和查找用法一并搜索附加的目录，其中的文件和快速打开一样以目录名开头。
 #[test]
 fn definitions_and_usages_reach_added_folders() {
@@ -179,35 +213,6 @@ fn definitions_and_usages_reach_added_folders() {
     );
     let _ = std::fs::remove_dir_all(&main);
     let _ = std::fs::remove_dir_all(&vendor);
-}
-
-/// 回归：光标在 `struct Item0` 上列出用法时，其他文件中各自定义的同名 `struct Item0` 被当成
-/// 用法；注释、字符串和文档中的同名文字也被列出；局部变量在整个项目中查找。
-/// 终端在右侧时，定义的浮窗仍在名字下方，不挪到编辑区正中，也不伸到终端上。
-#[cfg(unix)]
-#[test]
-fn the_places_popup_stays_by_the_name_with_the_terminal_right() {
-    let dir = navigation_folder("places-terminal-right");
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("main.py"));
-    crate::app::snapshot::terminal::show_terminal(&mut app, "$ ");
-    app.config.terminal_right = Some(true);
-    app.focus = Focus::Editor;
-    app.relayout();
-
-    caret_on(&mut app, "load", 0);
-    app.go_to_definition();
-    assert!(app.overlays.picker.places.is_some());
-    paint(&mut app);
-    let anchor = app.overlays.picker.places.as_ref().unwrap().anchor;
-    let (x, _) = app.anchor_point(anchor).unwrap();
-    let (picker, editor) = (app.layout.picker, app.layout.editor);
-    let right = editor.right() - crate::theme::SCROLLBAR_HIT - 8.0;
-    let near = (x - 12.0).min(right - picker.w).max(editor.x + 8.0).round();
-    assert_eq!(picker.x, near);
-    assert!(picker.right() <= editor.right());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 项目里找不到定义时到被忽略的依赖目录（`node_modules`）里找，很快找到时不提示正在查找；那里也
@@ -351,14 +356,17 @@ fn command_palette_runs_commands_and_remembers_them() {
     assert_eq!(palette()[app.overlays.picker.hits[0]].title(), "撤销");
     app.overlays.picker.input.set_text(">");
     app.picker_refresh();
-    // 模块关闭时（Git）其命令不列出；开发构建没有要安装的 `winc` 命令，同样不列出；Markdown 的
-    // Markdown 的写作命令只在编辑 Markdown 时列出。
+    // 模块关闭时（Git）其命令不列出；开发构建没有要安装的 `winc` 命令，同样不列出。
+    // Markdown 的写作命令只在编辑 Markdown 时列出，预览显示方式只在能预览的文件中列出。
     let installable = |a: &&crate::keymap::Action| {
         use crate::keymap::Action::{
-            InstallShellCommand, MoveToSplitDown, MoveToSplitRight, NextPane, PreviousPane,
-            SendHttpRequest, UninstallShellCommand, Unsplit,
+            DiffCopyToLeft, DiffCopyToRight, InstallShellCommand, LatexFocusMode, MoveToSplitDown,
+            MoveToSplitRight, NextPane, PreviousPane, SendHttpRequest, ShowPreviewOnly,
+            ShowPreviewSource, ShowPreviewSplit, ToggleAlwaysOnTop, ToggleExpandedPane,
+            UninstallShellCommand, Unsplit,
         };
-        // 窗格的命令只在拆分过、或有不止一个标签时列出；发送请求只在 `.http` 文件中列出。
+        // 窗格、HTTP 请求、LaTeX 专注模式和复制改动的命令按当前标签和界面状态显示；测试中没有
+        // 系统窗口，不能置顶。
         !a.markdown_only()
             && !matches!(
                 a,
@@ -367,9 +375,17 @@ fn command_palette_runs_commands_and_remembers_them() {
                     | Unsplit
                     | NextPane
                     | PreviousPane
+                    | ToggleExpandedPane
                     | MoveToSplitRight
                     | MoveToSplitDown
                     | SendHttpRequest
+                    | LatexFocusMode
+                    | ShowPreviewSource
+                    | ShowPreviewSplit
+                    | ShowPreviewOnly
+                    | DiffCopyToLeft
+                    | DiffCopyToRight
+                    | ToggleAlwaysOnTop
             )
     };
     let always = (palette().iter())
@@ -489,73 +505,6 @@ fn back_and_forward_retrace_jumps() {
     app.navigate(true);
     assert_eq!(where_am_i(&app).0, "main.py");
     assert!(!app.jumps.navigation.can_go(true));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn back_and_forward_visit_log_and_diff_tabs() {
-    use winc_editor::diff_view::{DiffSide, DiffView};
-
-    let dir = navigation_folder("tab-history");
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("main.py"));
-    app.track_navigation();
-    app.open_path(&dir.join("lib/util.py"));
-    app.track_navigation();
-    let file = app.editor.active().unwrap().id;
-
-    app.editor.show_log("Git Log");
-    app.track_navigation();
-    let log = app.editor.active().unwrap().id;
-
-    let language = winc_syntax::detect("diff.txt");
-    let view = DiffView::new(
-        DiffSide::new("old", "old\n", None, language),
-        DiffSide::new("new", "new\n", None, language),
-    );
-    app.editor.show_diff("diff.txt", view);
-    app.track_navigation();
-    let diff = app.editor.active().unwrap().id;
-
-    // 鼠标侧键后退：差异标签 → 日志标签 → 之前的文件标签。
-    app.on_mouse_down(MouseButton::Back);
-    assert_eq!(app.editor.active().unwrap().id, log);
-    app.on_mouse_down(MouseButton::Back);
-    assert_eq!(app.editor.active().unwrap().id, file);
-    // 前进按原路返回：文件标签 → 日志标签 → 差异标签。
-    app.on_mouse_down(MouseButton::Forward);
-    assert_eq!(app.editor.active().unwrap().id, log);
-    app.on_mouse_down(MouseButton::Forward);
-    assert_eq!(app.editor.active().unwrap().id, diff);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn back_keeps_the_caret_line_of_a_previewed_file() {
-    let dir = navigation_folder("preview-history");
-    let notes: String = (0..400).map(|i| format!("Line {i}.\n\n")).collect();
-    std::fs::write(dir.join("notes.md"), notes).unwrap();
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("notes.md"));
-    app.goto_line("301");
-    app.track_navigation();
-    app.set_preview_mode(winc_editor::PreviewMode::Preview);
-    app.track_navigation();
-    app.open_path(&dir.join("main.py"));
-    app.track_navigation();
-
-    let notes = app
-        .editor
-        .documents
-        .iter()
-        .position(|d| d.name() == "notes.md")
-        .unwrap();
-    app.close_tab(notes);
-    app.track_navigation();
-    app.navigate_history(false);
-    assert_eq!(where_am_i(&app), ("notes.md".to_owned(), 300));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -682,13 +631,7 @@ fn shortcuts_come_from_the_keymap() {
     // 两段组合键：按下第一段后在状态栏提示等待第二段，`⌘K ⌘S` 打开设置中的「快捷键」页。
     assert!(press(&mut app, &["cmd"], Char('k')));
     assert!(app.pending_chord.is_some());
-    assert!(
-        app.status
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("请按第二个键")
-    );
+    assert!(app.chord_hint().unwrap().contains("请按第二个键"));
     assert!(press(&mut app, &["cmd"], Char('s')));
     assert!(app.pending_chord.is_none());
     assert!(app.settings.open);
@@ -752,66 +695,44 @@ fn shortcuts_come_from_the_keymap() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 两段组合键的第一段按下后，焦点不变的点击不影响等待；点击移走焦点后等待作废，提示撤下，
+/// 后续按键按原来的含义处理。
 #[test]
-fn editing_commands_from_keys_and_the_palette() {
+fn a_pending_chord_ends_when_focus_moves() {
     crate::app::snapshot::use_vscode_keys();
-    use crate::keymap::KeyCode::{Char, Right};
+    use crate::keymap::KeyCode::{self, Char};
 
-    let dir = navigation_folder("edit-commands");
+    let dir = navigation_folder("chord-focus");
     let mut app = app_with(&dir, false);
     app.open_path(&dir.join("main.py"));
-    let text = |app: &App| {
-        app.editor
-            .active()
-            .unwrap()
-            .text_range(0, usize::MAX)
-            .unwrap()
-    };
-    let selected = |app: &App| {
-        let doc = app.editor.active().unwrap();
-        doc.text_range(doc.selection.from(), doc.selection.to())
-            .unwrap()
-    };
+    app.show_files();
+    app.focus = Focus::Editor;
+    paint(&mut app);
 
-    // 光标在 `helper(total)` 的 `total` 上：扩大选区先得到该词；括号内的内容恰好是同一范围，
-    // 因此下一层连同括号一起选中；再往外是整行。
-    let at = text(&app).find("total)").unwrap();
-    app.select(at + 1, at + 1);
-    let grow = |app: &mut App| {
-        if cfg!(target_os = "macos") {
-            press(app, &["ctrl", "shift", "cmd"], Right)
-        } else {
-            press(app, &["shift", "alt"], Right)
-        }
-    };
-    assert!(grow(&mut app));
-    assert_eq!(selected(&app), "total");
-    grow(&mut app);
-    assert_eq!(selected(&app), "(total)");
-    grow(&mut app);
-    assert_eq!(selected(&app), "return helper(total)");
-    let shrink = |app: &mut App| {
-        if cfg!(target_os = "macos") {
-            press(app, &["ctrl", "shift", "cmd"], crate::keymap::KeyCode::Left)
-        } else {
-            press(app, &["shift", "alt"], crate::keymap::KeyCode::Left)
-        }
-    };
-    shrink(&mut app);
-    shrink(&mut app);
-    assert_eq!(selected(&app), "total");
+    let editor = app.layout.editor;
+    press(&mut app, &["cmd"], Char('k'));
+    super::click(&mut app, (editor.x + editor.w / 2.0, editor.y + 40.0));
+    paint(&mut app);
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.pending_chord.is_some());
+    press(&mut app, &[], KeyCode::Escape);
 
-    // 转换大小写只能通过命令面板触发，没有快捷键。
-    app.run_action(crate::keymap::Action::TransformToUppercase);
-    assert!(text(&app).contains("helper(TOTAL)"));
-    // ⌘K ⌘X 删除行尾空白；一次撤销即可还原。
-    app.run(Command::LineEnd { extend: false });
-    app.run(Command::Insert("   ".into()));
-    assert!(press(&mut app, &["cmd"], Char('k')));
-    assert!(press(&mut app, &["cmd"], Char('x')));
-    assert!(text(&app).contains("helper(TOTAL)\n"));
-    app.run(Command::Undo);
-    assert!(text(&app).contains("helper(TOTAL)   \n"));
+    // 点文件树最后一行下面的空白处：焦点移到文件树，不打开文件。
+    press(&mut app, &["cmd"], Char('k'));
+    let rows = app.editor.workspace.as_ref().unwrap().rows().len();
+    let (x, y) = super::tree_row_center(&app, rows);
+    assert!(y < app.layout.tree.bottom());
+    super::click(&mut app, (x, y));
+    paint(&mut app);
+    assert_eq!(app.focus, Focus::Tree);
+    assert!(app.pending_chord.is_none());
+    assert_eq!(app.chord_hint(), None);
+
+    // 焦点由命令移走、尚未重新布局时，下一次按键同样不作为第二段。
+    press(&mut app, &["cmd"], Char('k'));
+    app.focus = Focus::Editor;
+    assert!(!press(&mut app, &[], Char('x')));
+    assert!(app.pending_chord.is_none());
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -828,336 +749,6 @@ pub(super) fn sticky_file(dir: &Path) -> PathBuf {
     let path = dir.join("store.py");
     std::fs::write(&path, text).unwrap();
     path
-}
-
-#[test]
-fn sticky_scroll_pins_the_enclosing_blocks() {
-    let dir = navigation_folder("sticky-scroll");
-    let mut app = app_with(&dir, false);
-    app.open_path(&sticky_file(&dir));
-    paint(&mut app);
-    // 首行位于顶部：没有需要固定的行。
-    assert!(app.hits.sticky.is_empty());
-
-    // `class` 所在行向上滚出一部分（0.25 到 0.75 行）：立即固定在顶部，而不是等整行滚出后再跳回；
-    // `def` 行同时固定在第二个位置。
-    let lh = app.fonts.line_height;
-    for scroll in [2.25, 2.5, 2.75] {
-        app.editor.active_mut().unwrap().scroll_line = scroll;
-        paint(&mut app);
-        let pinned: Vec<_> = app.hits.sticky.iter().map(|r| (r.line, r.y)).collect();
-        assert_eq!(pinned, [(2, 0.0), (3, lh)], "滚到 {scroll}");
-    }
-    // 整行对齐时 `class` 自己就位于顶部，无需固定。
-    app.editor.active_mut().unwrap().scroll_line = 2.0;
-    paint(&mut app);
-    assert!(app.hits.sticky.is_empty());
-
-    // 滚动到方法中间：固定 `class` 和 `def` 两行，各占一个行高。
-    app.editor.active_mut().unwrap().scroll_line = 20.0;
-    paint(&mut app);
-    let pinned: Vec<_> = app.hits.sticky.iter().map(|r| (r.line, r.depth)).collect();
-    assert_eq!(pinned, [(2, 0), (3, 1)]);
-    assert_eq!(app.hits.sticky[1].y, app.fonts.line_height);
-
-    // 方法的最后一行滚到固定的 `def` 行下方时，`def` 上移半个行高，`class` 不动；
-    // 滚过整个方法后只剩 `class`。
-    app.editor.active_mut().unwrap().scroll_line = 62.5;
-    paint(&mut app);
-    assert_eq!(app.hits.sticky[0].y, 0.0);
-    assert_eq!(app.hits.sticky[1].y, app.fonts.line_height / 2.0);
-    app.editor.active_mut().unwrap().scroll_line = 64.0;
-    paint(&mut app);
-    let pinned: Vec<_> = app.hits.sticky.iter().map(|r| r.line).collect();
-    assert_eq!(pinned, [2]);
-
-    // 悬停在固定的 `def` 上；点击后光标跳到该行，并滚动到该行恰好位于 `class` 下方。
-    app.editor.active_mut().unwrap().scroll_line = 20.0;
-    paint(&mut app);
-    let t = app.layout.text;
-    let (x, y) = (t.x + 60.0, t.y + app.fonts.line_height * 1.5);
-    app.on_mouse_move(x, y);
-    assert_eq!(app.pointer.hover, Hover::Sticky(1));
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.text().line_of(doc.selection.head), 3);
-    assert_eq!(doc.scroll_line, 2.0);
-
-    // 光标上移到被固定行覆盖的区域时，多滚动一行，避免光标藏在固定行下方。
-    app.editor.active_mut().unwrap().scroll_line = 30.0;
-    let pos = app.editor.active().unwrap().text().line_start(31);
-    app.select(pos, pos);
-    app.ensure_caret_visible();
-    assert_eq!(app.editor.active().unwrap().scroll_line, 29.0);
-
-    // 关闭「粘滞滚动」后不再固定任何行。
-    app.run_action(crate::keymap::Action::ToggleStickyScroll);
-    assert_eq!(app.config.sticky_scroll, Some(false));
-    paint(&mut app);
-    assert!(app.hits.sticky.is_empty());
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn sticky_scroll_ignores_lines_inside_strings() {
-    let dir = navigation_folder("sticky-strings");
-    let mut text = String::from("def query():\n    sql = \"\"\"\nSELECT *\nFROM t\n\"\"\"\n");
-    for i in 0..60 {
-        text.push_str(&format!("    x{i} = {i}\n"));
-    }
-    let path = dir.join("q.py");
-    std::fs::write(&path, text).unwrap();
-    let mut app = app_with(&dir, false);
-    app.open_path(&path);
-    app.editor.active_mut().unwrap().scroll_line = 20.0;
-    paint(&mut app);
-    // 字符串内顶格的 SQL 不是代码块的开头：固定的是 `def`。
-    let pinned: Vec<_> = app.hits.sticky.iter().map(|r| r.line).collect();
-    assert_eq!(pinned, [0]);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 以每次 1/8 行（`STEP`）的步长从头滚到尾，检查固定在顶部的行不发生跳变。
-///
-/// 对每一行计算露出的位置（像素，相对编辑区顶部）：被固定时取固定位置，否则取原本的位置；若被绘制在
-/// 其上方的行覆盖（对被固定的行是外层固定行，否则是全部固定行），视作紧贴在这些行的下方。相邻两帧
-/// 之间，该位置只能向上移动，且移动量不超过文字滚动的距离。`name` 用于在断言失败信息中标识文件。
-fn assert_sticky_scrolls_smoothly(app: &mut App, name: &str) {
-    const STEP: f64 = 0.125;
-    let lh = app.fonts.line_height;
-    let shown = |app: &App, line: usize, pinned: &[StickyRow]| {
-        let bottom = |depth: usize| {
-            pinned
-                .iter()
-                .filter(|r| r.depth < depth)
-                .map(|r| r.y + lh)
-                .fold(0.0, f32::max)
-        };
-        let (y, cover) = match pinned.iter().find(|r| r.line == line) {
-            Some(r) => (r.y, bottom(r.depth)),
-            None => {
-                let doc = app.editor.active().unwrap();
-                (
-                    (doc.row_of(line) as f64 - doc.scroll_line) as f32 * lh,
-                    bottom(usize::MAX),
-                )
-            }
-        };
-        y.max(cover - lh)
-    };
-
-    let max = app.max_scroll_line();
-    let mut scroll = 0.0;
-    app.editor.active_mut().unwrap().scroll_line = scroll;
-    let mut before = app.sticky_rows();
-    let mut pinned_frames = 0;
-    while scroll + STEP <= max {
-        let next = scroll + STEP;
-        app.editor.active_mut().unwrap().scroll_line = next;
-        let after = app.sticky_rows();
-        pinned_frames += usize::from(!after.is_empty());
-
-        let mut lines: Vec<usize> = before.iter().chain(&after).map(|r| r.line).collect();
-        lines.sort_unstable();
-        lines.dedup();
-        for line in lines {
-            app.editor.active_mut().unwrap().scroll_line = scroll;
-            let y0 = shown(app, line, &before);
-            app.editor.active_mut().unwrap().scroll_line = next;
-            let y1 = shown(app, line, &after);
-            assert!(
-                y1 <= y0 + 0.01 && y0 - y1 <= STEP as f32 * lh + 0.01,
-                "{name}：滚到 {next} 时第 {} 行从 {y0} 转到 {y1}（{before:?} → {after:?}）",
-                line + 1
-            );
-        }
-        before = after;
-        scroll = next;
-    }
-    assert!(pinned_frames > 0, "{name}：一直没有钉住的行");
-}
-
-#[test]
-fn sticky_scroll_never_jumps_while_scrolling() {
-    let dir = navigation_folder("sticky-smooth");
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // 取本仓库中的两个文件作样本：嵌套很深的 Rust 源文件，以及标题很多的 Markdown 样本
-    // （scopes 的测试同样使用该文件）。
-    std::fs::copy(
-        repo.join("crates/winc-app/src/view/editor.rs"),
-        dir.join("editor.rs"),
-    )
-    .unwrap();
-    std::fs::copy(
-        repo.join("crates/winc-editor/src/editing/scopes/sections.md"),
-        dir.join("sections.md"),
-    )
-    .unwrap();
-    let mut docker = String::from("FROM golang:1.22 AS build\nWORKDIR /src\n");
-    for i in 0..12 {
-        docker.push_str(&format!(
-            "RUN --mount=type=cache,id=mod{i},target=/go/pkg/mod \\\n    go build ./cmd/{i}\n\nCOPY backend/{i} ./{i}\n"
-        ));
-    }
-    std::fs::write(dir.join("Dockerfile"), docker).unwrap();
-    let python = sticky_file(&dir);
-
-    for file in [
-        python.clone(),
-        dir.join("Dockerfile"),
-        dir.join("editor.rs"),
-        dir.join("sections.md"),
-    ] {
-        let mut app = app_with(&dir, false);
-        app.open_path(&file);
-        assert_sticky_scrolls_smoothly(&mut app, &file.display().to_string());
-    }
-
-    // 存在折叠块时同样不发生跳变。
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("editor.rs"));
-    app.run_action(crate::keymap::Action::FoldLevel3);
-    assert!(!app.editor.active().unwrap().folds().is_empty());
-    assert_sticky_scrolls_smoothly(&mut app, "editor.rs（折叠第三层）");
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn places_popup_hangs_next_to_the_name() {
-    let dir = navigation_folder("places-popup");
-    // 在 `main.py` 末尾追加 200 个空行，再在最后放一处 `load()`：滚动到底后该调用位于编辑区最下方。
-    let mut main = std::fs::read_to_string(dir.join("main.py")).unwrap();
-    main.push_str(&"\n".repeat(200));
-    main.push_str("load()\n");
-    std::fs::write(dir.join("main.py"), main).unwrap();
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("main.py"));
-    paint(&mut app);
-
-    // 名字位于上方：浮窗在该行下方，左边缘比名字靠左 12 逻辑像素。
-    caret_on(&mut app, "load", 0);
-    app.go_to_definition();
-    paint(&mut app);
-    assert!(app.overlays.picker.places.is_some());
-    let line_h = app.fonts.line_height;
-    let doc = app.editor.active().unwrap();
-    let (line, _) = doc.text().pos_to_line_col(doc.selection.head);
-    let top = app.layout.text.y + (line as f64 - doc.scroll_line) as f32 * line_h;
-    let card = app.layout.picker;
-    assert_eq!(card.y, (top + line_h + 4.0).round());
-    let name_x = app.layout.text.x + TEXT_PAD - doc.scroll_x;
-    assert_eq!(card.x, (name_x - 12.0).round());
-
-    // 鼠标悬停在浮窗的第二行上：这一行有悬停效果；移到浮窗外面即消失，也不会穿透到下方。
-    let row =
-        crate::app::workspace::picker::picker_parts(&app, card).row(1, app.overlays.picker.scroll);
-    app.on_mouse_move(row.x + 100.0, row.y + row.h / 2.0);
-    assert_eq!(app.pointer.hover, Hover::PickerRow(1));
-    app.on_mouse_move(card.x + 100.0, card.y + 4.0);
-    assert_eq!(app.pointer.hover, Hover::None);
-    app.close_picker();
-
-    // 名字位于编辑区底部：下方空间不足，浮窗改放在上方，底边与该行相距 4 逻辑像素。
-    caret_on(&mut app, "load", 1);
-    paint(&mut app);
-    app.go_to_definition();
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    let (line, _) = doc.text().pos_to_line_col(doc.selection.head);
-    let top = app.layout.text.y + (line as f64 - doc.scroll_line) as f32 * line_h;
-    assert!(
-        top + line_h > app.layout.editor.bottom() - 200.0,
-        "名字应在编辑区下部"
-    );
-    let card = app.layout.picker;
-    assert_eq!(card.bottom(), top - 4.0);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn places_popup_scrolls_by_whole_rows() {
-    let dir = navigation_folder("places-scroll");
-    let uses: String = (0..30).map(|i| format!("v{i} = helper({i})\n")).collect();
-    std::fs::write(
-        dir.join("many.py"),
-        format!("from lib.util import helper\n{uses}"),
-    )
-    .unwrap();
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("lib/util.py"));
-    app.select(5, 5);
-    app.go_to_definition();
-    paint(&mut app);
-    let card = app.layout.picker;
-    app.on_mouse_move(card.x + 100.0, card.y + card.h / 2.0);
-
-    // 触控板的小幅滑动（每次 5 逻辑像素，即 2 倍屏上的 10 个物理像素）：累计不足一行时不滚动，
-    // 累计满一行时恰好滚动一行。
-    let wheel = |app: &mut App, dy: f64| {
-        app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, dy)));
-    };
-    for _ in 0..4 {
-        wheel(&mut app, -10.0);
-    }
-    assert_eq!(app.overlays.picker.scroll, 0.0);
-    wheel(&mut app, -10.0);
-    assert_eq!(app.overlays.picker.scroll, PICKER_ROW);
-
-    // 滚动到底部：滚动量始终是整行，最后一行完整可见。
-    for _ in 0..100 {
-        wheel(&mut app, -37.0);
-        assert_eq!(app.overlays.picker.scroll % PICKER_ROW, 0.0);
-    }
-    let span = crate::app::workspace::picker::picker_span(&app);
-    let rows = app.overlays.picker.hits.len() as f32;
-    assert_eq!(app.overlays.picker.scroll + span, rows * PICKER_ROW);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn hints_hang_on_the_name_and_go_away() {
-    let dir = navigation_folder("name-hint");
-    let mut app = app_with(&dir, false);
-    app.open_path(&dir.join("main.py"));
-
-    // 没有其他用法：提示显示在名字旁边并对齐名字的开头，不写入状态栏。
-    caret_on(&mut app, "run", 0);
-    app.go_to_definition();
-    let hint = app.jumps.name_hint.as_ref().unwrap();
-    assert_eq!(hint.text, "未找到「run」的其他用法");
-    let doc = app.editor.active().unwrap();
-    assert_eq!(
-        doc.text().pos_to_line_col(hint.anchor),
-        (2, 4),
-        "挂在 `run` 的开头"
-    );
-    assert_eq!(app.status.message, None);
-    paint(&mut app);
-
-    // 点击、滚动时消失（测试中没有动画，直接清除）。
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(app.jumps.name_hint.is_none());
-    caret_on(&mut app, "run", 0);
-    app.go_to_definition();
-    app.on_wheel(MouseScrollDelta::LineDelta(0.0, -1.0));
-    assert!(app.jumps.name_hint.is_none());
-
-    // 停留时间结束后自动消失；未到时间时返回下次检查的时刻。
-    caret_on(&mut app, "run", 0);
-    app.go_to_definition();
-    let now = std::time::Instant::now();
-    assert!(app.hint_tick(now).is_some());
-    assert!(app.jumps.name_hint.is_some());
-    app.hint_tick(now + std::time::Duration::from_secs(10));
-    assert!(app.jumps.name_hint.is_none());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1182,39 +773,6 @@ fn switching_tabs_closes_lists_that_belong_to_the_old_file() {
     app.open_symbols();
     app.picker_accept();
     assert!(!app.overlays.picker.open);
-}
-
-#[test]
-fn hover_is_checked_again_after_keyboard_changes() {
-    let dir = sample_folder("hover-refresh");
-    let mut app = app_with(&dir.join("a.txt"), false);
-    app.pointer.cursor_inside = true;
-
-    // 鼠标停在 ⌘P 的第一行上。
-    app.open_picker();
-    paint(&mut app);
-    let list = crate::app::workspace::picker::picker_parts(&app, app.layout.picker).list;
-    app.on_mouse_move(list.x + 40.0, list.y + 6.0);
-    assert_eq!(app.pointer.hover, Hover::PickerRow(0));
-
-    // 鼠标不动，按 Esc 关闭面板：重绘一帧后按鼠标当前位置重新判定悬停，下次打开面板时
-    // 打开时不会立即高亮第一行。
-    app.close_picker();
-    app.relayout();
-    app.frame.dirty = false;
-    let mut renderer = app.frame.renderer.take().unwrap();
-    renderer.draw(|frame| view::draw(&mut app, frame));
-    app.frame.renderer = Some(renderer);
-    app.refresh_hover();
-    assert_ne!(app.pointer.hover, Hover::PickerRow(0));
-    assert_eq!(
-        app.pointer.hover,
-        app.hover_at(app.pointer.mouse.0, app.pointer.mouse.1)
-    );
-    // 悬停项已改变，新的高亮需要在下一帧绘制：`redraw` 不能清除该重绘请求。
-    assert!(app.frame.dirty);
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1296,5 +854,45 @@ fn a_member_call_goes_to_the_receiver_type_not_the_same_name_here() {
         ]
     );
     app.close_picker();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 「转到行」：输入时预览目标行，取消或输入无法解析时回到原来的位置、光标不动；范围选中后光标
+/// 停在起点，负数行号从末尾倒数。
+#[test]
+fn go_to_line_previews_selects_ranges_and_restores_on_cancel() {
+    let dir = sample_folder("goto-line-ranges");
+    let long: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("long.txt"), long).unwrap();
+    let mut app = app_with(&dir.join("long.txt"), false);
+    let scroll = |app: &App| app.editor.active().unwrap().scroll_line;
+    let lines = |app: &App| {
+        let doc = app.editor.active().unwrap();
+        let line = |pos| doc.text().line_of(pos);
+        (line(doc.selection.anchor), line(doc.selection.head))
+    };
+    let typed = |app: &mut App, text: &str| {
+        app.open_goto();
+        app.edit_field(|field| {
+            field.set_text(text);
+            true
+        });
+    };
+
+    typed(&mut app, "200");
+    assert!(scroll(&app) > 150.0, "{}", scroll(&app));
+    app.close_prompt();
+    assert_eq!((scroll(&app), lines(&app)), (0.0, (0, 0)));
+
+    typed(&mut app, "x");
+    app.submit_prompt();
+    assert_eq!((scroll(&app), lines(&app)), (0.0, (0, 0)));
+
+    let cases = [("10-12", (11, 9)), ("10:3-5", (9, 9)), ("-2", (299, 299))];
+    for (input, expected) in cases {
+        typed(&mut app, input);
+        app.submit_prompt();
+        assert_eq!(lines(&app), expected, "{input}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

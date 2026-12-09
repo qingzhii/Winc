@@ -51,6 +51,11 @@ fn environment_for_wsl_keeps_what_the_user_forwards() {
     forwarded.extend_from_slice(WSL_ENV);
     assert_eq!(env[0].1, forwarded);
     assert!(WSL_ENV.starts_with(b"WINC_NONCE:WINC_PROMPT:WINC_PYTHON:"));
+    assert!(
+        !forwarded
+            .windows(b"WINC_REMOTE_OPEN".len())
+            .any(|v| v == b"WINC_REMOTE_OPEN")
+    );
 
     let mut env = Vec::new();
     forward_to_wsl(&mut env);
@@ -175,9 +180,10 @@ mod boot {
     #[test]
     fn other_shells_start_plainly_without_the_nonce() {
         let dir = scratch("boot-other");
-        let (args, vars) = run(&dir, "nu", true, &[]);
+        let (args, vars) = run(&dir, "nu", true, &[("WINC_REMOTE_OPEN", "1")]);
         assert_eq!(args, ["-l"]);
         assert!(!vars.contains_key("WINC_NONCE"));
+        assert!(!vars.contains_key("WINC_REMOTE_OPEN"));
         let _ = fs::remove_dir_all(&dir);
     }
 

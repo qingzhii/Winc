@@ -15,6 +15,10 @@ use crate::app::animation::{Clock, LATEX_STATUS_MOTION};
 use crate::app::input::context_menu::{MenuLabel, MenuTarget};
 use crate::app::{App, UserEvent};
 
+mod focus;
+
+pub(crate) use focus::paragraph_lines;
+
 /// 找主文件时向上看的目录层数。
 const ROOT_SEARCH_DEPTH: usize = 3;
 /// 找主文件时读的 `.tex` 文件最大字节数。
@@ -585,6 +589,9 @@ impl App {
 
     /// 返回窗口坐标 (`x`, `y`) 处错误红点所在的行（从 0 起）。
     pub(in crate::app) fn latex_problem_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.line_numbers_shown() {
+            return None;
+        }
         let doc = self.editor.active()?;
         let l = self.layout;
         let center = l.gutter.x + self.blame_width() + crate::theme::GUTTER_PADDING / 2.0 + 1.0;
@@ -599,7 +606,10 @@ impl App {
     }
 
     /// 返回第 `line` 行（从 0 起）错误红点的位置和说明。
-    pub(crate) fn latex_problem_tip(&self, line: usize) -> Option<(winc_render::Rect, String)> {
+    pub(crate) fn latex_problem_tip(&self, line: usize) -> Option<(cpui_render::Rect, String)> {
+        if !self.line_numbers_shown() {
+            return None;
+        }
         let doc = self.editor.active()?;
         let path = doc.path.as_deref()?;
         let messages: Vec<&str> = (self.preview.latex.builds.values())
@@ -613,7 +623,7 @@ impl App {
         let (l, lh) = (self.layout, self.fonts.line_height);
         let center = l.gutter.x + self.blame_width() + crate::theme::GUTTER_PADDING / 2.0 + 1.0;
         let y = l.text.y + (doc.row_of(line) as f64 - doc.scroll_line) as f32 * lh;
-        let rect = winc_render::Rect::new(center - PROBLEM_HIT, y, PROBLEM_HIT * 2.0, lh);
+        let rect = cpui_render::Rect::new(center - PROBLEM_HIT, y, PROBLEM_HIT * 2.0, lh);
         let mut unique: Vec<&str> = Vec::new();
         for message in messages {
             if !unique.contains(&message) {
@@ -846,7 +856,11 @@ fn candidates(path: &Path, folder: Option<&Path>) -> Vec<(PathBuf, String)> {
     reason = "编译只在本机进行，见 `latex::compiles_here`"
 )]
 fn read_synctex(job: &Job) -> Option<Synctex> {
-    Synctex::read(&std::fs::read(&job.synctex).ok()?, &job.dir)
+    Synctex::read(
+        &std::fs::read(&job.synctex).ok()?,
+        &job.dir,
+        winc_editor::encoding::region(),
+    )
 }
 
 /// 返回错误所在的文件名和行号。

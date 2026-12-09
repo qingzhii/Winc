@@ -3,6 +3,37 @@
 use super::*;
 
 impl App {
+    /// 文档 `index` 在后台读好：右侧跟随它的差异标签重新比较，等它读好的替换随之执行。
+    pub(in crate::app) fn diff_source_loaded(&mut self, index: usize) {
+        let Some(path) = self
+            .editor
+            .documents
+            .get(index)
+            .and_then(|d| d.path.clone())
+        else {
+            return;
+        };
+        let tabs: Vec<DocumentId> = (self.editor.documents.iter())
+            .filter(|d| d.diff.as_deref().and_then(|v| v.new.path.as_deref()) == Some(&path))
+            .map(|d| d.id)
+            .collect();
+        for id in tabs {
+            if let Some(tab) = self.editor.index_of(id) {
+                self.sync_diff_source(tab);
+            }
+        }
+        match self.diff.revert_after_load.take() {
+            Some((tab, waiting, hunk)) if waiting == path => {
+                if self.editor.active().map(|d| d.id) == Some(tab) {
+                    self.revert_diff_hunk(hunk);
+                }
+            }
+            other => self.diff.revert_after_load = other,
+        }
+        self.finish_file_transfer(index);
+        self.request_redraw();
+    }
+
     /// 光标在差异右侧时把按键交给右侧的文档，返回是否已处理。
     pub(in crate::app) fn diff_edit_key(
         &mut self,
@@ -69,6 +100,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if action == Action::JumpToBracket && self.jump_diff_read_bracket() {
+            return Some(true);
         }
         if !action.edits_in_diff() {
             return None;

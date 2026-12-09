@@ -4,6 +4,10 @@
 //! 测试直接检查或预置这些字段。
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use winc_preview::image::Pixels;
 
 /// 剪贴板中的图片。大图编码为 PNG 需要时间，可以留到后台线程上再编码（[`Self::into_png`]）。
 pub(crate) enum ClipImage {
@@ -51,14 +55,146 @@ pub(crate) struct Clipboard {
     /// 测试中代替系统剪贴板的图片（PNG）。
     #[cfg(test)]
     pub copied_image: Option<Vec<u8>>,
+    /// 测试中代替 PRIMARY 选区的文本。
+    #[cfg(test)]
+    pub primary: Option<String>,
     /// 测试中让写入失败，原有内容不变，如同无法访问系统剪贴板。
     #[cfg(test)]
     pub unavailable: bool,
     /// 最近一次整行复制的文本；写入的不是整行或写入文件时为 `None`。
     whole_line: Option<String>,
+    /// 剪贴板的写入序号：写入文字、文件或发出图片的凭据时加 1，PRIMARY 选区不计。各窗口共用
+    /// 一个（[`Self::share_writes`]），用于判断后台准备的图片是否已被较新的写入取代。
+    writes: Arc<AtomicU64>,
+}
+
+/// 在后台线程写入一张图片的凭据，发出时占用一个新的写入序号。
+///
+/// 准备图片期间又有写入（复制了文字、文件或另一张图片）时序号改变，图片不再写入，以免覆盖较新
+/// 的内容。
+pub(crate) struct ImageTicket {
+    writes: Arc<AtomicU64>,
+    /// 凭据占用的写入序号。
+    at: u64,
+}
+
+/// [`ImageTicket::write`] 的结果。
+pub(crate) enum ImageWrite {
+    /// 已写入系统剪贴板。
+    #[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
+    Written,
+    /// 已编码为 PNG，由界面线程以 [`Clipboard::set_png`] 写入（macOS 与测试中）。
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    Png(Vec<u8>),
+    /// 剪贴板在准备期间又被写入，未写入图片。
+    Stale,
+    /// 无法访问系统剪贴板或无法编码。
+    Failed,
+}
+
+impl ImageTicket {
+    /// 凭据占用的写入序号，交给 [`Clipboard::is_current`] 核对。
+    pub(crate) fn at(&self) -> u64 {
+        self.at
+    }
+
+    /// 把 `pixels` 写入系统剪贴板，应在后台线程调用：耗时与像素数成正比。
+    ///
+    /// macOS 上剪贴板只在界面线程访问，测试中不访问系统剪贴板：两者只编码为 PNG，返回
+    /// [`ImageWrite::Png`]。Windows 上由 arboard 写入 PNG 和位图两种格式，Linux 上只写入 PNG。
+    pub(crate) fn write(self, pixels: Pixels) -> ImageWrite {
+        if self.writes.load(Ordering::Acquire) != self.at {
+            return ImageWrite::Stale;
+        }
+        let (width, height) = (pixels.width as usize, pixels.height as usize);
+        #[cfg(any(test, target_os = "macos"))]
+        {
+            winc_editor::paste::encode_png(width, height, &pixels.rgba)
+                .map_or(ImageWrite::Failed, ImageWrite::Png)
+        }
+        #[cfg(not(any(test, target_os = "macos")))]
+        {
+            // 序号只在交给 arboard 之前核对：arboard 编码 PNG 期间（耗时与像素数成正比）复制的
+            // 内容仍可能被图片覆盖。
+            let image = arboard::ImageData {
+                width,
+                height,
+                bytes: pixels.rgba.into(),
+            };
+            let written = arboard::Clipboard::new().and_then(|mut system| system.set_image(image));
+            if written.is_ok() {
+                ImageWrite::Written
+            } else {
+                ImageWrite::Failed
+            }
+        }
+    }
 }
 
 impl Clipboard {
+    /// 记下一次写入：之前发出的 [`ImageTicket`] 随之失效。
+    fn wrote(&mut self) {
+        self.writes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// 改用各窗口共用的写入序号 `writes`：在一个窗口中复制的内容同样使其他窗口的凭据失效。
+    pub(crate) fn share_writes(&mut self, writes: Arc<AtomicU64>) {
+        self.writes = writes;
+    }
+
+    /// 发出在后台线程写入图片的凭据，占用一个新的写入序号：之前发出的凭据随之失效。
+    ///
+    /// Linux 上剪贴板的内容由进程内最后一个 arboard 实例提供：先创建本窗口的实例，后台线程中
+    /// 的实例用完释放后内容仍然保留。
+    pub(in crate::app) fn image_ticket(&mut self) -> ImageTicket {
+        #[cfg(not(test))]
+        self.system();
+        let at = self.writes.fetch_add(1, Ordering::AcqRel) + 1;
+        let writes = Arc::clone(&self.writes);
+        ImageTicket { writes, at }
+    }
+
+    /// 序号为 `at` 的凭据发出之后是否没有新的写入。
+    pub(in crate::app) fn is_current(&self, at: u64) -> bool {
+        self.writes.load(Ordering::Acquire) == at
+    }
+
+    /// 按序号为 `at` 的凭据把 PNG 图片 `png` 写入剪贴板，替换其中的文本和文件；凭据发出之后
+    /// 又有写入时不写入。返回是否写入了。
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(in crate::app) fn set_png(&mut self, png: Vec<u8>, at: u64) -> bool {
+        if !self.is_current(at) {
+            return false;
+        }
+        #[cfg(test)]
+        if self.unavailable {
+            return false;
+        }
+        self.whole_line = None;
+        #[cfg(test)]
+        {
+            self.copied = None;
+            self.copied_html = None;
+            self.copied_files.clear();
+            self.copied_image = Some(png);
+            true
+        }
+        #[cfg(all(not(test), target_os = "macos"))]
+        {
+            crate::macos::set_pasteboard_png(&png)
+        }
+        #[cfg(all(not(test), not(target_os = "macos")))]
+        {
+            let _ = png;
+            false
+        }
+    }
+
+    /// 记下后台线程已按凭据写入了图片：剪贴板中不再是整行复制的文本。
+    pub(in crate::app) fn image_written(&mut self) {
+        self.whole_line = None;
+    }
+
     /// 返回剪贴板中的文本；没有文本或无法访问系统剪贴板时返回 `None`。
     pub(in crate::app) fn text(&mut self) -> Option<String> {
         #[cfg(test)]
@@ -91,6 +227,7 @@ impl Clipboard {
         if self.unavailable {
             return false;
         }
+        self.wrote();
         self.whole_line = whole_line.then(|| text.clone());
         #[cfg(test)]
         {
@@ -138,6 +275,7 @@ impl Clipboard {
         if self.unavailable {
             return false;
         }
+        self.wrote();
         self.whole_line = None;
         #[cfg(test)]
         {
@@ -154,6 +292,29 @@ impl Clipboard {
         {
             self.system()
                 .is_some_and(|system| system.set().file_list(paths).is_ok())
+        }
+    }
+
+    /// 把 `text` 写入 PRIMARY 选区（X11 与 Wayland 上选中即可中键粘贴的那份），不改变剪贴板；
+    /// 返回是否写入。合成器不支持该选区时不写入。
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::app) fn set_primary(&mut self, text: String) -> bool {
+        #[cfg(test)]
+        {
+            self.primary = Some(text);
+            true
+        }
+        #[cfg(not(test))]
+        {
+            use arboard::{LinuxClipboardKind, SetExtLinux};
+            let primary = |system: &mut arboard::Clipboard| {
+                system
+                    .set()
+                    .clipboard(LinuxClipboardKind::Primary)
+                    .text(text)
+                    .is_ok()
+            };
+            self.system().is_some_and(primary)
         }
     }
 

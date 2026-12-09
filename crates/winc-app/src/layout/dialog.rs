@@ -56,7 +56,7 @@ pub enum DialogPart {
     RebaseUp,
     /// 把选中的行下移。
     RebaseDown,
-    /// 「基于」的分支菜单。
+    /// 展开分支选择器或远程菜单的字段。
     Base,
     /// 输入框右端的选择按钮：「位置」的选目录，连接对话框中密钥文件的选文件。
     Change,
@@ -93,7 +93,7 @@ pub struct DialogLayout {
     pub labels: Vec<Rect>,
     /// 分支名的输入框。
     pub branch: Rect,
-    /// 「基于」的分支菜单。
+    /// 展开分支选择器或远程菜单的字段。
     pub base: Rect,
     /// 「位置」：只读的目录，和它右端选目录的按钮（新建工作树才有）。
     pub location: Option<(Rect, Rect)>,
@@ -428,10 +428,14 @@ impl DialogLayout {
         }
     }
 
-    /// 计算克隆仓库对话框的几何：地址和位置两行，版式与询问对话框相同。
-    pub fn clone_form(window: Rect) -> Self {
-        let mut layout = Self::question(window, 0, 0, 2, false);
-        let rect = std::mem::take(&mut layout.second);
+    /// 计算克隆仓库对话框的几何：地址、名称和位置三行，版式与询问对话框相同。
+    ///
+    /// 主按钮克隆中显示「正在克隆…」，按字定宽：`confirm_w` 是这一帧的按钮宽度，不足标准宽度时
+    /// 取标准宽度。
+    pub fn clone_form(window: Rect, confirm_w: f32) -> Self {
+        let mut layout = Self::question(window, 0, 0, 3, false);
+        layout.widen_confirm(confirm_w);
+        let rect = std::mem::take(&mut layout.third);
         let change = Rect::new(
             rect.right() - 2.0 - DIALOG_CHANGE_W,
             rect.y + 2.0,
@@ -444,8 +448,12 @@ impl DialogLayout {
 
     /// 计算连接远端主机对话框的几何：主机、端口和密钥文件三行，版式与克隆仓库相同；密钥
     /// 文件一行的右端有选文件的按钮，位置同「位置」一行的目录按钮。
-    pub fn connect_form(window: Rect) -> Self {
+    ///
+    /// 主按钮的字随连接的进度变化（「连接」「正在安装服务程序…」等），按字定宽：`confirm_w`
+    /// 是这一帧的按钮宽度，不足标准宽度时取标准宽度。
+    pub fn connect_form(window: Rect, confirm_w: f32) -> Self {
         let mut layout = Self::question(window, 0, 0, 3, false);
+        layout.widen_confirm(confirm_w);
         let rect = layout.third;
         layout.choose = Some(Rect::new(
             rect.right() - 2.0 - DIALOG_CHANGE_W,
@@ -454,6 +462,14 @@ impl DialogLayout {
             rect.h - 4.0,
         ));
         layout
+    }
+
+    /// 主按钮加宽到 `w`（不比原来窄）：右边缘不动，向左伸展，「取消」随之左移。
+    fn widen_confirm(&mut self, w: f32) {
+        let grow = (w.ceil() - self.confirm.w).max(0.0);
+        self.confirm.x -= grow;
+        self.confirm.w += grow;
+        self.cancel.x -= grow;
     }
 
     /// 输入框右端的选择按钮（[`DialogPart::Change`]）：「位置」的目录按钮，或密钥文件的选文件

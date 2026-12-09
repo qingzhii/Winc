@@ -6,6 +6,7 @@ common-open = Open
 common-save = Save
 common-save-as-label = Save As:
 common-list-separator = {", "}
+common-open-with-default-app = Open with Default App
 common-reveal-in-finder = Reveal in Finder
 common-reveal-in-folder = { $platform ->
     [windows] Reveal in File Explorer

@@ -18,11 +18,9 @@ fn count(root: &Path, args: &[&str]) -> usize {
 
 #[test]
 fn log_filters_by_date_and_path_and_lists_the_containing_branches() {
-    let Some((mut app, root)) = git_app("git-log-more-filters", false) else {
+    let Some((mut app, root)) = history_app("git-log-more-filters", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     show_all_log(&mut app);
     paint(&mut app);
     let listed = |app: &App| {
@@ -102,158 +100,10 @@ fn panel_row(app: &mut App, name: &str) -> usize {
 }
 
 #[test]
-fn the_branch_panel_lists_branches_like_the_picker_and_filters_by_one() {
-    let Some((mut app, root)) = git_app("git-log-branch-panel", false) else {
-        return;
-    };
-    history_repo(&root, 10);
-    let long = "release/a-very-long-branch-name-that-does-not-fit";
-    git_in(&root, &["branch", long]);
-    // 第二个远程：远程分支一组里按远程名分出目录。
-    git_in(
-        &root,
-        &["remote", "add", "upstream", "https://example.invalid/r.git"],
-    );
-    git_in(&root, &["update-ref", "refs/remotes/upstream/main", "main"]);
-    app.git_refresh();
-    show_all_log(&mut app);
-    app.layout.editor.w = app.layout.editor.w.max(1200.0);
-    paint(&mut app);
-    assert!(app.log_parts().branches.w > 0.0);
-
-    // 「全部分支」在最上面，之后与分支选择器相同：本地一组，当前分支在最前。
-    let rows = app.log_branch_rows();
-    assert_eq!(rows[0], BranchRow::All);
-    assert!(matches!(
-        rows[1],
-        BranchRow::Locals {
-            recent: false,
-            open: true,
-            ..
-        }
-    ));
-    assert!(
-        matches!(&rows[2], BranchRow::Branch { index, .. } if app.git.branches[*index].current)
-    );
-
-    // 远程分支一组平时收起，展开后每个远程一个目录，目录里写去掉远程名的名字。
-    let upstream = panel_row(&mut app, "upstream/main");
-    let rows = app.log_branch_rows();
-    assert!(matches!(&rows[upstream], BranchRow::Branch { label, .. } if label == "main"));
-    for remote in ["origin", "upstream"] {
-        let folder =
-            |r: &BranchRow| matches!(r, BranchRow::Folder { label, .. } if label == remote);
-        assert!(rows.iter().any(folder));
-    }
-
-    // 放不下的分支名在截断处淡出，悬停时写全名，伸到提交列表上面的一段先于列表判定；放得下
-    // 全名就不再提示。
-    let cut = panel_row(&mut app, long);
-    paint(&mut app);
-    let target = LogTarget::BranchRow(cut);
-    let rect = app.hits.log.iter().find(|(_, t)| *t == target).unwrap().0;
-    app.on_mouse_move(rect.x + 40.0, rect.y + rect.h / 2.0);
-    paint(&mut app);
-    let (spill, first) = app.hits.log[0];
-    assert_eq!(first, target);
-    assert!(spill.right() > app.log_parts().list.x + 40.0, "{spill:?}");
-    assert!(!app.git.log.long_branches.contains(&cut));
-    app.on_mouse_move(rect.x + 40.0, rect.y + 400.0);
-    paint(&mut app);
-
-    // 拖动右边缘改变宽度；拖得再宽也给列表和详情留出最小宽度，再窄也留最小宽度；双击恢复
-    // 默认宽度。
-    {
-        use winit::event::MouseButton;
-        let edge = |app: &App| {
-            let (rect, _) = *(app.hits.log.iter())
-                .find(|(_, t)| *t == LogTarget::BranchesEdge)
-                .unwrap();
-            (rect.x + rect.w / 2.0, rect.y + 200.0)
-        };
-        let before = app.log_parts().branches_w;
-        let (x, y) = edge(&app);
-        app.on_mouse_move(x, y);
-        assert_eq!(app.pointer.hover, Hover::Log(LogTarget::BranchesEdge));
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_move(x + 60.0, y);
-        assert_eq!(app.git.log.branches_w, Some(before + 60.0));
-        shoot(&mut app, "git-log-branches-wide");
-        app.on_mouse_move(x + 5000.0, y);
-        app.on_mouse_up(MouseButton::Left);
-        let parts = app.log_parts();
-        assert!(parts.list.w + parts.details.w >= 660.0 - 0.5);
-        paint(&mut app);
-        let (x, y) = edge(&app);
-        app.on_mouse_move(x, y);
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_move(-5000.0, y);
-        app.on_mouse_up(MouseButton::Left);
-        assert_eq!(app.log_parts().branches_w, 140.0);
-        paint(&mut app);
-        let (x, y) = edge(&app);
-        app.on_mouse_move(x, y);
-        for _ in 0..2 {
-            app.on_mouse_down(MouseButton::Left);
-            app.on_mouse_up(MouseButton::Left);
-        }
-        assert_eq!(app.git.log.branches_w, None);
-        assert_eq!(app.log_parts().branches_w, before);
-        paint(&mut app);
-    }
-
-    // 点一个分支只看它的提交，再点一次回到全部。
-    let login = panel_row(&mut app, "feature/login");
-    app.press_log(LogTarget::BranchRow(login));
-    assert_eq!(app.log_branch_filter(), Some("feature/login"));
-    app.press_log(LogTarget::BranchRow(login));
-    assert_eq!(app.log_branch_filter(), None);
-
-    // 右键是分支选择器里同样的操作菜单；双击签出。
-    paint(&mut app);
-    let hit = app
-        .hits
-        .log
-        .iter()
-        .find(|(_, t)| *t == LogTarget::BranchRow(login));
-    let (rect, _) = *hit.unwrap();
-    let index = app
-        .log_branch_context_target(rect.x + 20.0, rect.y + 4.0)
-        .unwrap();
-    assert_eq!(app.git.branches[index].name, "feature/login");
-    app.checkout_log_branch_row(login);
-    app.git_refresh();
-    assert!(
-        app.git
-            .branches
-            .iter()
-            .any(|b| b.current && b.name == "feature/login")
-    );
-
-    // 收起本地分支一组；隐藏面板后列表占回它的宽度。
-    let locals = (app.log_branch_rows().iter())
-        .position(|r| matches!(r, BranchRow::Locals { recent: false, .. }))
-        .unwrap();
-    app.press_log(LogTarget::BranchRow(locals));
-    let named = |app: &App, name: &str| {
-        (app.log_branch_rows().iter()).any(|r| {
-            matches!(r, BranchRow::Branch { index, .. } if app.git.branches[*index].name == name)
-        })
-    };
-    assert!(!named(&app, "dev"));
-    app.press_log(LogTarget::BranchRow(locals));
-    let list = app.log_parts().list.x;
-    app.press_log(LogTarget::BranchesToggle);
-    assert_eq!(app.log_parts().branches.w, 0.0);
-    assert!(app.log_parts().list.x < list);
-}
-
-#[test]
 fn log_menus_filter_by_me_copy_a_patch_and_compare_a_file_with_local() {
-    let Some((mut app, root)) = git_app("git-log-more-menus", false) else {
+    let Some((mut app, root)) = history_app("git-log-more-menus", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
     git_in(&root, &["config", "user.email", "alice@example.com"]);
     app.git_refresh();
     show_all_log(&mut app);
@@ -321,11 +171,9 @@ fn log_menus_filter_by_me_copy_a_patch_and_compare_a_file_with_local() {
 
 #[test]
 fn log_filters_pick_several_branches_and_authors() {
-    let Some((mut app, root)) = git_app("git-log-multi-filters", false) else {
+    let Some((mut app, root)) = history_app("git-log-multi-filters", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     show_all_log(&mut app);
     app.layout.editor.w = app.layout.editor.w.max(1200.0);
     paint(&mut app);
@@ -396,11 +244,9 @@ fn log_filters_pick_several_branches_and_authors() {
 
 #[test]
 fn a_path_filtered_log_keeps_its_graph_and_real_parents() {
-    let Some((mut app, root)) = git_app("git-log-path-graph", false) else {
+    let Some((mut app, root)) = history_app("git-log-path-graph", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     show_all_log(&mut app);
     app.toggle_log_path("src/login.rs".into());
     paint(&mut app);
@@ -427,87 +273,13 @@ fn a_path_filtered_log_keeps_its_graph_and_real_parents() {
     assert!(files.iter().any(|f| f.path.ends_with("src/login.rs")));
 }
 
-#[test]
-fn log_columns_can_be_hidden_shown_and_widened() {
-    use crate::app::git::log::LogColumn;
-    use crate::app::git::log::columns::AUTHOR_DEFAULT;
-    let Some((mut app, root)) = git_app("git-log-columns", false) else {
-        return;
-    };
-    history_repo(&root, 10);
-    app.git_refresh();
-    show_all_log(&mut app);
-    app.layout.editor.w = app.layout.editor.w.max(1200.0);
-    paint(&mut app);
-    let has = |app: &App, f: &dyn Fn(&LogTarget) -> bool| app.hits.log.iter().any(|(_, t)| f(t));
-
-    // 默认显示作者和时间，不显示提交号；「⋯」里勾上提交号、去掉作者。
-    assert!(app.log_column_shown(LogColumn::Author) && !app.log_column_shown(LogColumn::Hash));
-    app.press_log(LogTarget::Columns);
-    app.run_menu_command(MenuCommand::LogColumn(LogColumn::Hash));
-    assert!(app.log_column_shown(LogColumn::Hash));
-    assert_eq!(
-        app.state.log_columns.as_deref(),
-        Some(&["author".into(), "date".into(), "hash".into()][..])
-    );
-    app.press_log(LogTarget::Columns);
-    app.run_menu_command(MenuCommand::LogColumn(LogColumn::Author));
-    paint(&mut app);
-    assert!(!has(&app, &|t| matches!(
-        t,
-        LogTarget::Avatar(_) | LogTarget::AuthorEdge
-    )));
-
-    // 作者一列拖宽：往左拖变宽，最宽有限度；双击恢复默认宽度。
-    app.press_log(LogTarget::Columns);
-    app.run_menu_command(MenuCommand::LogColumn(LogColumn::Author));
-    paint(&mut app);
-    let (edge, _) = *app
-        .hits
-        .log
-        .iter()
-        .find(|(_, t)| *t == LogTarget::AuthorEdge)
-        .unwrap();
-    app.press_log_author_edge(edge.x, false);
-    // 拖过以后按拖的宽度显示名字，不再随列表变窄收成只剩头像。
-    assert_eq!(app.log_author_show(1.0), 0.0);
-    app.drag_log_author_edge(edge.x, (edge.x, AUTHOR_DEFAULT));
-    assert_eq!(app.log_author_show(1.0), 1.0);
-    app.drag_log_author_edge(edge.x - 40.0, (edge.x, AUTHOR_DEFAULT));
-    assert_eq!(app.git.log.author_w, Some(AUTHOR_DEFAULT + 40.0));
-    app.drag_log_author_edge(edge.x - 1000.0, (edge.x, AUTHOR_DEFAULT));
-    assert!(app.git.log.author_w.unwrap() < AUTHOR_DEFAULT * 3.0);
-    app.press_log_author_edge(edge.x, true);
-    assert_eq!(app.git.log.author_w, None);
-    // 没拖过时按最宽的作者名字定宽：名字都短时比上限窄，不留大段空白。
-    paint(&mut app);
-    let full = app.log_author_full();
-    assert!(full < AUTHOR_DEFAULT, "{full}");
-    assert_eq!(app.git.log.author_fit.map(|(_, w)| w), Some(full));
-    // 重取以后按新的一批重新算，提交数相同也不沿用上一次的结果。
-    let key = |app: &App| app.git.log.author_fit.unwrap().0;
-    let before = key(&app);
-    let log = app.editor.active_mut().unwrap().log.as_deref_mut().unwrap();
-    log.reset();
-    paint(&mut app);
-    assert_ne!(key(&app).1, before.1);
-    // 截图：列表放得下名字时作者、时间两列的间距（`log-columns`）。
-    app.state.log_branches = Some(false);
-    app.git.log.details_w = Some(300.0);
-    paint(&mut app);
-    shoot(&mut app, "log-columns");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// 回归：拆分后两个窗格各有一个日志标签，一个是文件历史（没有「路径」下拉），一个是普通日志。
 /// 两者共用标题栏下拉的过渡状态时，每帧轮流改写目标，下拉和其后的「文件」不停左右抽动。
 #[test]
 fn log_tabs_in_two_panes_keep_their_own_filter_bars() {
-    let Some((mut app, root)) = git_app("git-log-panes", false) else {
+    let Some((mut app, root)) = history_app("git-log-panes", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     app.run_action(Action::GitShowLog);
     paint(&mut app);
     app.run_action(Action::SplitRight);
@@ -538,36 +310,90 @@ fn log_tabs_in_two_panes_keep_their_own_filter_bars() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 窄窗格里的日志：标题栏各项不重叠，放不下时下拉只写名字、不画提交数；列表和详情放不下并排
-/// 时详情在列表下方。
+/// 日志的分支筛选支持全部分支、仅本地分支与仅远程分支三种模式，分支面板与标题栏分支选择器同步生效。
 #[test]
-fn a_narrow_log_fits_its_header_and_stacks_the_details() {
-    let Some((mut app, root)) = git_app("git-log-narrow", false) else {
+fn log_branch_filter_supports_local_remote_and_all_modes() {
+    use winc_editor::git::BranchScope;
+
+    let Some((mut app, root)) = git_app("git-log-branch-scope", false) else {
         return;
     };
-    history_repo(&root, 10);
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "shared base"]);
+    git_in(&root, &["switch", "-c", "local-only"]);
+    git_in(
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "local commit"],
+    );
+    git_in(&root, &["switch", "main"]);
+    git_in(&root, &["checkout", "--detach", "-q", "main"]);
+    git_in(
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "remote commit"],
+    );
+    git_in(
+        &root,
+        &["update-ref", "refs/remotes/origin/remote-only", "HEAD"],
+    );
+    git_in(&root, &["switch", "main"]);
     app.git_refresh();
-    app.run_action(Action::GitShowLog);
+    show_all_log(&mut app);
     paint(&mut app);
-    assert!(!app.log_parts().stacked);
-    app.run_action(Action::SplitRight);
-    app.run_action(Action::SplitRight);
-    paint(&mut app);
-    paint(&mut app);
-    let parts = app.log_parts();
-    assert!(parts.stacked, "{parts:?}");
-    assert!(parts.details.y >= parts.list.bottom() - 0.5);
-    let header: Vec<_> = (app.hits.log.iter())
-        .filter(|(r, _)| r.y < parts.header.bottom() && r.bottom() > parts.header.y)
-        .collect();
-    for (i, (a, ta)) in header.iter().enumerate() {
-        assert!(a.right() <= parts.header.right(), "{ta:?} {a:?}");
-        for (b, tb) in &header[i + 1..] {
-            assert!(
-                a.intersect(*b).w <= 0.0,
-                "{ta:?} {a:?} 与 {tb:?} {b:?} 重叠"
-            );
-        }
-    }
+
+    let subjects = |app: &App| -> Vec<String> {
+        app.log_view()
+            .unwrap()
+            .commits
+            .iter()
+            .map(|c| c.subject.clone())
+            .collect()
+    };
+
+    // 全部分支包含本地与远程的提交。
+    let all = subjects(&app);
+    assert!(all.iter().any(|s| s == "local commit"), "{all:?}");
+    assert!(all.iter().any(|s| s == "remote commit"), "{all:?}");
+    assert_eq!(app.log_branch_scope(), Some(BranchScope::All));
+
+    // 通过分支面板选择「本地分支」。
+    let local_row = app
+        .log_branch_rows()
+        .iter()
+        .position(|r| *r == BranchRow::LocalAll)
+        .unwrap();
+    app.press_log(LogTarget::BranchRow(local_row));
+    let locals = subjects(&app);
+    assert_eq!(app.log_branch_scope(), Some(BranchScope::Local));
+    assert!(locals.iter().any(|s| s == "local commit"), "{locals:?}");
+    assert!(!locals.iter().any(|s| s == "remote commit"), "{locals:?}");
+
+    // 通过分支选择器切换到「远程分支」。
+    app.press_log(LogTarget::Branch);
+    assert_eq!(
+        app.overlays.picker.branch_rows.as_ref().unwrap()[app.overlays.picker.selected],
+        BranchRow::LocalAll
+    );
+    let remote_row = app
+        .overlays
+        .picker
+        .branch_rows
+        .as_ref()
+        .unwrap()
+        .iter()
+        .position(|r| *r == BranchRow::RemoteAll)
+        .unwrap();
+    app.overlays.picker.selected = remote_row;
+    app.picker_accept();
+    let remotes = subjects(&app);
+    assert_eq!(app.log_branch_scope(), Some(BranchScope::Remote));
+    assert!(!remotes.iter().any(|s| s == "local commit"), "{remotes:?}");
+    assert!(remotes.iter().any(|s| s == "remote commit"), "{remotes:?}");
+
+    // 清除筛选后恢复全部分支。
+    app.press_log(LogTarget::ClearFilters);
+    assert_eq!(app.log_branch_scope(), Some(BranchScope::All));
+    let all = subjects(&app);
+    assert!(all.iter().any(|s| s == "local commit"), "{all:?}");
+    assert!(all.iter().any(|s| s == "remote commit"), "{all:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

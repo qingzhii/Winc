@@ -29,41 +29,6 @@ fn other_entry(app: &App, repo: usize, path: &Path) -> usize {
     app.other_status(repo, find).flatten().unwrap()
 }
 
-/// 暂存区视图中未暂存的文件：回滚在最左，暂存在最右，中间是打开；状态字母照常显示在最右那一列。
-#[test]
-fn row_buttons_keep_one_order_and_the_status_letter() {
-    let Some((mut app, root)) = git_app("git-row-buttons-order", false) else {
-        return;
-    };
-    app.settings_toggle(Setting::GitStagingArea);
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    let main = root.join("src/main.rs");
-    let entries = app.git.status.as_ref().unwrap().entries.clone();
-    let index = entries.iter().position(|e| e.path == main).unwrap();
-    let row = hit(&app, CommitTarget::File(index)).unwrap();
-    app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-    paint(&mut app);
-    let revert = hit(&app, CommitTarget::RevertFile(index)).unwrap();
-    let open = hit(&app, CommitTarget::OpenFile(index)).unwrap();
-    let stage = hit(&app, CommitTarget::StageFile(index, true)).unwrap();
-    assert!(revert.right() <= open.x && open.right() <= stage.x);
-    assert!(
-        stage.right() + ACTION_SLOT <= row.right(),
-        "状态字母那一列让出来"
-    );
-
-    // 组标题：回滚、暂存整组，与文件行的按钮靠同一条右边缘。
-    let group = hit(&app, CommitTarget::Group(CommitGroup::Changes)).unwrap();
-    app.on_mouse_move(group.x + 60.0, group.y + group.h / 2.0);
-    paint(&mut app);
-    let revert_all = hit(&app, CommitTarget::GroupRevert(CommitGroup::Changes)).unwrap();
-    let stage_all = hit(&app, CommitTarget::GroupStage(CommitGroup::Changes)).unwrap();
-    assert!(revert_all.right() <= stage_all.x);
-    assert_eq!(stage_all.right(), stage.right());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// 目录行的「回滚」回滚该目录下这一组的全部文件；未跟踪的文件在另一组，不受影响。
 #[test]
 fn a_folder_rolls_back_the_files_under_it() {
@@ -94,6 +59,39 @@ fn a_folder_rolls_back_the_files_under_it() {
         git_output(&root, &["status", "--porcelain"]),
         "?? src/new.rs"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 放弃已勾选的更改：整个勾上的文件回滚，只勾上一处改动的文件只放弃这一处，没有勾上的文件不动。
+#[test]
+fn discarding_the_checked_changes_keeps_the_unchecked_ones() {
+    let dir = search_folder("git-discard-checked");
+    if !long_repo(&dir) {
+        return;
+    }
+    winc_backend::fs::write(dir.join("src/config.rs"), "\n").unwrap();
+    let Some((mut app, root)) = open_git_app(&dir, false) else {
+        return;
+    };
+    let file = root.join("src/main.rs");
+    app.git_preview_changes(&file);
+    paint(&mut app);
+    // 勾掉第二处改动（删掉 `value_50`），只放弃第一处（`value_5` 的修改）。
+    app.press_diff(DiffTarget::Include(1));
+
+    choose_in_branch_menu(&mut app, MenuCommand::CommitDiscardChecked);
+    git_wait(&mut app, |app| !app.git.commit.busy);
+
+    assert_eq!(
+        git_output(&root, &["status", "--porcelain"]),
+        " M src/main.rs\n?? src/new.rs"
+    );
+    let disk = std::fs::read_to_string(&file).unwrap();
+    assert!(disk.contains("let value_5 = 5;\n") && !disk.contains("value_50"));
+    // 留下的只有勾掉的那处改动：文件不再勾上。
+    let status = app.git.status.clone().unwrap();
+    let entry = status.entries.iter().find(|e| e.path == file).unwrap();
+    assert_eq!(app.git.commit.file_state(entry), None);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -146,38 +144,4 @@ fn other_repository_rows_act_in_place() {
     assert_eq!(git_output(&b, &["status", "--porcelain"]), "");
     assert_eq!(app.git.root.as_ref(), Some(&a));
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
-}
-
-/// 截图：暂存区视图中悬停改动行（`commit-actions-*`）和另一个仓库的行（`commit-actions-other-*`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_commit_row_buttons() {
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let name = format!("commit-actions-{theme}");
-        let Some((mut app, a, b)) = two_repositories(&name, dark) else {
-            return;
-        };
-        app.settings_toggle(Setting::GitStagingArea);
-        app.run_action(Action::ShowCommit);
-        if !app.commit_shows_others() {
-            app.run_commit_more_command(MenuCommand::CommitAllRepositories);
-        }
-        app.git_read_summaries();
-        app.poll_git();
-        paint(&mut app);
-        let main = a.join("src/main.rs");
-        let entries = app.git.status.as_ref().unwrap().entries.clone();
-        let index = entries.iter().position(|e| e.path == main).unwrap();
-        let row = hit(&app, CommitTarget::File(index)).unwrap();
-        app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-        paint(&mut app);
-        shoot(&mut app, &name);
-        let other = other_entry(&app, 1, &b.join("src/main.rs"));
-        let row = hit(&app, CommitTarget::OtherFile(1, other)).unwrap();
-        app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-        paint(&mut app);
-        shoot(&mut app, &format!("commit-actions-other-{theme}"));
-        let _ = std::fs::remove_dir_all(a.parent().unwrap());
-    }
 }

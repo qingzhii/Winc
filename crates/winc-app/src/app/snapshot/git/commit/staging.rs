@@ -529,71 +529,6 @@ fn files_staged_in_the_terminal_show_as_checked_and_commit_the_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 暂存区视图中暂存区为空时提交按钮显示「提交全部」，否则显示暂存的文件数；修改上次提交时不显示
-/// 范围，游离 `HEAD` 时照常显示。
-#[test]
-fn the_commit_button_says_commit_all_until_something_is_staged() {
-    let Some((mut app, root)) = git_app("git-commit-scope-staging", false) else {
-        return;
-    };
-    app.git.commit.set_staging(true);
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    assert_eq!(app.commit_scope(), Some(CommitScope::All(1)));
-    app.press_commit(CommitTarget::StageFile(0, true));
-    assert_eq!(app.commit_scope(), Some(CommitScope::Staged(1)));
-
-    app.git.commit.amend = true;
-    assert_eq!(app.commit_scope(), None);
-    app.git.commit.amend = false;
-
-    git_in(&root, &["checkout", "-q", "--detach"]);
-    app.git_refresh();
-    assert_eq!(app.commit_scope(), Some(CommitScope::Staged(1)));
-
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 截图：暂存区视图（`commit-staging-*`），有已暂存、只暂存了一部分、未暂存和未跟踪的文件，鼠标
-/// 停在「更改」中的一行上，行尾是「回滚」「暂存」。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_staging_view() {
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let dir = search_folder(&format!("commit-staging-{theme}"));
-        if !long_repo(&dir) {
-            return;
-        }
-        std::fs::write(dir.join("src/config.rs"), "pub struct Config;\n").unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        std::fs::write(dir.join("notes.md"), "# notes\n").unwrap();
-        git_in(&dir, &["add", "src/config.rs", "src/main.rs"]);
-        let main = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
-        let later = main.replace("let value_30 = 30;", "let value_30 = 3000;");
-        std::fs::write(dir.join("src/main.rs"), later).unwrap();
-        let mut app = app_with(&dir, dark);
-        app.git.commit.set_staging(true);
-        app.settings_toggle(Setting::GitModule);
-        app.run_action(Action::ShowCommit);
-        app.edit_field(|f| f.insert("调整配置"));
-        paint(&mut app);
-        let rows = app.commit_rows();
-        let changes = rows
-            .iter()
-            .position(|r| *r == CommitRow::Group(CommitGroup::Changes));
-        let index = match rows.get(changes.unwrap() + 1) {
-            Some(CommitRow::File { index, .. }) => *index,
-            _ => return,
-        };
-        let listed = |(_, t): &&(Rect, CommitTarget)| *t == CommitTarget::File(index);
-        let row = app.hits.commit.iter().rfind(listed).unwrap().0;
-        app.on_mouse_move(row.x + 60.0, row.y + 4.0);
-        shoot(&mut app, &format!("commit-staging-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// 「暂存全部更改」在暂存区视图中包含未跟踪的文件，勾选式下不包含。
 #[test]
 fn stage_all_matches_the_changes_group() {
@@ -611,38 +546,6 @@ fn stage_all_matches_the_changes_group() {
     assert_eq!(file_state(&app, &new), Some(true));
     let status = app.git.status.as_ref().unwrap();
     assert!(status.entries.iter().all(|e| e.unstaged.is_none()));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 设置中的「暂存区布局」与提交视图「⋯」菜单中的同名项是同一开关，切换后提交视图立即更新。
-#[test]
-fn the_staging_area_setting_and_the_menu_item_are_one_switch() {
-    use crate::app::input::context_menu::MenuCommand::CommitStagingArea;
-    use crate::layout::{Setting, SettingsPage};
-    let Some((mut app, root)) = git_app("git-staging-setting", false) else {
-        return;
-    };
-    app.run_action(Action::ShowCommit);
-    assert_eq!(Setting::GitStagingArea.page(), SettingsPage::Git);
-    assert!(!app.switch_on(Setting::GitStagingArea));
-    assert!(!app.git.commit.staging() && !app.menu_checked(CommitStagingArea));
-
-    app.run_commit_more_command(CommitStagingArea);
-    assert!(app.git.commit.staging() && app.menu_checked(CommitStagingArea));
-    assert_eq!(app.config.git_staging_area, Some(true));
-    let groups = |app: &App| -> Vec<CommitRow> {
-        let rows = app.commit_rows();
-        let titles = rows.iter().filter(|r| matches!(r, CommitRow::Group(_)));
-        titles.cloned().collect()
-    };
-    // 暂存区为空：只有「更改」一组（含未跟踪的文件），按钮为「提交全部」。
-    assert_eq!(app.commit_scope(), Some(CommitScope::All(1)));
-    assert_eq!(groups(&app), [CommitRow::Group(CommitGroup::Changes)]);
-
-    app.settings_toggle(Setting::GitStagingArea);
-    assert!(!app.git.commit.staging() && !app.menu_checked(CommitStagingArea));
-    assert_eq!(app.config.git_staging_area, Some(false));
-    assert_eq!(app.commit_scope(), Some(CommitScope::Staged(1)));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -691,7 +594,7 @@ fn folders_stage_and_unstage_everything_under_them() {
     let band = hit(&app, CommitTarget::Dir(row)).unwrap();
     app.on_mouse_move(band.x + 40.0, band.y + 4.0);
     paint(&mut app);
-    shoot(&mut app, "git-staging-folder");
+    shoot_if_asked(&mut app, "git-staging-folder");
     press(&mut app, row, true);
     assert_eq!(file_state(&app, &main), Some(true));
     assert_eq!(file_state(&app, &new), Some(true));

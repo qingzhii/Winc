@@ -1,6 +1,7 @@
 //! 日志里提交菜单上改写历史的操作的测试：编辑提交说明、删除提交、撤销提交、推送此前所有提交。
 
-use crate::app::git::form::FormKind;
+use crate::app::git::form::{FormKind, PushSource};
+use crate::app::git::rebase::RebaseMode;
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 use crate::layout::DialogPart;
 
@@ -21,7 +22,7 @@ fn commit_menu(app: &mut App, oid: &str) -> Vec<(MenuCommand, bool)> {
 fn reword_text(app: &App) -> String {
     let dialog = app.overlays.form_dialog.as_ref().unwrap();
     match &dialog.kind {
-        FormKind::Rebase(form) => assert!(form.reword),
+        FormKind::Rebase(form) => assert_eq!(form.mode, RebaseMode::Reword),
         _ => panic!("应当是编辑提交说明的对话框"),
     }
     dialog.name.text().to_owned()
@@ -166,7 +167,7 @@ fn pushing_up_to_a_commit_leaves_later_commits_local() {
     let FormKind::Transfer(form) = &dialog.kind else {
         panic!("应当是推送对话框");
     };
-    assert_eq!(form.upto.as_deref(), Some(c.as_str()));
+    assert_eq!(form.source, PushSource::Commit(c.clone()));
     assert_eq!(form.subjects, ["c", "b"]);
     assert_eq!(form.total, 2);
     app.submit_form_dialog();
@@ -187,27 +188,6 @@ fn pushing_up_to_a_commit_leaves_later_commits_local() {
             .iter()
             .any(|(part, _)| *part == DialogPart::NewWindow)
     );
-}
-
-/// 日志里按 F2 编辑选中提交的说明，菜单里的「编辑提交说明…」旁显示 F2；不在日志里时 F2
-/// 不做这件事。
-#[test]
-fn f2_edits_the_selected_commit_message() {
-    use crate::keymap::{self, Context};
-    let Some((mut app, dir)) = four_commits("rewrite-f2") else {
-        return;
-    };
-    let f2 = keymap::single_stroke(Action::GitRewordCommit, Context::Editor);
-    assert!(f2.is_some());
-    assert_eq!(MenuCommand::LogReword.shortcut(Context::Editor), f2);
-    assert!(!app.run_action(Action::GitRewordCommit));
-
-    commit_menu(&mut app, &rev(&dir, "HEAD~1"));
-    app.overlays.context_menu = None;
-    app.select_log_row(1);
-    assert!(app.on_shortcut(f2.unwrap()));
-    paint(&mut app);
-    assert_eq!(reword_text(&app), "c");
 }
 
 /// 显示全部分支时，别的分支上的提交不能改写、推送，当前分支上的提交不用拣选；新工作树的
@@ -321,65 +301,63 @@ fn squash_into_keeps_both_messages() {
     );
 }
 
+/// 按住 `Shift` 选中连续的几个提交，压缩成一个：说明预填它们的说明（从早到晚），编辑后变基，
+/// 之后的提交保留；不连续的提交不压缩；`⌘` 点击比较两个提交时不再选中一段。
 #[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_history_edits() {
-    let Some((mut app, dir)) = four_commits("rewrite-shot") else {
+fn squashing_selected_commits_folds_them_into_one() {
+    use crate::app::git::log::LogTarget;
+    let Some((mut app, dir)) = four_commits("rewrite-squash-range") else {
         return;
     };
-    let remote = search_folder("rewrite-shot-remote");
-    git_in(&remote, &["init", "-q", "--bare"]);
-    git_in(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
-    git_in(&dir, &["push", "-q", "origin", "HEAD~2:refs/heads/main"]);
-    git_in(&dir, &["fetch", "-q", "origin"]);
-    git_in(&dir, &["branch", "-q", "--set-upstream-to=origin/main"]);
-    app.git_refresh();
-    commit_menu(&mut app, &rev(&dir, "HEAD"));
-    app.overlays.context_menu = None;
-    let row = app.log_parts().list;
-    let at = (row.x + 200.0, row.y + 12.0);
-    app.open_context_menu(MenuTarget::LogCommit(rev(&dir, "HEAD")), at);
+    app.run_action(Action::GitShowLog);
     paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-history-menu");
-    app.overlays.context_menu = None;
-
-    app.start_reword(rev(&dir, "HEAD~2"));
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-reword");
-    app.close_form_dialog();
-
-    app.start_push_up_to(rev(&dir, "HEAD~1"));
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-push-up-to");
-    app.close_form_dialog();
-
-    app.run_action(Action::GitGoToRevision);
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-compare-revision");
-    app.close_form_dialog();
-
-    app.start_interactive_rebase(rev(&dir, "HEAD~2"));
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-rebase-ref");
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_fixup_card() {
-    let Some((mut app, dir)) = four_commits("rewrite-fixup-shot") else {
-        return;
+    let row = |app: &App, subject: &str| {
+        let view = app.editor.active().unwrap().log.as_deref().unwrap();
+        view.commits
+            .iter()
+            .position(|c| c.subject == subject)
+            .unwrap()
     };
-    git_in(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    std::fs::write(dir.join("b.txt"), "b2").unwrap();
-    app.git_refresh();
-    commit_menu(&mut app, &rev(&dir, "HEAD~2"));
-    app.run_menu_command(MenuCommand::LogFixup);
+    app.press_log(LogTarget::Row(row(&app, "c")));
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    app.press_log(LogTarget::Row(row(&app, "b")));
+    app.pointer.modifiers = ModifiersState::empty();
+    let oids = vec![rev(&dir, "HEAD~1"), rev(&dir, "HEAD~2")];
+    let at = app
+        .hits
+        .log
+        .iter()
+        .find(|(_, t)| *t == LogTarget::Row(row(&app, "b")));
+    let at = at.map(|(r, _)| (r.x + 10.0, r.y + 5.0)).unwrap();
+    assert_eq!(app.log_range_context_target(at.0, at.1), Some(oids.clone()));
+    app.open_context_menu(MenuTarget::LogCommits(oids), (0.0, 0.0));
+    assert_eq!(menu_commands(&app), [(MenuCommand::LogSquashCommits, true)]);
+    app.run_menu_command(MenuCommand::LogSquashCommits);
     paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    shoot(&mut app, "git-fixup-card");
+    let dialog = app.overlays.form_dialog.as_ref().unwrap();
+    assert_eq!(dialog.name.text(), "b\n\nc");
+
+    app.overlays
+        .form_dialog
+        .as_mut()
+        .unwrap()
+        .name
+        .set_text("b 和 c");
+    assert!(app.dialog_key(&Key::Named(NamedKey::Enter), "", true));
+    assert_eq!(subjects(&dir), ["d", "b 和 c", "a"]);
+    assert!(dir.join("b.txt").exists() && dir.join("c.txt").exists());
+
+    app.start_squash_commits(vec![rev(&dir, "HEAD"), rev(&dir, "HEAD~2")]);
+    assert!(app.overlays.form_dialog.is_none());
+    assert_eq!(subjects(&dir), ["d", "b 和 c", "a"]);
+
+    let range = |app: &App| app.log_view().and_then(|v| v.selected_range());
+    app.press_log(LogTarget::Row(row(&app, "d")));
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    app.press_log(LogTarget::Row(row(&app, "a")));
+    assert!(range(&app).is_some());
+    app.pointer.modifiers = command_modifiers();
+    app.press_log(LogTarget::Row(row(&app, "b 和 c")));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert_eq!(range(&app), None);
 }

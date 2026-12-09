@@ -1,5 +1,6 @@
 //! 最近打开的目录（`⌃R`）的测试：列出与筛选、再按一次往下选、打开、移除、已不存在的目录，
-//! 按住 `⌥` 在新窗口打开，以及同名目录的区分。
+//! 按住 `⌥` 在新窗口打开，开始页和项目名菜单中的入口；本窗口最近打开的文件（「打开最近的
+//! 文件」）。
 
 use super::*;
 use crate::keymap::Action;
@@ -13,28 +14,6 @@ fn canonical(path: &Path) -> PathBuf {
 /// 返回列出 `rows` 行时面板卡片的高度（逻辑像素）。
 fn card_height(rows: usize) -> f32 {
     crate::theme::BAR_HEIGHT + rows as f32 * PICKER_ROW + 2.0 * crate::app::PICKER_PAD
-}
-
-/// 「打开最近的目录」列出整个最近列表；项目名菜单只列前面的几个，开始页更少。
-#[test]
-fn only_open_recent_lists_the_whole_history() {
-    use crate::app::input::context_menu::MenuCommand;
-    use winc_config::{MAX_RECENT, RECENT_IN_MENU};
-    let mut app = blank_app(false);
-    for n in 0..MAX_RECENT + 5 {
-        app.state.remember(&PathBuf::from(format!("/project/{n}")));
-    }
-    assert_eq!(app.state.recent.len(), MAX_RECENT);
-
-    app.run_action(Action::OpenRecent);
-    assert_eq!(app.overlays.picker.hits.len(), MAX_RECENT);
-    app.close_picker();
-
-    app.open_project_menu();
-    let recent = (menu_commands(&app).into_iter())
-        .filter(|(command, _)| matches!(command, MenuCommand::OpenRecent(_)))
-        .count();
-    assert_eq!(recent, RECENT_IN_MENU);
 }
 
 #[test]
@@ -96,6 +75,35 @@ fn recent_folders_are_listed_filtered_and_opened_from_the_keyboard() {
     let _ = std::fs::remove_dir_all(charlie.parent().unwrap());
 }
 
+/// 最近记录列不全时，开始页列表末尾和项目名菜单中的「更多…」打开这个面板。
+#[test]
+fn more_in_the_start_page_and_the_project_menu_opens_the_panel() {
+    use crate::app::StartAction;
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
+
+    let mut app = blank_app(false);
+    let dir = std::env::temp_dir();
+    app.state.recent = (0..=winc_config::RECENT_IN_MENU)
+        .map(|i| dir.join(format!("winc-recent-more-{i}")))
+        .collect();
+    paint(&mut app);
+    let (rect, _) = *(app.hits.start.iter())
+        .find(|(_, action)| *action == StartAction::MoreRecent)
+        .unwrap();
+    app.on_mouse_move(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.overlays.picker.open && app.overlays.picker.folders);
+
+    app.close_picker();
+    app.open_context_menu(MenuTarget::Project, (10.0, 10.0));
+    let menu = app.overlays.context_menu.as_ref().unwrap();
+    let more = MenuEntry::Item(MenuCommand::MoreRecent, true);
+    assert!(menu.entries.contains(&more));
+    app.run_menu_command(MenuCommand::MoreRecent);
+    assert!(app.overlays.picker.open && app.overlays.picker.folders);
+}
+
 #[test]
 fn recent_folders_can_be_removed_and_opened_in_a_new_window() {
     let bravo = sample_folder("recent-window-bravo");
@@ -139,9 +147,8 @@ fn recent_folders_can_be_removed_and_opened_in_a_new_window() {
     assert!(app.editor.root().is_none());
     assert_eq!(app.state.recent, [canonical(&charlie)]);
     assert!(
-        app.notice
-            .text
-            .as_deref()
+        app.notices
+            .text()
             .is_some_and(|n| n.contains("已从最近列表中移除"))
     );
 
@@ -165,46 +172,6 @@ fn recent_folders_can_be_removed_and_opened_in_a_new_window() {
     let _ = std::fs::remove_dir_all(&charlie);
 }
 
-/// 截图：开着一个目录时按 `⌃R`，列出另外三个最近的目录和两个最近的文件，第二个目录名命中查询。
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_recent_folders() {
-    let alpha = search_folder("recent-shot-alpha");
-    let others = ["winc-site", "notes", "nest-recent/winc"].map(sample_folder);
-    let mut app = app_with(&alpha, false);
-    app.state.recent = std::iter::once(&alpha)
-        .chain(&others)
-        .map(|p| canonical(p.as_path()))
-        .collect();
-    let files = [others[1].join("short.rs"), others[0].join("a.txt")];
-    app.state.recent_files = files.iter().map(|p| canonical(p)).collect();
-    app.run_action(Action::OpenRecent);
-    shoot(&mut app, "recent-folders");
-    app.overlays.picker.input.set_text("winc");
-    app.picker_refresh();
-    shoot(&mut app, "recent-folders-filtered");
-
-    let _ = std::fs::remove_dir_all(&alpha);
-    let _ = std::fs::remove_dir_all(&others[0]);
-    let _ = std::fs::remove_dir_all(&others[1]);
-    let _ = std::fs::remove_dir_all(others[2].parent().unwrap());
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_same_named_recent_folders() {
-    let mut app = blank_app(false);
-    let deep = "/Volumes/archive/clients/very/long/path/to/the/workspaces";
-    app.state.recent = vec![
-        PathBuf::from(format!("{deep}/companyA/projects/winc")),
-        PathBuf::from("/Users/me/work/api"),
-        PathBuf::from(format!("{deep}/companyB/projects/winc")),
-    ];
-    shoot(&mut app, "recent-same-name-start");
-    app.open_recent_folders();
-    shoot(&mut app, "recent-same-name-picker");
-}
-
 /// 从窗口外打开的文件记入最近列表，在文件树里打开的不记；面板里文件排在目录之后，可以筛选、
 /// 打开、移除，已不存在的打开时移除并提示。
 #[test]
@@ -214,11 +181,7 @@ fn recent_files_follow_the_folders_in_the_panel() {
     let mut app = app_with(&alpha, false);
     app.state.recent = vec![canonical(&alpha), canonical(&bravo)];
     let outside = canonical(&bravo.join("short.rs"));
-    let target = crate::cli::Target {
-        path: outside.clone(),
-        line: None,
-        col: None,
-    };
+    let target = crate::cli::Target::path(outside.clone());
     app.open_files(&[target]);
     app.open_path(&alpha.join("src/main.rs"));
     assert_eq!(app.state.recent_files, std::slice::from_ref(&outside));
@@ -241,12 +204,61 @@ fn recent_files_follow_the_folders_in_the_panel() {
     app.close_picker();
 
     let gone = std::env::temp_dir().join("winc-recent-file-missing-zzz.rs");
-    app.state.remember_file(&gone);
+    app.state.remember_file(&gone, 1);
     app.run_action(Action::OpenRecent);
     app.overlays.picker.selected = 1;
     app.picker_accept();
     assert!(app.state.recent_files.is_empty());
-    assert_eq!(app.notice.kind, crate::app::NoticeKind::Warning);
+    assert_eq!(app.notices.kind(), Some(crate::app::NoticeKind::Warning));
     let _ = std::fs::remove_dir_all(&alpha);
     let _ = std::fs::remove_dir_all(&bravo);
+}
+
+/// 「打开最近的文件」只列本窗口在当前目录中打开过的其他文件，最近的在前；查询只在其中筛选。
+#[test]
+fn recent_files_list_what_this_window_opened_in_the_folder() {
+    let dir = search_folder("recent-file-list");
+    let other = sample_folder("recent-file-other");
+    let mut app = app_with(&dir, false);
+    for path in ["src/config.rs", "Cargo.toml", "a.txt", "src/main.rs"] {
+        app.open_path(&dir.join(path));
+    }
+    app.open_path(&other.join("short.rs"));
+    app.open_path(&dir.join("src/main.rs"));
+    let listed = |app: &App| -> Vec<String> {
+        let index = &app.overlays.picker.index;
+        let files = app
+            .overlays
+            .picker
+            .hits
+            .iter()
+            .filter_map(|&i| index.file(i));
+        files.map(|file| file.path.to_owned()).collect()
+    };
+
+    // 当前文件和其他目录中的文件不列出；第一条是上一个文件。
+    app.run_action(Action::OpenRecentFile);
+    assert!(app.overlays.picker.open && app.overlays.picker.recent_files);
+    assert_eq!(listed(&app), ["a.txt", "Cargo.toml", "src/config.rs"]);
+
+    // 列表打开时再执行一次选中下一条，回车打开。
+    app.run_action(Action::OpenRecentFile);
+    assert_eq!(app.overlays.picker.selected, 1);
+    app.picker_accept();
+    assert_eq!(app.editor.active().unwrap().name(), "Cargo.toml");
+
+    // 本窗口没有打开过的 `short.rs` 同样命中查询，但不列出。
+    app.run_action(Action::OpenRecentFile);
+    app.overlays.picker.input.set_text("rs");
+    app.picker_refresh();
+    let mut found = listed(&app);
+    found.sort();
+    assert_eq!(found, ["src/config.rs", "src/main.rs"]);
+
+    // 快速打开换成整个目录的文件。
+    app.run_action(Action::QuickOpen);
+    assert!(app.overlays.picker.open && !app.overlays.picker.recent_files);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
 }

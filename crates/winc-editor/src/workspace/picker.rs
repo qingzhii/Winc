@@ -16,12 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use winc_backend::remote::Exec;
 use winc_search::Probe;
-use winc_search::host::{self, Listing};
 
 use crate::background;
-use crate::workspace::tree::{HIDDEN, folder_prefixes, is_listed_file, walker};
+use crate::workspace::listing::probe_remote;
+use crate::workspace::tree::{folder_prefixes, is_listed_file, walker};
 use crate::workspace::watch::Changes;
 
 /// 索引收录的最大文件数（个，取自调参）。
@@ -273,6 +272,9 @@ pub struct FileIndex {
     files: Arc<Files>,
     /// 本窗口打开过、属于工作区但未被遍历收录的相对路径。排在索引文件的下标之后。
     opened: Vec<String>,
+    /// 快速打开中输入的工作区以外的文件：显示的路径（以 `/` 分隔）和完整路径，排在 `opened`
+    /// 之后，见 [`Self::outside`]。
+    outside: Option<(String, PathBuf)>,
     narrowing: Narrowing,
     /// 后台线程检查该标志，决定是否提前结束（换了工作区、关闭窗口、重新遍历时置位）。
     cancel: Option<Arc<AtomicBool>>,
@@ -544,6 +546,37 @@ impl FileIndex {
         query: &str,
         opened: impl Iterator<Item = &'a Path>,
     ) -> Vec<usize> {
+        self.keep_opened(opened);
+        self.search_files(query, self.quick_open_len())
+    }
+
+    /// 只在 `paths`（绝对路径）中查找，返回文件表下标：工作区外的路径不列出，文件表中没有的
+    /// （被忽略的文件）同 [`Self::search_with_opened`] 一样补入。
+    ///
+    /// 打分与快速打开相同，分数高的在前，同分时保持 `paths` 中的先后；查询为空时全部按 `paths`
+    /// 的先后列出。只为这几个路径打分，不遍历文件表。
+    pub fn search_among<'a>(
+        &mut self,
+        query: &str,
+        paths: impl Iterator<Item = &'a Path> + Clone,
+    ) -> Vec<usize> {
+        self.keep_opened(paths.clone());
+        let needle: Vec<char> = normalize(query).chars().collect();
+        let mut scratch = Scratch::default();
+        let mut scored: Vec<(u32, usize)> = paths
+            .filter_map(|path| self.position_of(path))
+            .filter_map(|index| match needle.is_empty() {
+                true => Some((0, index)),
+                false => score(&needle, self.file(index)?, &mut scratch).map(|s| (s, index)),
+            })
+            .collect();
+        // 稳定排序：同分时保持原来的先后。
+        scored.sort_by_key(|&(points, _)| std::cmp::Reverse(points));
+        scored.into_iter().map(|(_, index)| index).collect()
+    }
+
+    /// 把 `opened` 中在工作区里、文件表中没有的路径记为可查找的文件（排在文件表之后）。
+    fn keep_opened<'a>(&mut self, opened: impl Iterator<Item = &'a Path>) {
         let mut missing = std::mem::take(&mut self.opened);
         missing.clear();
         missing.extend(
@@ -554,7 +587,14 @@ impl FileIndex {
         missing.sort_unstable();
         missing.dedup();
         self.opened = missing;
-        self.search_files(query, self.quick_open_len())
+    }
+
+    /// 把工作区以外的文件 `path` 列为一项，返回它在快速打开结果中的下标；它不参与查找，
+    /// 下一次列出时换成新输入的。
+    pub fn outside(&mut self, path: PathBuf) -> usize {
+        let shown = path.to_string_lossy().replace('\\', "/");
+        self.outside = Some((shown, path));
+        self.quick_open_len()
     }
 
     /// 快速打开可匹配的文件总数，包括索引外的已访问文件。
@@ -655,15 +695,23 @@ impl FileIndex {
         if index < self.len() {
             return self.files.get(index);
         }
-        let path = self.opened.get(index - self.len())?.as_str();
+        let path = match self.opened.get(index - self.len()) {
+            Some(path) => path.as_str(),
+            None if index == self.quick_open_len() => self.outside.as_ref()?.0.as_str(),
+            None => return None,
+        };
         Some(IndexedFile {
             path,
             name: path.rsplit('/').next()?,
         })
     }
 
-    /// 返回文件表中第 `index` 个文件的绝对路径；越界或没有根目录时返回 `None`。
+    /// 返回快速打开结果中第 `index` 个文件的绝对路径；越界，或工作区里的文件而没有根目录时
+    /// 返回 `None`。
     pub fn absolute(&self, index: usize) -> Option<PathBuf> {
+        if index == self.quick_open_len() {
+            return self.outside.as_ref().map(|(_, path)| path.clone());
+        }
         let root = self.root.as_ref()?;
         let file = self.file(index)?;
         let inside = |(label, folder): &(String, PathBuf)| {

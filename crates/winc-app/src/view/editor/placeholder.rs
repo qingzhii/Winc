@@ -3,6 +3,7 @@
 use winc_i18n::t;
 
 use super::*;
+use crate::app::StartAction;
 
 /// 绘制编辑区不显示文本时的说明页：正中是描边的文档图标、一句原因和可用的操作按钮。
 ///
@@ -69,7 +70,7 @@ fn draw_page(
     const GAP: f32 = 8.0;
     const BAR: (f32, f32) = (200.0, 4.0);
 
-    let p = app.palette;
+    let p = &*app.palette;
     let icon_h = if editor.h >= 200.0 {
         ICON.1 + 18.0
     } else {
@@ -93,7 +94,7 @@ fn draw_page(
     let max = editor.w - 48.0;
     let message = ellipsize(frame, message, app.fonts.ui, max);
     let anchor = ellipsize(frame, anchor, app.fonts.ui, max);
-    let w = frame.measure(FontKind::Ui, app.fonts.ui, &anchor);
+    let w = frame.measure(Font::ui(app.fonts.ui), &anchor);
     let row = Rect::new(editor.x, y, editor.w, MESSAGE_H);
     ui_text(
         frame,
@@ -110,7 +111,7 @@ fn draw_page(
         let w = BAR.0.min(max);
         let track = Rect::new((cx - w / 2.0).round(), y, w.round(), BAR.1);
         let radius = BAR.1 / 2.0;
-        frame.rect_clipped(track, p.accent.alpha(p.accent.a * 0.3), radius, editor);
+        frame.rect_clipped(track, radius, p.accent.alpha(p.accent.a * 0.3), editor);
         let filled = Rect::new(
             track.x,
             y,
@@ -118,13 +119,13 @@ fn draw_page(
             BAR.1,
         );
         if filled.w > 0.0 {
-            frame.rect_clipped(filled, p.accent, radius, editor);
+            frame.rect_clipped(filled, radius, p.accent, editor);
         }
     }
 
     let widths: Vec<f32> = actions
         .iter()
-        .map(|(_, label)| frame.measure(FontKind::Ui, app.fonts.ui_small, label) + 24.0)
+        .map(|(_, label)| frame.measure(Font::ui(app.fonts.ui_small), label) + 24.0)
         .collect();
     let row_w = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
     let mut x = (cx - row_w / 2.0).round();
@@ -137,10 +138,10 @@ fn draw_page(
         } else {
             (p.selected_inactive, p.text)
         };
-        frame.rect_clipped(rect, background, RADIUS_ROW, editor);
+        frame.rect_clipped(rect, RADIUS_ROW, background, editor);
 
         if app.pointer.hover == Hover::Placeholder(action) {
-            frame.rect_clipped(rect, p.hover, RADIUS_ROW, editor);
+            frame.rect_clipped(rect, RADIUS_ROW, p.hover, editor);
         }
 
         ui_text_small(frame, app, rect.x + 12.0, rect, label, color, editor);
@@ -151,8 +152,9 @@ fn draw_page(
     app.hits.placeholder = hits;
 }
 
-/// 绘制打开了目录但没有标签时的欢迎页：几条常用操作，前面是图标，快捷键放在圆角键帽里。
-pub(super) fn draw_welcome(app: &App, frame: &mut Frame<'_>) {
+/// 绘制打开了目录但没有标签时的欢迎页：几条常用操作，前面是图标，快捷键放在圆角键帽里；
+/// 点击一项执行该命令，悬停时铺底色。
+pub(super) fn draw_welcome(app: &mut App, frame: &mut Frame<'_>) {
     #[derive(Clone, Copy)]
     enum Icon {
         Open,
@@ -208,15 +210,24 @@ pub(super) fn draw_welcome(app: &App, frame: &mut Frame<'_>) {
     const ROW: f32 = 36.0;
     const WIDTH: f32 = 280.0;
 
-    let p = app.palette;
+    let p = &*app.palette;
     let editor = app.layout.editor;
     let left = (editor.x + (editor.w - WIDTH) / 2.0).round();
     let top = (editor.y + (editor.h - items.len() as f32 * ROW) / 2.0).round();
 
+    let mut hits = Vec::with_capacity(items.len());
     for (i, (icon, action, key)) in items.into_iter().enumerate() {
         let row = Rect::new(left, top + i as f32 * ROW, WIDTH, ROW);
         let (cx, cy) = (row.x + 10.0, icon_center_y(app, row, app.fonts.ui));
         let color = p.text_muted;
+        // 悬停底色左右各多出 8，使图标与底色边缘留出间距；上下各收进 4，相邻两行的底色之间
+        // 留出空隙。点击范围与底色相同。
+        let target = StartAction::Command(key);
+        let pill = row.inset(-8.0, 4.0);
+        if app.pointer.hover == Hover::Start(target) {
+            frame.rect_clipped(pill, RADIUS_ROW, p.hover, editor);
+        }
+        hits.push((pill, target));
 
         match icon {
             Icon::Open => icons::folder(frame, (cx - 7.5, cy - 6.0), true, color, editor),
@@ -233,4 +244,5 @@ pub(super) fn draw_welcome(app: &App, frame: &mut Frame<'_>) {
             draw_keycap(app, frame, row, &key, editor);
         }
     }
+    app.hits.start = hits;
 }

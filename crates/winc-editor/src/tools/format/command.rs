@@ -18,7 +18,7 @@ pub(super) const RUST_EDITION: &str = "{rust-edition}";
 /// # Errors
 ///
 /// 单引号或双引号没有配对时返回错误说明。
-pub(super) fn split(command: &str, home: Option<&Path>) -> Result<Vec<String>, String> {
+pub(in crate::tools) fn split(command: &str, home: Option<&Path>) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current: Option<String> = None;
     let mut chars = command.chars().peekable();

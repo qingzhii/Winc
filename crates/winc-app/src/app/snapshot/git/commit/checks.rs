@@ -475,9 +475,12 @@ fn identical_changes_are_checked_one_by_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 提交视图里文件的右键菜单：未跟踪的文件可以加入 `.gitignore`，任何文件都可以单独储藏。
+/// 提交视图里文件的右键菜单：未跟踪的文件可以加入 `.gitignore` 或 `.git/info/exclude`，任何
+/// 文件都可以单独储藏。
 #[test]
 fn a_changed_file_can_be_ignored_or_stashed_from_its_menu() {
+    use winc_editor::git::IgnoreFile;
+
     use crate::app::git::commit::IgnoreKind;
     use crate::app::input::context_menu::MenuCommand::{GitIgnore, GitStashFiles};
     use crate::app::input::context_menu::MenuTarget;
@@ -490,20 +493,23 @@ fn a_changed_file_can_be_ignored_or_stashed_from_its_menu() {
         menu_commands(app).into_iter().map(|(c, _)| c).collect()
     };
 
-    // 已跟踪的文件没有「加入 .gitignore」；未跟踪的文件有三种范围。
+    // 已跟踪的文件没有忽略规则的子菜单；未跟踪的文件两个子菜单各有三种范围。
     let listed = commands(&mut app, &main);
     assert!(listed.contains(&GitStashFiles));
     assert!(
-        !listed.iter().any(|c| matches!(c, GitIgnore(_))),
+        !listed.iter().any(|c| matches!(c, GitIgnore(..))),
         "{listed:?}"
     );
     let listed = commands(&mut app, &new);
-    for kind in [IgnoreKind::File, IgnoreKind::Extension, IgnoreKind::Folder] {
-        assert!(listed.contains(&GitIgnore(kind)), "{kind:?} {listed:?}");
+    for file in [IgnoreFile::Gitignore, IgnoreFile::Exclude] {
+        for kind in [IgnoreKind::File, IgnoreKind::Extension, IgnoreKind::Folder] {
+            let item = GitIgnore(file, kind);
+            assert!(listed.contains(&item), "{item:?} {listed:?}");
+        }
     }
 
     // 忽略这一个文件：写入仓库根目录的 `.gitignore`，它不再列在更改中；重复忽略不重复写入。
-    app.run_menu_command(GitIgnore(IgnoreKind::File));
+    app.run_menu_command(GitIgnore(IgnoreFile::Gitignore, IgnoreKind::File));
     let ignore = root.join(".gitignore");
     assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "/src/new.rs\n");
     let listed_paths = |app: &App| -> Vec<PathBuf> {
@@ -511,7 +517,7 @@ fn a_changed_file_can_be_ignored_or_stashed_from_its_menu() {
         status.entries.iter().map(|e| e.path.clone()).collect()
     };
     assert_eq!(listed_paths(&app), [main.clone(), ignore.clone()]);
-    app.git_ignore(&new, IgnoreKind::File);
+    app.git_ignore(&new, IgnoreFile::Gitignore, IgnoreKind::File);
     assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "/src/new.rs\n");
 
     // 只储藏 `src/main.rs`：它恢复为上次提交的内容，`.gitignore` 仍在更改中。
@@ -525,6 +531,54 @@ fn a_changed_file_can_be_ignored_or_stashed_from_its_menu() {
     assert_eq!(listed_paths(&app), std::slice::from_ref(&ignore));
     assert_eq!(app.git.stashes.len(), 1);
     assert!(app.git.stashes[0].message.contains("只有 main"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 文件树和标签页中未跟踪的文件、文件树中含有未跟踪文件的目录有同样的两个子菜单，已跟踪的
+/// 文件没有；目录只能整个忽略。加入 `.git/info/exclude` 后目录中的文件不再列在更改中，
+/// `.gitignore` 不变。
+#[test]
+fn the_tree_and_tab_menus_ignore_untracked_files_and_folders() {
+    use winc_editor::git::IgnoreFile;
+
+    use crate::app::git::commit::IgnoreKind;
+    use crate::app::input::context_menu::MenuCommand::GitIgnore;
+    use crate::app::input::context_menu::MenuTarget;
+    let Some((mut app, root)) = git_app("git-tree-exclude", false) else {
+        return;
+    };
+    let out = root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("a.txt"), "").unwrap();
+    app.git_refresh();
+    let ignore_items = |app: &mut App, target: MenuTarget| -> Vec<_> {
+        app.open_context_menu(target, (0.0, 0.0));
+        let commands = menu_commands(app).into_iter().map(|(c, _)| c);
+        commands.filter(|c| matches!(c, GitIgnore(..))).collect()
+    };
+    let tree = |path: &Path| MenuTarget::Tree(Some(path.to_path_buf()));
+
+    assert_eq!(ignore_items(&mut app, tree(&root.join("src/main.rs"))), []);
+    let new = root.join("src/new.rs");
+    assert_eq!(ignore_items(&mut app, tree(&new)).len(), 6);
+    app.open_path(&new);
+    let id = app.editor.active().unwrap().id;
+    assert_eq!(ignore_items(&mut app, MenuTarget::Tab(id)).len(), 6);
+    let directory = |file| GitIgnore(file, IgnoreKind::Directory);
+    assert_eq!(
+        ignore_items(&mut app, tree(&out)),
+        [
+            directory(IgnoreFile::Gitignore),
+            directory(IgnoreFile::Exclude)
+        ]
+    );
+
+    app.run_menu_command(directory(IgnoreFile::Exclude));
+    let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+    assert!(exclude.ends_with("\n/out/\n"), "{exclude:?}");
+    let status = app.git.status.as_ref().unwrap();
+    assert!(!status.entries.iter().any(|e| e.path.starts_with(&out)));
+    assert!(!root.join(".gitignore").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -744,5 +798,47 @@ fn a_rename_staged_in_the_terminal_commits() {
     let files = String::from_utf8(out.stdout).unwrap();
     assert!(files.contains("src/settings.rs"), "{files}");
     assert!(!files.contains("src/config.rs"), "{files}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归（#622）：在终端里 `git rm` 删掉文件后提交。删除已经暂存，路径不在暂存区和工作区中，不再
+/// 交给 `git add`，否则暂存失败、无法提交。只取消跟踪（`git rm --cached`）时磁盘上的文件不再被
+/// 重新暂存，提交后它成为未跟踪的文件。
+#[test]
+fn deletions_staged_in_the_terminal_commit() {
+    let dir = search_folder("git-staged-deletion");
+    if !make_repo(&dir) {
+        return;
+    }
+    git_in(&dir, &["rm", "-q", "src/config.rs"]);
+    git_in(&dir, &["rm", "-q", "--cached", "Cargo.toml"]);
+    let mut app = app_with(&dir, false);
+    app.settings_toggle(Setting::GitModule);
+    if git_unusable(&app) {
+        return;
+    }
+    let root = app.git.root.clone().unwrap();
+    let status = app.git.status.clone().unwrap();
+    let deleted = |name: &str| {
+        let path = root.join(name);
+        (status.entries.iter()).any(|e| e.path == path && e.staged_deletion())
+    };
+    assert!(deleted("src/config.rs") && deleted("Cargo.toml"));
+
+    app.git.commit.message.set_text("remove config");
+    app.git_commit();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&root).args(args).output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    let files = git(&["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(!files.contains("src/config.rs"), "{files}");
+    assert!(!files.contains("Cargo.toml"), "{files}");
+    assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "remove config");
+    assert!(
+        root.join("Cargo.toml").exists(),
+        "只取消跟踪的文件留在磁盘上"
+    );
+    assert!(git(&["status", "--porcelain"]).contains("?? Cargo.toml"));
     let _ = std::fs::remove_dir_all(&dir);
 }

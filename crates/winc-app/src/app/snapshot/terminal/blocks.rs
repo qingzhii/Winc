@@ -23,13 +23,6 @@ fn command(cmd: &str, output: &[&str], exit: i32) -> String {
     out
 }
 
-/// 已按回车执行 `sleep 2`、尚无输出时的屏幕：光标停在下一行行首。
-fn sleeping() -> String {
-    format!(
-        "\x1b]133;A\x07$ \x1b]133;B\x07sleep 2\r\n\x1b]133;C;nonce={NONCE};cmdline_url=sleep%202\x07"
-    )
-}
-
 /// 当前目录（OSC 7）。
 fn cwd(dir: &std::path::Path) -> String {
     format!("\x1b]7;file://host{}\x07", dir.display())
@@ -174,55 +167,6 @@ fn the_menu_on_a_command_copies_it_and_its_output() {
 }
 
 #[test]
-fn a_running_command_band_stops_at_the_output() {
-    let dir = sample_folder("terminal-running-band");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let mut term = show_terminal(&mut app, &sleeping());
-    sync_blocks(&mut app, &mut term);
-    let t = tab(&app);
-    assert!(t.blocks[0].running());
-    // 色带只在命令那一行，不顺着下面的空行画到面板底。
-    assert_eq!(t.block_at(0), Some(0));
-    assert_eq!(t.block_at(1), None);
-    assert_eq!(t.block_at(5), None);
-
-    // 有了输出：跟着长到输出的最后一行。
-    term.feed(b"a\r\nb");
-    let frame = term.take_frame().unwrap();
-    app.terminal.tab_mut().unwrap().apply(frame);
-    let t = tab(&app);
-    assert_eq!(t.block_at(2), Some(0));
-    assert_eq!(t.block_at(3), None);
-
-    // 启动全屏程序（`top`）：备用屏的行不属于任何块，旁边不画色带和结果，也点不到。
-    term.feed(b"\x1b[?1049h\x1b[Hfull screen");
-    let frame = term.take_frame().unwrap();
-    app.terminal.tab_mut().unwrap().apply(frame);
-    let t = tab(&app);
-    assert_eq!(t.block_at(0), None);
-    assert_eq!(t.block_at(2), None);
-    let grid = app.terminal_grid();
-    assert_eq!(app.terminal_block_hit(grid.x - 4.0, grid.y + 2.0), None);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_terminal_running() {
-    let dir = sample_folder("terminal-running-shot");
-    for dark in [false, true] {
-        let mut app = app_with(&dir.join("short.rs"), dark);
-        let screen = [command("ls", &["a", "b"], 0), sleeping()].concat();
-        let mut term = show_terminal(&mut app, &screen);
-        sync_blocks(&mut app, &mut term);
-        let theme = if dark { "dark" } else { "light" };
-        shoot(&mut app, &format!("terminal-running-{theme}"));
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn command_jumps_walk_the_history_and_the_command_sticks_on_top() {
     let dir = sample_folder("terminal-jump");
     let mut app = app_with(&dir.join("short.rs"), false);
@@ -269,95 +213,6 @@ fn command_jumps_walk_the_history_and_the_command_sticks_on_top() {
     click(&mut app, (x, y));
     assert_eq!(tab(&app).top(), tab(&app).blocks[2].prompt);
     assert_eq!(tab(&app).sticky(), None);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn the_sticky_command_survives_a_width_change() {
-    let dir = sample_folder("terminal-sticky-width");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    // 还在运行的命令，输出比一屏多：看着最新的输出时它的命令行吸在顶上。
-    let mut screen = command("cargo build", &[], 0);
-    screen.push_str("\x1b]133;A\x07$ \x1b]133;B\x07cargo build\r\n\x1b]133;C\x07");
-    for i in 0..60 {
-        screen.push_str(&format!("out {i}\r\n"));
-    }
-    let mut term = show_terminal(&mut app, &screen);
-    sync_blocks(&mut app, &mut term);
-    serve(&mut app, &term);
-    let i = tab(&app).sticky().expect("命令吸在顶上");
-    assert!(
-        tab(&app)
-            .sticky_line(i)
-            .unwrap()
-            .text
-            .contains("cargo build")
-    );
-
-    // 改宽度：辅助进程重排，命令块与整屏的一帧一起到达，缓存失效；取回之前吸顶的仍是那一行。
-    let id = tab(&app).id;
-    let mut size = tab(&app).size;
-    size.cols -= 5;
-    term.resize(size);
-    sync_blocks(&mut app, &mut term);
-    let frame = term.take_frame().unwrap();
-    assert!(frame.full);
-    app.terminal_message(winc_pty::protocol::FromHelper::Frame { tab: id, frame });
-    let i = tab(&app).sticky().expect("命令还吸在顶上");
-    assert!(
-        tab(&app)
-            .sticky_line(i)
-            .unwrap()
-            .text
-            .contains("cargo build")
-    );
-    serve(&mut app, &term);
-    assert!(
-        tab(&app)
-            .sticky_line(i)
-            .unwrap()
-            .text
-            .contains("cargo build")
-    );
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn folding_while_scrolled_keeps_the_view_still() {
-    let dir = sample_folder("terminal-fold-scroll");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let mut screen = String::new();
-    for i in 0..4 {
-        let lines: Vec<String> = (0..12).map(|j| format!("{i}.{j}")).collect();
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        screen.push_str(&command(&format!("c{i}"), &lines, 0));
-    }
-    screen.push_str("\x1b]133;A\x07$ ");
-    let mut term = show_terminal(&mut app, &screen);
-    sync_blocks(&mut app, &mut term);
-
-    // 翻到第 2 条命令的提示符，折起它下面那条（在可见范围以下）：网格第一行不动。
-    let prompt = tab(&app).blocks[1].prompt;
-    app.terminal.tab_mut().unwrap().scroll_to(prompt, 0);
-    serve(&mut app, &term);
-    let id = tab(&app).blocks[2].id;
-    app.terminal.tab_mut().unwrap().set_folded(id, true);
-    assert_eq!(tab(&app).top(), prompt);
-    // 折起网格第一行所在的那条（⌥⌘[ 往上翻着时折的就是它）：折起的那一行停在顶上。
-    app.fold_terminal_output(true);
-    let t = tab(&app);
-    assert!(t.folded.contains(&t.blocks[1].id));
-    assert_eq!(t.top(), prompt);
-    assert!(matches!(t.view()[1], ViewRow::Fold(1, 12)));
-
-    // 查找翻到折起的输出里：先展开。
-    let hidden = tab(&app).blocks[2].output.unwrap() + 4;
-    app.terminal.tab_mut().unwrap().reveal(hidden);
-    let t = tab(&app);
-    assert!(!t.folded.contains(&t.blocks[2].id));
-    assert!(t.view().contains(&ViewRow::Line(hidden)));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -493,49 +348,7 @@ fn a_long_command_finishing_in_the_background_is_noticed() {
     assert_eq!(app.terminal.tabs[0].unseen, None, "回来时看到的就是它");
     app.window.focused = true;
     app.terminal_window_focused();
-    assert_eq!(
-        app.notice.text.as_deref(),
-        Some("「cargo build」已完成（12.4 s）")
-    );
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 后台标签重排（宽度改变）后命令块先到、整屏的那一帧要等该标签成为正在看的标签才到：命令
-/// 结束时仍然标记，块等那一帧到达后再替换，避免用新行号对应旧屏幕。
-#[test]
-fn blocks_ahead_of_their_frame_still_mark_a_background_tab() {
-    let dir = sample_folder("terminal-early-blocks");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let mut term = show_terminal(&mut app, "$ ");
-    let _ = add_tab(&mut app, "zsh", "$ ");
-    let running = Block {
-        id: 1,
-        output: Some(1),
-        text: "make".into(),
-        ..Block::default()
-    };
-    app.terminal_blocks(1, vec![running.clone()], false);
-    let done = Block {
-        end: Some(5),
-        exit: Some(0),
-        ..running.clone()
-    };
-    app.terminal_blocks(1, vec![done.clone()], true);
-    let tab = &app.terminal.tabs[0];
-    assert_eq!(tab.unseen, Some(false));
-    assert_eq!(tab.blocks, [running]);
-    // 同一批命令块再来一次（与那一帧一起）：不再计为一次结束。
-    app.terminal.tabs[0].unseen = None;
-    app.terminal_blocks(1, vec![done.clone()], true);
-    assert_eq!(app.terminal.tabs[0].unseen, None);
-
-    term.feed(b"x");
-    let frame = term.take_frame().unwrap();
-    app.terminal_message(winc_pty::protocol::FromHelper::Frame { tab: 1, frame });
-    let tab = &app.terminal.tabs[0];
-    assert_eq!(tab.blocks, [done]);
-    assert!(tab.early_blocks.is_none());
+    assert_eq!(app.notices.text(), Some("「cargo build」已完成（12.4 s）"));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -595,64 +408,6 @@ fn snapshot_terminal_blocks() {
 }
 
 #[test]
-fn rows_hidden_under_the_sticky_command_or_a_fold_are_not_shown() {
-    let dir = sample_folder("terminal-hidden-rows");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let mut screen = String::new();
-    for i in 0..4 {
-        let lines: Vec<String> = (0..12).map(|j| format!("https://e.com/{i}/{j}")).collect();
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        screen.push_str(&command(&format!("c{i}"), &lines, 0));
-    }
-    screen.push_str("\x1b]133;A\x07$ ");
-    let mut term = show_terminal(&mut app, &screen);
-    sync_blocks(&mut app, &mut term);
-
-    // 翻到第 2 条命令的输出中间：它的命令行吸在顶上，盖着网格第一行。
-    let output = tab(&app).blocks[1].output.unwrap();
-    app.terminal.tab_mut().unwrap().scroll_to(output + 4, 0);
-    serve(&mut app, &term);
-    assert_eq!(tab(&app).sticky(), Some(1));
-    assert!(!app.terminal_shows_line(cell_center(&app, 0, 0).1));
-    assert!(app.terminal_shows_line(cell_center(&app, 1, 0).1));
-
-    // ⌘ 悬停在吸顶的命令行上：底下那一行的网址看不见，不认。
-    app.pointer.modifiers = command_modifiers();
-    let (x, y) = cell_center(&app, 0, 3);
-    app.on_mouse_move(x, y);
-    app.update_terminal_link();
-    assert_eq!(app.terminal.link, None);
-    let (x, y) = cell_center(&app, 1, 3);
-    app.on_mouse_move(x, y);
-    app.update_terminal_link();
-    assert_eq!(app.terminal.link.as_ref().map(|l| l.line), Some(output + 5));
-    app.pointer.modifiers = winit::keyboard::ModifiersState::empty();
-
-    // 要露出的正是被盖着的那一行：翻过去。
-    app.terminal.tab_mut().unwrap().reveal(output + 4);
-    let t = tab(&app);
-    let at = t
-        .view()
-        .iter()
-        .position(|r| *r == ViewRow::Line(output + 4));
-    assert!(at.is_some_and(|at| at > 0 || t.sticky().is_none()));
-
-    // 折起的那一行：底下的字看不见。
-    let id = tab(&app).blocks[1].id;
-    app.terminal.tab_mut().unwrap().set_folded(id, true);
-    serve(&mut app, &term);
-    let t = tab(&app);
-    let row = t
-        .view()
-        .iter()
-        .position(|r| matches!(r, ViewRow::Fold(1, _)));
-    let row = row.expect("折起的那一行在网格上");
-    assert!(!app.terminal_shows_line(cell_center(&app, row, 0).1));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
 fn a_full_screen_program_starts_at_the_bottom_and_ends_f8_elsewhere() {
     let dir = sample_folder("terminal-alt-scroll");
     let mut app = app_with(&dir.join("short.rs"), false);
@@ -689,39 +444,5 @@ fn a_full_screen_program_starts_at_the_bottom_and_ends_f8_elsewhere() {
     app.activate_terminal_tab(1);
     assert!(app.terminal.errors.is_none());
 
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn a_single_line_of_output_is_not_folded() {
-    let dir = sample_folder("terminal-fold-one");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let screen = command("ls", &["only line"], 0);
-    let mut term = show_terminal(&mut app, &screen);
-    sync_blocks(&mut app, &mut term);
-
-    app.click_terminal_band(0);
-    app.fold_terminal_output(true);
-    assert!(tab(&app).folded.is_empty());
-
-    // 按住 ⇧ 选中输出不受影响。
-    app.pointer.modifiers = winit::keyboard::ModifiersState::SHIFT;
-    app.click_terminal_band(0);
-    assert!(tab(&app).selection.is_some());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn an_already_folded_block_can_still_be_unfolded() {
-    let dir = sample_folder("terminal-unfold-one");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let screen = command("ls", &["only line"], 0);
-    let mut term = show_terminal(&mut app, &screen);
-    sync_blocks(&mut app, &mut term);
-    let id = tab(&app).blocks[0].id;
-    app.terminal.tab_mut().unwrap().set_folded(id, true);
-
-    app.click_terminal_band(0);
-    assert!(tab(&app).folded.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }

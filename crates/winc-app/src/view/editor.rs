@@ -19,7 +19,7 @@ pub(in crate::view) use area::{blame_ages, draw_blame_cell};
 use area::draw_text_area;
 pub(super) use caret::*;
 pub(super) use glyphs::*;
-pub(crate) use minimap::MinimapRows;
+pub(crate) use minimap::MinimapCache;
 pub(in crate::view) use picture::*;
 pub(in crate::view) use placeholder::draw_waiting;
 use placeholder::*;
@@ -38,18 +38,48 @@ use winc_editor::PictureState;
 use winc_editor::Unsupported;
 use winc_i18n::t;
 use winc_preview::image::Source;
-use winc_syntax::{LineState, TokenKind};
+use winc_syntax::TokenKind;
 
 use super::*;
 use crate::app::{BraceKey, Focus, MARK_W, PlaceholderAction, fold_column, mark_x, ruler_rows};
 use crate::layout::{GIT_LANE, MARK_LANE, Ruler, editor_content_height};
 use crate::system;
 
-/// 每帧最多向后推算高亮状态的行数（行）。
+/// 行号栏里问题圆点的直径（逻辑像素，6）：LaTeX 编译出错的行和带语言服务器诊断的行。
 ///
-/// 取自调参：跳到长文件靠后的位置时推算分多帧完成，该行数与粘滞滚动的推算合计约 16 ms
-/// （约一次屏幕刷新），期间界面保持响应。
-pub(super) const HIGHLIGHT_BUDGET: usize = 4_000;
+/// 与书签标记同宽，放在书签的位置；诊断说明卡片中的级别圆点同样大小。
+pub(in crate::view) const PROBLEM_DOT: f32 = 6.0;
+
+/// 返回诊断级别的轻重，数值越大越严重；一行有多条诊断时，行号栏按最严重的一条着色。
+///
+/// 未标明级别的诊断按警告处理。
+pub(in crate::view) fn severity_rank(severity: Option<winc_lsp::Severity>) -> u8 {
+    use winc_lsp::Severity;
+    match severity {
+        Some(Severity::Error) => 3,
+        Some(Severity::Warning) | None => 2,
+        Some(Severity::Information) => 1,
+        Some(Severity::Hint) => 0,
+    }
+}
+
+/// 返回诊断级别在行号栏问题圆点和诊断说明中的颜色。
+///
+/// 未标明级别的诊断按警告着色。
+pub(in crate::view) fn severity_color(p: &Palette, severity: Option<winc_lsp::Severity>) -> Color {
+    use winc_lsp::Severity;
+    match severity {
+        Some(Severity::Error) => p.error,
+        Some(Severity::Warning) | None => p.warning,
+        Some(Severity::Information) => p.accent,
+        Some(Severity::Hint) => p.text_muted,
+    }
+}
+
+/// 每帧最多解析括号对的行数（行）。
+///
+/// 取自调参：跳到长文件靠后的位置时解析分多帧完成，期间界面保持响应。
+pub(super) const BRACKET_BUDGET: usize = 4_000;
 
 /// 查找匹配括号时，向前或向后最多扫描的字符数（字符）。
 ///
@@ -125,7 +155,7 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 let message = t!("editor-preview-failed", reason = reason);
                 let actions = [
                     (Retry, t!("editor-retry")),
-                    (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 ];
                 draw_placeholder(app, frame, message, &actions);
             }
@@ -173,7 +203,7 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 let message = t!("editor-preview-failed", reason = reason);
                 let actions = [
                     (Retry, t!("editor-retry")),
-                    (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 ];
                 draw_placeholder(app, frame, message, &actions);
             }
@@ -200,7 +230,7 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 let actions: &[(PlaceholderAction, &str)] = if workbook {
                     &[
                         (Retry, t!("editor-retry")),
-                        (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                        (OpenWithDefaultApp, t!("common-open-with-default-app")),
                     ]
                 } else {
                     &[(ShowSource, t!("editor-show-source"))]
@@ -224,7 +254,7 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
         }
         return None;
     }
-    // 分栏预览时缓存中保存的是右半部分的图片（`draw_split`），不清除。
+    // 分栏时保留预览图片的缓存供 `draw_split` 使用。
     if app.layout.split.w <= 0.0 {
         app.preview.picture_cache = None;
     }
@@ -260,12 +290,12 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
             Unsupported::Binary(_) => &[
                 (ShowHex, t!("editor-show-hex")),
                 (OpenAsText, t!("editor-open-anyway")),
-                (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],
             Unsupported::TooLarge(_) => &[
                 (ShowHex, t!("editor-show-hex")),
-                (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],
             Unsupported::Unreadable(_)
@@ -287,29 +317,3 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests;
-
-/// 长行的着色结果，跨帧复用。
-///
-/// 不换行时每个可见行都要为前 `MAX_LINE_CHARS` 个字符着色，一屏数十条超长行逐帧重新分析
-/// 会占去大部分帧时间。只缓存不短于 [`LONG_TOKENS_MIN`] 的行，最多 [`LONG_TOKENS_LINES`] 行，
-/// 按最近使用淘汰。
-#[derive(Default)]
-pub(crate) struct LineTokens {
-    pub(super) entries: Vec<(TokensKey, Vec<winc_syntax::Token>, winc_syntax::LineState)>,
-}
-
-/// [`LineTokens`] 的键：（文档，版本，行号，着色的字符数，行首状态，语言的标识）。
-pub(super) type TokensKey = (
-    winc_editor::DocumentId,
-    u64,
-    usize,
-    usize,
-    winc_syntax::LineState,
-    &'static str,
-);
-
-/// 着色结果需要缓存的行的最短长度（字符）：更短的行重新分析的开销可以忽略。
-pub(super) const LONG_TOKENS_MIN: usize = 1_000;
-
-/// [`LineTokens`] 最多缓存的行数（行）：足以容纳编辑区和缩略图同时显示的长行。
-pub(super) const LONG_TOKENS_LINES: usize = 512;

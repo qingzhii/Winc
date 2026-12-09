@@ -1,7 +1,8 @@
 //! 保存：把内容原子地写入文件，全部步骤在文件所在的机器上执行。
 //!
 //! 先写同目录下的临时文件，落盘后恢复原文件的权限和属组，再改名替换目标文件；断电或进程中止后
-//! 磁盘上是完整的旧文件或新文件。改名替换不可行或会改变文件属性时退回原地写入，见 [`save`]。
+//! 磁盘上是完整的旧文件或新文件。改名替换不可行、会改变文件属性或会移动桌面图标时退回原地写入，
+//! 见 [`save`]。
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use super::Metadata;
-use crate::local::{create_temporary, replace_file, sync_dir, sync_file};
+use crate::local::{create_temporary, is_desktop, replace_file, sync_dir, sync_file};
 use crate::{locate, remote};
 
 /// UTF-8 的字节序标记。
@@ -81,7 +82,8 @@ impl From<io::Error> for SaveError {
 /// 把 `write` 写出的内容保存到 `path`，返回写入后的文件信息。
 ///
 /// 文件所在的目录不存在时先创建。已有文件的权限和属组保留（macOS 上还有扩展属性和 ACL）；
-/// 新文件使用默认权限。写入失败时删除临时文件，目标文件不变。
+/// 新文件使用默认权限。写入失败时删除临时文件，目标文件不变。Windows 桌面上的已有文件在内容
+/// 全部在内存中时原地写入，图标保持原位。
 ///
 /// # Errors
 ///
@@ -119,7 +121,8 @@ pub fn save(
         return Err(SaveError::ReadOnly);
     }
     let in_place = options.in_memory && existing.is_some();
-    if in_place && options.prefer_in_place {
+    // 桌面上图标的位置按目录项记录：改名替换删除原有的目录项，图标会移到第一个空位。
+    if in_place && (options.prefer_in_place || is_desktop(dir)) {
         return Ok(write_in_place(path, options.bom, write)?);
     }
     if existing.as_ref().is_some_and(rename_changes_identity) {

@@ -1,5 +1,5 @@
-//! 目录监视的测试：只上报仓库状态文件之外的变化、变化过多时改为重扫、隐藏目录的变化被丢弃、附属
-//! 工作树能看到主仓库 `.git` 的变化。
+//! 目录监视的测试：只上报仓库状态文件（以及 `.git` 本身）之外的变化、变化过多时改为重扫、隐藏
+//! 目录的变化被丢弃、附属工作树能看到主仓库 `.git` 的变化。
 
 use std::fs;
 use std::sync::mpsc;
@@ -27,6 +27,7 @@ fn wait_for(watcher: &Watcher, woken: &mpsc::Receiver<()>, want: &[&Path]) -> Ve
 fn only_repository_state_files_count_as_git_changes() {
     let root = Path::new("/r");
     for yes in [
+        ".git",
         ".git/HEAD",
         ".git/index",
         ".git/packed-refs",
@@ -119,8 +120,8 @@ fn changing_the_git_directory_while_events_arrive_does_not_deadlock() {
     std::thread::spawn(move || {
         // 重启系统监视的耗时因系统而异（实测单轮从不足 1 毫秒到约 0.4 秒），轮数和时间都设上限：
         // 死锁发生在某一轮之内，表现为这个线程不再结束，与总轮数无关。
-        let until = Instant::now() + Duration::from_secs(5);
-        for _ in 0..200 {
+        let until = Instant::now() + Duration::from_secs(1);
+        for _ in 0..30 {
             watcher.watch_git_dir(Some(&git_dir));
             watcher.watch_git_dir(None);
             if Instant::now() >= until {

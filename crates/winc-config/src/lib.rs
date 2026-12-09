@@ -14,10 +14,11 @@ mod state;
 mod version;
 
 pub use config::{
-    AiProtocol, AutoSave, BackgroundFit, Backup, Config, CursorStyle, FolderDrop, Imported,
-    LogPlacement, OptionAsMeta, PullMode, RenderWhitespace, Saved, SearchStyle, SmoothCaret,
-    TerminalRightClick, TextWidth, ThemeChoice, VimClipboard, VimMapMode, VimMapping, WorktreeOpen,
-    config_path, export_config, import_config,
+    AiProtocol, AutoPair, AutoPairs, AutoSave, BackgroundFit, Backup, BracketGuides, Config,
+    CursorStyle, FolderDrop, Imported, LogPlacement, LspServer, OptionAsMeta, OutlinePosition,
+    PullMode, RenderWhitespace, Saved, SearchStyle, SmoothCaret, SplitPosition, TerminalRightClick,
+    TextWidth, ThemeChoice, TreeSortOrder, VimClipboard, VimMapMode, VimMapping, WorktreeOpen,
+    config_path, export_config, import_config, project_config_path, themes_dir,
 };
 pub use font::{FontRequest, font_list, resolve_font, resolve_font_list};
 pub use json::Json;
@@ -27,13 +28,13 @@ pub use project::{
 };
 pub use run::{
     RunConfig, affects_detected_configs, create_run_configs, detected_run_configs,
-    load_run_configs, run_configs_path,
+    load_run_configs, python_tool, run_configs_path,
 };
 pub use state::writer as state_writer;
 pub use state::{
-    BADGE_COLORS, FilePlace, MAX_COMMIT_MESSAGES, MAX_PLACES, MAX_RECENT, MAX_RECENT_FILES,
-    MAX_SESSIONS, PaneNode, RECENT_IN_MENU, Session, SessionPane, SessionPanes,
-    SessionRepositories, State, Tab, TerminalEditor, TerminalGroup, TerminalSession, WindowFrame,
-    state_path,
+    AuxKind, AuxPanel, AuxSearch, AuxSession, BADGE_COLORS, FilePlace, MAX_COMMIT_MESSAGES,
+    MAX_PLACES, MAX_RECENT, MAX_RECENT_FILES, MAX_SESSIONS, PaneNode, RECENT_IN_MENU, Session,
+    SessionPane, SessionPanes, SessionRepositories, State, Tab, TerminalEditor, TerminalGroup,
+    TerminalSession, WindowFrame, state_path, terminal_outputs_dir,
 };
 pub use version::compare_versions;

@@ -55,6 +55,19 @@ fn the_current_worktree_main_and_held_branches() {
 }
 
 #[test]
-fn a_worktree_is_named_after_its_folder() {
-    assert_eq!(worktree_name(&worktree("/r/winc.git", None)), "winc");
+fn location_prefix_uses_the_displayed_path_separator() {
+    for (path, separator, expected) in [
+        (r"C:\src\Winc.worktrees", '\\', r"C:\src\Winc.worktrees\"),
+        (r"C:\", '\\', r"C:\"),
+        ("C:/src/Winc.worktrees", '\\', "C:/src/Winc.worktrees/"),
+        ("host:/src/Winc.worktrees", '/', "host:/src/Winc.worktrees/"),
+        (
+            "//wsl.localhost/Ubuntu/home/me",
+            '/',
+            "//wsl.localhost/Ubuntu/home/me/",
+        ),
+        ("host:/", '/', "host:/"),
+    ] {
+        assert_eq!(directory_prefix(path.to_owned(), separator), expected);
+    }
 }

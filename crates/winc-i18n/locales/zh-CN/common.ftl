@@ -6,6 +6,7 @@ common-open = 打开
 common-save = 保存
 common-save-as-label = 存储为：
 common-list-separator = 、
+common-open-with-default-app = 用默认应用打开
 common-reveal-in-finder = 在访达中显示
 common-reveal-in-folder = { $platform ->
     [windows] 在文件资源管理器中显示

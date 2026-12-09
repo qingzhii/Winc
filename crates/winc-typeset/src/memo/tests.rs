@@ -6,7 +6,7 @@ use super::*;
 fn sweep_drops_entries_no_block_uses() {
     let mut memo = Memo::default();
     for k in 0..(SLACK as u64 + 10) {
-        memo.measures.insert(k, (0.0, 0.0));
+        memo.measures.insert(k, (0.0, 0.0, 0.0));
     }
     // 旧条目未达到上限时不清理。
     let many: Vec<u64> = (0..10).collect();

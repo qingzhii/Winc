@@ -25,10 +25,6 @@ desktop-file-validate "$appdir/usr/share/applications/winc.desktop"
 deb="$workdir/deb"
 mkdir -p "$deb/DEBIAN" "$deb/usr/share/doc/winc" "$bundle/deb" "$bundle/appimage"
 cp -a "$appdir/usr" "$deb/"
-# The remote server is uploaded to Linux hosts, never run from here: it lives beside the libraries,
-# not on the PATH. Both architectures ship in every package.
-servers=("$root/target/remote-server/winc-server-Linux-x86_64" "$root/target/remote-server/winc-server-Linux-aarch64")
-install -Dm755 "${servers[@]}" -t "$deb/usr/lib/winc"
 # File manager context menus and the winc:// link handler belong to the installed package only: the
 # AppImage installs nothing.
 install -m644 release/linux/winc-url-handler.desktop "$deb/usr/share/applications/"
@@ -61,11 +57,8 @@ APPIMAGE_EXTRACT_AND_RUN=1 "$tools/linuxdeploy.AppImage" --appimage-extract-and-
   --desktop-file "$appdir/usr/share/applications/winc.desktop" \
   --icon-file "$appdir/usr/share/icons/hicolor/256x256/apps/winc.png" \
   --exclude-library 'libwayland-*' 2>&1 | tee "${LINUXDEPLOY_DEBUG_LOG:-$workdir/linuxdeploy.log}"
-# Added after linuxdeploy: it would otherwise treat the static servers as libraries to patch.
-install -Dm755 "${servers[@]}" -t "$appdir/usr/lib/winc"
 rm -f "$appdir/AppRun"
 install -m755 release/linux/AppRun "$appdir/AppRun"
-# The AppDir holds servers for two architectures, so appimagetool cannot infer the architecture of
-# the AppImage from the files in it and needs it named.
+# The architecture of the AppImage is named rather than inferred from the files in the AppDir.
 ARCH="$machine" APPIMAGE_EXTRACT_AND_RUN=1 "$tools/appimagetool.AppImage" --appimage-extract-and-run \
   --runtime-file "$tools/runtime" "$appdir" "$bundle/appimage/$stem.AppImage"

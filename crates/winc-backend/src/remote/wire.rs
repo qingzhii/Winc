@@ -16,7 +16,7 @@ use crate::fs::{Kind, Metadata, Stamp, Unix};
 /// 不一致说明远端的程序不是这一版安装包上传的。
 ///
 /// 只在已发布的版本之后帧的格式或含义有变化时加一，与本程序的版本号无关。
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 /// 输出按需发送的命令尚未被读走的标准输出的上限（字节，2 MiB）。
 ///
 /// 对端发出该字节数之后等本机读走再发（[`kind::CREDIT`]），未读的输出不会在本机越积越多。取值
@@ -56,6 +56,10 @@ pub(crate) mod kind {
     /// 允许请求号相同、输出按需发送的 [`EXEC`] 再发送若干字节的标准输出：载荷是字节数
     /// （`u32`），没有应答。见 [`WINDOW`](super::WINDOW)。
     pub(crate) const CREDIT: u8 = 26;
+    /// 写入请求号相同、保持输入打开的 [`EXEC`] 的标准输入：载荷是要写入的字节，没有应答。
+    pub(crate) const INPUT: u8 = 27;
+    /// 关闭请求号相同、保持输入打开的 [`EXEC`] 的标准输入：没有载荷，没有应答。
+    pub(crate) const INPUT_END: u8 = 28;
     /// 读取符号链接的目标：载荷是路径，应答是目标的原始字节。
     pub(crate) const READ_LINK: u8 = 8;
     /// 创建目录：载荷是路径和是否连同各级上级目录一起创建（`u8`），应答为空。
@@ -147,8 +151,7 @@ pub(crate) const SELF: &[u8] = b"winc:self";
 
 /// 载荷超过 [`MAX_FRAME`] 时返回 [`io::ErrorKind::InvalidInput`]，不写出任何字节；其余与写入相同。
 /// 是否载荷 `payload` 能装进一帧（连同类型和请求号不超过 [`MAX_FRAME`]）；服务进程应答前
-/// 检查，它只在 Unix 上运行。
-#[cfg(unix)]
+/// 检查。
 pub(crate) fn fits_frame(payload: &[u8]) -> bool {
     HEADER + payload.len() <= MAX_FRAME
 }
@@ -294,7 +297,6 @@ impl<'a> Reader<'a> {
 }
 
 /// 把文件信息写入 `out`。
-#[cfg(any(unix, test))]
 pub(crate) fn write_metadata(out: Writer, metadata: &Metadata) -> Writer {
     let stamp = metadata.modified.unwrap_or(Stamp { secs: 0, nanos: 0 });
     let unix = metadata.unix.unwrap_or(Unix {
@@ -349,7 +351,6 @@ pub(crate) fn read_metadata(input: &mut Reader<'_>) -> io::Result<Metadata> {
 }
 
 /// 把种类写成一个字节。
-#[cfg(any(unix, test))]
 pub(crate) fn kind_byte(kind: Kind) -> u8 {
     match kind {
         Kind::File => 0,
@@ -388,7 +389,6 @@ const ERROR_KINDS: [io::ErrorKind; 13] = [
 ];
 
 /// 把错误编码为 [`kind::ERROR`] 的载荷：种类和说明。
-#[cfg(any(unix, test))]
 pub(crate) fn encode_error(error: &io::Error) -> Vec<u8> {
     let code = ERROR_KINDS
         .iter()

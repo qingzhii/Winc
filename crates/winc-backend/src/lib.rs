@@ -9,6 +9,7 @@
 #[cfg(any(windows, test))]
 mod escape;
 pub mod fs;
+pub mod host_path;
 pub mod local;
 mod path;
 pub mod remote;

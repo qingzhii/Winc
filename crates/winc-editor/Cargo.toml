@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 winc-backend.workspace = true
 winc-core.workspace = true
+winc-lsp.workspace = true
 winc-search.workspace = true
 winc-syntax.workspace = true
 winc-config.workspace = true

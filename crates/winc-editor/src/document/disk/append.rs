@@ -191,6 +191,7 @@ impl Document {
                 self.revision += 1;
             }
         }
+        self.reset_lsp_text();
         self.history.mark_saved();
     }
 

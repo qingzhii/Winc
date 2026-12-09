@@ -6,6 +6,7 @@
 mod command;
 mod host;
 mod keys;
+mod preview;
 mod side;
 mod workspace;
 
@@ -18,14 +19,16 @@ use winc_editor::{Command, Document, DocumentId, ModalPattern};
 use winc_i18n::t;
 use winc_vim::{Clipboard, Input, Message, Mode, Place, Prompt, Query, Shared, Vim, VisualKind};
 
+pub(in crate::app) use command::VimFind;
 pub(crate) use command::VimList;
 use host::{Clip, Deferred, DocHost, View, visible_lines};
+use preview::{PreviewView, preview_row};
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::app::{App, Focus, PromptKind};
-use winc_render::Rect;
+use cpui_render::Rect;
 
 /// 返回各窗口共用的 Vim 状态，首次调用时创建。
 fn shared() -> MutexGuard<'static, Shared> {
@@ -80,6 +83,8 @@ pub(crate) struct VimState {
     side_scrolled: f64,
     /// 列表中已输入的前缀键：`g` 或 `Ctrl-W`。
     list_prefix: Option<char>,
+    /// 文件树是否在可视选择中（`v`）。
+    tree_visual: bool,
 }
 
 /// 光标的形状。
@@ -282,11 +287,20 @@ impl App {
         }
     }
 
-    /// 当前焦点与文档是否适用 Vim 模式：焦点在编辑区，文档以文本显示，或者光标在差异中只读
-    /// 的一侧。
+    /// 当前焦点与文档是否适用 Vim 模式：焦点在编辑区，文档以文本显示或以可编辑的 Markdown
+    /// 预览显示，或者光标在差异中只读的一侧。
     fn vim_applies(&self) -> bool {
+        // 就地重命名期间按键照常输入名称，Vim 层暂不作用。
         self.focus == Focus::Editor
-            && (self.vim_document().is_some_and(Document::shows_text) || self.vim_side().is_some())
+            && !self.lsp_renaming()
+            && (self.vim_document().is_some_and(Document::shows_text)
+                || self.vim_in_preview()
+                || self.vim_side().is_some())
+    }
+
+    /// Vim 层是否作用于可编辑的 Markdown 预览：预览占满编辑区、可以编辑且已经排版。
+    fn vim_in_preview(&self) -> bool {
+        self.markdown_live() && self.preview.markdown.layout.is_some() && !self.diff_active()
     }
 
     /// 「快捷键」页的一行中是否有被 Vim 层占用的键，见 [`Self::vim_taken_key`]。
@@ -340,6 +354,11 @@ impl App {
         self.editor.documents.get(self.vim_target()?)
     }
 
+    /// Vim 模式是否开着且不在插入模式：不论 Vim 层眼下是否作用于当前焦点。
+    pub(in crate::app) fn vim_outside_insert(&self) -> bool {
+        (self.vim.as_ref()).is_some_and(|state| state.vim.mode() != Mode::Insert)
+    }
+
     /// 返回 Vim 层的模式；Vim 模式关闭或不适用于当前文档时返回 `None`。
     pub(crate) fn vim_mode(&self) -> Option<Mode> {
         let state = self.vim.as_ref()?;
@@ -364,8 +383,9 @@ impl App {
     /// 返回 Vim 模式下光标的位置与形状；使用普通的竖线光标时（关闭、不适用、插入模式）返回
     /// `None`。
     pub(crate) fn vim_caret(&self) -> Option<(usize, CaretShape)> {
-        let state = self.vim.as_ref()?;
-        let doc = self.editor.active().filter(|doc| doc.shows_text())?;
+        let state = self.vim.as_ref().filter(|_| !self.lsp_renaming())?;
+        let shown = |doc: &&Document| doc.shows_text() || self.vim_in_preview();
+        let doc = self.editor.active().filter(shown)?;
         if state.doc != Some(doc.id) || state.side.is_some() {
             return None;
         }
@@ -400,6 +420,9 @@ impl App {
     /// `None`。
     pub(crate) fn vim_status(&self) -> Option<String> {
         let state = self.vim.as_ref()?;
+        if self.focus == Focus::Tree && state.tree_visual {
+            return Some(t!("workspace-status-vim-visual").to_owned());
+        }
         if !self.vim_applies() {
             return None;
         }
@@ -445,6 +468,7 @@ impl App {
         };
         View {
             tab_width,
+            auto_pairs: self.config.auto_pairs,
             page: rows.saturating_sub(1).max(1),
             visible,
             text_width: ((self.layout.text.w / self.metrics.cell.max(1.0)) as usize).max(1),
@@ -452,7 +476,7 @@ impl App {
             max_scroll: self.max_scroll_line(),
             cell: self.metrics.cell,
             scroll_off: self.vim_scroll_off(),
-            numbers: self.config.line_numbers != Some(false),
+            numbers: self.line_numbers_shown(),
             whitespace: self.config.render_whitespace == Some(winc_config::RenderWhitespace::All),
             relative: self.vim_relative(),
         }
@@ -482,6 +506,7 @@ impl App {
                     messages: Vec::new(),
                     pattern: &mut state.pattern,
                     deferred: Vec::new(),
+                    preview: None,
                 };
                 state.vim.reset(&mut host);
             }
@@ -511,7 +536,26 @@ impl App {
             None => 0.0,
         };
         let index = self.vim_target();
+        let in_preview = state.side.is_none() && self.vim_in_preview();
+        let caret = self.vim_document().and_then(|doc| {
+            let rope = doc.text().rope()?;
+            let head = rope.char_to_byte(doc.selection.head.min(rope.len_chars()));
+            Some((doc.revision, head))
+        });
         let clip = Clip(&mut self.clipboard);
+        let markdown = &self.preview.markdown;
+        let preview = (markdown.layout.as_ref())
+            .zip(caret)
+            .filter(|_| in_preview)
+            .map(|(laid, (revision, head))| PreviewView {
+                laid,
+                revision,
+                scroll: markdown.scroll(),
+                height: markdown.area.h,
+                max_scroll: markdown.max_scroll(),
+                row: preview_row(laid, head),
+                goal: std::cell::Cell::new(markdown.goal),
+            });
         let doc = match &mut state.side {
             Some(held) => &mut held.doc,
             None => self.editor.documents.get_mut(index?)?,
@@ -523,10 +567,15 @@ impl App {
             messages: Vec::new(),
             pattern: &mut state.pattern,
             deferred: Vec::new(),
+            preview,
         };
         let result = f(&mut state.vim, &mut shared(), &mut host);
         state.seen = Some((host.doc.selection, host.doc.revision));
+        let goal = host.preview.as_ref().map(|preview| preview.goal.get());
         let (messages, deferred) = (host.messages, host.deferred);
+        if let Some(goal) = goal {
+            self.preview.markdown.goal = goal;
+        }
         if let Some(held) = &state.side {
             state.side_scrolled = self.vim_side_push(held, top);
         }
@@ -570,9 +619,11 @@ impl App {
         if state.marked != active && self.vim_attach_marks() {
             state.marked = active;
         }
-        // 查找模式的输入条：输入的文本变化时即时跳转；输入条被其他操作关闭时放弃输入。
+        // 查找模式的输入条：输入的文本变化时即时跳转；输入条被其他操作关闭时放弃输入。由查找条
+        // 输入时匹配由查找条显示，回车时才交给 Vim。
         let prompting = self.vim_prompt_open() && self.focus == Focus::Prompt;
-        if state.vim.prompt().is_some() {
+        let finding = self.bars.find.vim.is_some() && self.focus == Focus::Search;
+        if state.vim.prompt().is_some() && !finding {
             if prompting {
                 let text = (self.bars.goto_input.as_ref()).map(|field| field.text().to_owned());
                 let searching = self.bars.prompt_kind != PromptKind::VimCommand;
@@ -598,6 +649,9 @@ impl App {
                 state.vim.prompt_abandon();
                 state.previewed = None;
             }
+        }
+        if !finding {
+            self.bars.find.vim = None;
         }
         if state.vim.prompt().is_some() {
             self.vim = Some(state);
@@ -835,6 +889,7 @@ impl App {
                 Deferred::App(command) => self.vim_run_app(command),
                 Deferred::Yanked(from, to) => self.vim_flash_yank(from, to),
                 Deferred::GlobalMark(name, pos) => self.vim_set_global_mark(name, pos),
+                Deferred::PreviewScroll(y) => self.preview.markdown.scroll_to(y),
             }
         }
         if let Some(message) = messages.last() {
@@ -862,8 +917,9 @@ impl App {
         {
             self.relayout();
         }
-        // 滚动命令已把所在行放到指定的位置，不再为光标调整滚动位置。
-        if !revealed {
+        // 滚动命令已把所在行放到指定的位置，不再为光标调整滚动位置；预览在排版之后滚动到光标
+        // （见 [`App::follow_live_caret`]）。
+        if !revealed && !self.vim_in_preview() {
             self.ensure_caret_visible();
             self.vim_keep_margin();
         }
@@ -938,6 +994,9 @@ impl App {
 
     /// 把 `query` 设为查找条的查找内容：查找条与 Vim 层的查找是同一份查找状态。
     fn vim_set_highlight(&mut self, query: &Query) {
+        self.bars
+            .search
+            .set_include_empty_matches(self.bars.find.open);
         self.bars.search.query.clone_from(&query.regex);
         self.bars.search.regex = true;
         self.bars.search.case_sensitive = !query.ignore_case;
@@ -963,6 +1022,9 @@ impl App {
 
     /// 纵向滚动到第 `line` 行位于窗口的 `place`；窗口顶部被固定显示的行占用的部分不算。
     fn vim_reveal(&mut self, line: usize, place: Place) {
+        if self.vim_in_preview() {
+            return self.vim_reveal_in_preview(line, place);
+        }
         let visible = self.visible_lines() as f64;
         let top = (self.sticky_depth(line) as f64).max(1.0);
         let max = self.max_scroll_line();

@@ -15,6 +15,43 @@ use super::branch::{Then, local_name};
 use crate::app::NoticeKind;
 use crate::app::{AlertButton, App, UserEvent};
 
+/// 返回工作树路径的显示文本，发行版路径使用斜杠。
+pub(crate) fn worktree_display_path(path: &Path, root: Option<&Path>) -> String {
+    let text = winc_editor::display_path(path, root);
+    if winc_editor::wsl::locate_here(path).is_some() {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// 返回工作树位置中分支名称占位符之前的目录。
+pub(crate) fn worktree_location_prefix(path: &Path) -> String {
+    let separator = if winc_editor::git::runs_here(path) {
+        std::path::MAIN_SEPARATOR
+    } else {
+        '/'
+    };
+    directory_prefix(worktree_display_path(path, None), separator)
+}
+
+/// 给显示的目录补上末尾分隔符。
+/// Windows 路径允许两种斜杠，沿用文本中最后出现的分隔符以保持相邻写法一致。
+fn directory_prefix(mut text: String, separator: char) -> String {
+    let separator = if separator == '\\' {
+        text.chars()
+            .rev()
+            .find(|&ch| ch == '\\' || ch == '/')
+            .unwrap_or(separator)
+    } else {
+        separator
+    };
+    if !text.ends_with(separator) {
+        text.push(separator);
+    }
+    text
+}
+
 /// 新建工作树对话框里输入的名字指的是什么。
 pub(crate) enum NameTarget {
     /// 还没有这个分支：从当前分支新建。
@@ -109,6 +146,12 @@ impl App {
     /// 不变。打开的目录里有多个仓库时项目就是这个目录。没有打开目录时为 `None`。
     pub(crate) fn project_name(&self) -> Option<String> {
         let folder = self.editor.workspace.as_ref()?;
+        if let Some(alias) = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+        {
+            return Some(alias.to_owned());
+        }
         let main = (self.editor.root() == self.git.root.as_deref())
             .then(|| self.git.main_worktree())
             .flatten();
@@ -199,6 +242,10 @@ impl App {
         let Some(name) = self.editor.workspace.as_ref().map(|ws| ws.name.as_str()) else {
             return;
         };
+        let name = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+            .unwrap_or(name);
         let name = if self.project_unsaved() {
             winc_i18n::t!("workspace-title-unsaved", name = name)
         } else {
@@ -235,9 +282,9 @@ impl App {
         let anchor = main.map(winc_editor::git::worktree_anchor);
         match anchor.as_deref().and_then(Path::parent) {
             Some(parent) if self.config.git_worktree_root.is_none() => {
-                winc_editor::display_path(&dir, Some(parent))
+                worktree_display_path(&dir, Some(parent))
             }
-            _ => winc_editor::display_path(&dir, None),
+            _ => worktree_display_path(&dir, None),
         }
     }
 

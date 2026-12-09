@@ -98,6 +98,13 @@ impl Entry {
             .filter(|_| self.staged != Some(Change::Renamed))
     }
 
+    /// 是否是已暂存的删除：暂存区里记了删除、工作区没有别的变化。
+    ///
+    /// 这样的文件不必再暂存（暂存的就是这条删除），提交时一并写入仓库。
+    pub fn staged_deletion(&self) -> bool {
+        self.staged == Some(Change::Deleted) && self.unstaged.is_none()
+    }
+
     /// 在文件树里显示的状态：两项中优先级更高的一项。
     pub fn shown(&self) -> Change {
         match (self.staged, self.unstaged) {

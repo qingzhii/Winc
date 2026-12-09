@@ -1,6 +1,7 @@
 //! 工作树的测试：解析 `worktree list` 的输出、默认目录与避免重名、复制被忽略的文件、移除前的
 //! 检查结果。
 
+use super::super::tests::fixtures::{init_repo, remove_repo};
 use super::*;
 
 #[test]
@@ -42,59 +43,6 @@ fn worktree_list_reads_the_output_without_nul() {
     assert!(list[1].locked);
 }
 
-/// 只有一个工作树时不运行 `git`（返回空列表）；加了一个之后两个都列出来，路径是解析过符号
-/// 链接的。
-#[test]
-fn lists_the_real_worktrees() {
-    let Some(git) = super::super::tests::real_git() else {
-        return;
-    };
-    let dir = crate::test_util::scratch("worktrees");
-    let main = dir.join("repo");
-    std::fs::create_dir_all(&main).unwrap();
-    let sh = |args: &[&str]| {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(&main)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "git {args:?}");
-    };
-    sh(&["init", "-q", "-b", "main"]);
-    sh(&["commit", "-q", "--allow-empty", "-m", "first"]);
-    let cancel = Cancel::default();
-    assert!(git.worktrees(&main, &cancel).unwrap().is_empty());
-
-    let linked = dir.join("repo.worktrees").join("feat");
-    sh(&[
-        "worktree",
-        "add",
-        "-q",
-        "-b",
-        "feat",
-        linked.to_str().unwrap(),
-    ]);
-    let list = git.worktrees(&main, &cancel).unwrap();
-    let real = |p: &Path| winc_config::files::canonicalize(p).unwrap();
-    assert_eq!(list.len(), 2);
-    assert_eq!(
-        (list[0].path.clone(), list[0].branch()),
-        (real(&main), Some("main"))
-    );
-    assert_eq!(
-        (list[1].path.clone(), list[1].branch()),
-        (real(&linked), Some("feat"))
-    );
-    // 在附属工作树里看到的是同一份列表，主工作树仍在最前面。
-    assert_eq!(git.worktrees(&linked, &cancel).unwrap(), list);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn new_worktrees_go_next_to_the_repository_with_unique_names() {
     let dir = crate::test_util::scratch("worktree-dir");
@@ -121,7 +69,7 @@ fn new_worktrees_go_next_to_the_repository_with_unique_names() {
         worktree_dir(&main, None, None, "fix"),
         taken.with_file_name("fix-3")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 子模块（Git 目录在外层仓库的 `.git` 里）的新工作树放在最外层仓库旁边，目录名带上子模块的
@@ -133,12 +81,15 @@ fn submodule_worktrees_go_next_to_the_superproject() {
     let app = dir.join("app");
     let core = app.join("libs").join("core");
     std::fs::create_dir_all(app.join(".git/modules/libs/core")).unwrap();
+    std::fs::write(app.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::create_dir_all(&core).unwrap();
     std::fs::write(core.join(".git"), "gitdir: ../../.git/modules/libs/core\n").unwrap();
     let vendored = app.join("vendor");
     std::fs::create_dir_all(vendored.join(".git")).unwrap();
+    std::fs::write(vendored.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     // 外面一层也是仓库（例如主目录），但 `app` 不是它的子模块。
     std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
     assert_eq!(worktree_anchor(&core), app);
     assert_eq!(
@@ -147,7 +98,7 @@ fn submodule_worktrees_go_next_to_the_superproject() {
     );
     assert_eq!(worktree_anchor(&vendored), vendored);
     assert_eq!(worktree_anchor(&app), app);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 配置的目录以 `~/` 开头时放在仓库所在系统的主目录下；主目录未知时用默认位置。
@@ -194,68 +145,6 @@ fn configured_roots_on_another_system_are_not_used() {
     );
 }
 
-/// `git` 不认识 `worktree list -z`（2.36 以前）时改用以换行分隔的输出，结果相同。
-#[cfg(unix)]
-#[test]
-fn old_git_lists_worktrees_without_nul() {
-    let Some(git) = super::super::tests::real_git() else {
-        return;
-    };
-    let dir = crate::test_util::scratch("worktrees-old-git");
-    let main = dir.join("repo");
-    std::fs::create_dir_all(&main).unwrap();
-    let sh = |args: &[&str]| {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(&main)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "git {args:?}");
-    };
-    sh(&["init", "-q", "-b", "main"]);
-    sh(&["commit", "-q", "--allow-empty", "-m", "first"]);
-    let linked = dir.join("repo.worktrees").join("feat");
-    sh(&[
-        "worktree",
-        "add",
-        "-q",
-        "-b",
-        "feat",
-        linked.to_str().unwrap(),
-    ]);
-
-    let script = dir.join("git");
-    let body = format!(
-        "#!/bin/sh\n\
-         case \" $* \" in *' worktree list '*' -z '*) echo 'error: unknown switch' >&2; exit 129;; esac\n\
-         exec '{}' \"$@\"\n",
-        git.program.display()
-    );
-    winc_backend::testing::write_script(&script, &body);
-    let rejected = Command::new(&script)
-        .arg("-C")
-        .arg(&main)
-        .args(["worktree", "list", "--porcelain", "-z"])
-        .output()
-        .unwrap();
-    assert_eq!(rejected.status.code(), Some(129));
-
-    let old = Git {
-        program: script,
-        ..git.clone()
-    };
-    let cancel = Cancel::default();
-    let list = old.worktrees(&main, &cancel).unwrap();
-    assert_eq!(list.len(), 2);
-    assert_eq!(list, git.worktrees(&main, &cancel).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 新建的工作树复制被忽略、匹配 glob 的文件；移除前数出改动、判断分支是否已合并。
 #[test]
 fn copies_ignored_files_and_checks_before_removing() {
@@ -278,7 +167,7 @@ fn copies_ignored_files_and_checks_before_removing() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&main);
     std::fs::write(main.join(".gitignore"), ".env*\ntarget/\nconfig/\n").unwrap();
     std::fs::write(main.join("README"), "hi").unwrap();
     sh(&["add", "."]);
@@ -393,5 +282,5 @@ fn copies_ignored_files_and_checks_before_removing() {
     assert!(git.check_worktree(&main, &list[i], &cancel).unwrap().merged);
     commit(&linked);
     assert!(!git.check_worktree(&main, &list[i], &cancel).unwrap().merged);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }

@@ -86,9 +86,26 @@ pub(crate) fn upload(target: &Target, payload: Payload) -> io::Result<Vec<String
     for (name, bytes) in items {
         uploaded.push(write_new(&dir, stamp, &name, &bytes)?);
     }
-    Ok((uploaded.iter())
-        .map(|path| winc_backend::native_lossy(path).into_owned())
+    Ok(uploaded
+        .iter()
+        .map(|path| host_text(target, path))
         .collect())
+}
+
+/// 返回传好的文件 `path` 在 `target` 上的写法，粘贴给那里的程序：Windows 主机上是 `C:\…`（用
+/// Git Bash 等登录时是 `C:/…`），其他主机上是原样的路径。
+fn host_text(target: &Target, path: &Path) -> String {
+    use winc_backend::remote::{Host, Shell};
+
+    let windows = (winc_backend::locate(path)).and_then(|at| {
+        let text = winc_backend::host_path::windows_text(&at.path)?;
+        Some(match winc_backend::remote::host(target)? {
+            Host::Windows(Shell::Posix) => text,
+            Host::Windows(_) => text.replace('/', "\\"),
+            Host::Unix => return None,
+        })
+    });
+    windows.unwrap_or_else(|| winc_backend::native_lossy(path).into_owned())
 }
 
 /// 说明 `size` 字节超过了 [`MAX_UPLOAD`]、没有传的提示。
@@ -119,10 +136,16 @@ pub(super) fn write_new(dir: &Path, stamp: u128, name: &str, bytes: &[u8]) -> io
     }
 }
 
-/// 在 `target` 上准备存放目录（[`PREPARE`]），返回它的虚拟路径。
+/// 在 `target` 上准备存放目录（[`PREPARE`]），返回它的虚拟路径。Windows 主机上没有 `sh`，由服务
+/// 进程准备同样的目录（在 `%LOCALAPPDATA%` 之下）。
 fn prepare(target: &Target) -> io::Result<PathBuf> {
+    let windows =
+        winc_backend::remote::host(target).is_some_and(winc_backend::remote::Host::is_windows);
     #[allow(unused_mut, reason = "测试中另设缓存目录")]
-    let mut exec = Exec::new("sh").arg("-c").arg(PREPARE);
+    let mut exec = match windows {
+        true => Exec::this_server().arg("paste-dir"),
+        false => Exec::new("sh").arg("-c").arg(PREPARE),
+    };
     #[cfg(test)]
     if let Some(cache) = CACHE.lock().unwrap().clone() {
         exec = exec.env("XDG_CACHE_HOME", os_bytes(cache.as_os_str()));
@@ -150,9 +173,16 @@ fn safe_name(name: &str) -> String {
 }
 
 /// 把传好的路径写成一次粘贴的文字：以空格隔开，需要时加引号（主目录里有空格时）。
+///
+/// Windows 主机上的路径（`C:\…`）在 cmd 和 PowerShell 中都用双引号；文件名中已没有需要引号的
+/// 字符（见 [`safe_name`]），引号只是为了目录中的空格。
 pub(super) fn paste_text(paths: &[String]) -> String {
     let quoted: Vec<String> = (paths.iter())
-        .map(|path| shell_quote(Path::new(path)))
+        .map(|path| match path.as_bytes().get(1..3) {
+            Some(b":\\") if path.contains(' ') => format!("\"{path}\""),
+            Some(b":\\") => path.clone(),
+            _ => shell_quote(Path::new(path)),
+        })
         .collect();
     quoted.join(" ")
 }
@@ -253,6 +283,11 @@ mod tests {
         assert_eq!(
             paste_text(&["/home/a b/x.png".into(), "/tmp/y.png".into()]),
             "'/home/a b/x.png' /tmp/y.png"
+        );
+        // Windows 主机上的路径：只在有空格时加双引号，cmd 和 PowerShell 都认。
+        assert_eq!(
+            paste_text(&[r"C:\Users\a b\x.png".into(), r"C:\Temp\y.png".into()]),
+            r#""C:\Users\a b\x.png" C:\Temp\y.png"#
         );
     }
 

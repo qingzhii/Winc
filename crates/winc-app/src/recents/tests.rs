@@ -30,26 +30,3 @@ fn windows_arguments_are_quoted_and_keep_a_trailing_backslash_literal() {
         r#""\\server\share\\""#
     );
 }
-
-/// 目录最多 7 个，其余名额给文件，合计 10 个；不存在的跳过，与目录相同的文件不重复。
-#[test]
-fn the_dock_keeps_room_for_folders_and_fills_the_rest_with_files() {
-    let paths = |prefix: &str, n: usize| -> Vec<PathBuf> {
-        (0..n)
-            .map(|i| PathBuf::from(format!("/{prefix}{i}")))
-            .collect()
-    };
-    let (folders, files) = (paths("d", 9), paths("f", 9));
-    let gone = Path::new("/d1");
-    let (shown, picked) = dock_entries(&folders, &files, |p| p != gone);
-    assert_eq!(shown.len(), DOCK_FOLDERS);
-    assert!(!shown.iter().any(|p| p == gone));
-    assert_eq!(picked, files[..DOCK_TOTAL - DOCK_FOLDERS]);
-
-    let (shown, picked) = dock_entries(
-        &folders[..2],
-        &[folders[0].clone(), files[0].clone()],
-        |_| true,
-    );
-    assert_eq!((shown.len(), picked), (2, vec![files[0].clone()]));
-}

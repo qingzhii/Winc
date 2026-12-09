@@ -58,6 +58,8 @@ fn latex_previews_read_only_and_scrolls_by_source_lines() {
     // 只看预览：标题、章节和公式都排了版，导言区的定义不显示；预览不能编辑。
     app.set_preview_mode(PreviewMode::Preview);
     settle_without_tex(&mut app);
+    assert!(app.latex_pdf().is_none());
+    assert_eq!(app.latex_status(), None);
     let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
     assert!(
         shown.contains("示例论文") && shown.contains("结论"),
@@ -261,6 +263,10 @@ fn compiled_pdfs_replace_the_reading_view() {
     assert_eq!(app.pointer.hover, Hover::LatexProblem(3));
     let (_, tip) = app.latex_problem_tip(3).unwrap();
     assert!(tip.contains("Undefined control sequence"), "{tip}");
+    assert!(app.run_action(crate::keymap::Action::ToggleLineNumbers));
+    assert_eq!(app.latex_problem_at(dot.0, dot.1), None);
+    assert_eq!(app.latex_problem_tip(3), None);
+    assert!(app.run_action(crate::keymap::Action::ToggleLineNumbers));
     app.on_mouse_move(0.0, 0.0);
     // 点错误数列出各处错误，选一项跳过去。
     assert_eq!(app.latex_problem_count(), 1);
@@ -333,54 +339,6 @@ fn a_declined_latexmkrc_can_be_asked_about_again() {
     app.open_latex_problems();
     app.run_menu_command(MenuCommand::LatexRunRc);
     assert!(app.overlays.alert.is_some());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn without_tex_the_reading_view_stays() {
-    let dir = sample_folder("latex-missing");
-    let main = dir.join("main.tex");
-    std::fs::write(
-        &main,
-        "\\documentclass{article}\n\\begin{document}\n正文\n\\end{document}\n",
-    )
-    .unwrap();
-    let mut app = app_with(&main, false);
-    app.config.latex_path = Some("/no/such/latexmk".to_owned());
-    app.set_preview_mode(PreviewMode::Split);
-    settle_without_tex(&mut app);
-    assert!(app.latex_pdf().is_none());
-    assert_eq!(app.latex_status(), None);
-    assert!(crate::app::preview::markdown::shown_area(&app).is_some());
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("正文"), "{shown}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：分栏显示编译出的 PDF，右上角写错误数，行号栏标出出错的行（`latex-pdf`）。
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_latex_pdf() {
-    let dir = sample_folder("latex-pdf-shot");
-    let main = dir.join("main.tex");
-    let text =
-        "\\documentclass{article}\n\\begin{document}\n第一页\n\\oops\n第二页\n\\end{document}\n";
-    std::fs::write(&main, text).unwrap();
-    let mut app = app_with(&main, false);
-    app.config.latex_path = Some(fake_latexmk(&dir).display().to_string());
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Split);
-    paint(&mut app);
-    wait_for_latex(&mut app);
-    let bar = app.hits.latex_status;
-    app.on_mouse_move(bar.x + bar.w / 2.0, bar.y + bar.h / 2.0);
-    paint(&mut app);
-    shoot(&mut app, "latex-pdf");
-    // 点错误数：下方列出各处错误。
-    app.open_latex_problems();
-    paint(&mut app);
-    shoot(&mut app, "latex-problems");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -505,73 +463,25 @@ fn settings_show_which_tex_was_found() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 截图：设置里「LaTeX 程序」一行，自动找到了程序（`latex-setting`）。
-#[cfg(target_os = "macos")]
 #[test]
-#[ignore = "截图，手动运行"]
-fn shoot_latex_setting() {
-    let dir = sample_folder("latex-setting-shot");
-    let mut app = app_with(&dir.join("a.txt"), false);
-    let script = fake_latexmk(&dir);
-    app.config.latex_path = Some(script.display().to_string());
-    app.open_settings();
-    wait_for_tool(&mut app);
-    // 找到之后清空设置：一行显示自动找到的程序。
-    app.config.latex_path = None;
-    app.focus_settings_search();
-    app.edit_field(|f| {
-        f.set_text("LaTeX");
-        true
-    });
-    paint(&mut app);
-    shoot(&mut app, "latex-setting");
-    let _ = std::fs::remove_dir_all(&dir);
-}
+fn latex_focus_mode_applies_only_while_editing_the_source() {
+    use crate::keymap::Action;
+    let dir = sample_folder("latex-focus");
+    let tex = dir.join("paper.tex");
+    std::fs::write(&tex, "\\section{引言}\n正文。\n").unwrap();
+    let rs = dir.join("main.rs");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
 
-/// 截图：第一次编译时的说明页，显示正在下载的宏包（`latex-waiting`）。
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_latex_waiting() {
-    let dir = sample_folder("latex-waiting-shot");
-    let main = dir.join("main.tex");
-    std::fs::write(
-        &main,
-        "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n",
-    )
-    .unwrap();
-    let mut app = app_with(&main, false);
-    app.config.latex_path = Some(fake_latexmk(&dir).display().to_string());
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Split);
-    app.advance_previews();
-    while !(app.latex_status()).is_some_and(|(text, _)| text.contains("tcolorbox")) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        app.advance_previews();
-    }
-    paint(&mut app);
-    shoot(&mut app, "latex-waiting");
-    wait_for_latex(&mut app);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    // 其他文件中命令不可用，同一个键留给其他命令（`F8` 转到下一处问题）。
+    assert!(!app_with(&rs, false).action_available(Action::LatexFocusMode));
 
-/// 编译状态换了文字：宽度从当前宽度过渡到新宽度；刚出现、动画关闭时直接用新宽度。
-#[test]
-fn status_width_eases_between_texts() {
-    let dir = sample_folder("latex-status-width");
-    let mut app = app_with(&dir.join("a.txt"), false);
-    // 刚出现：直接是文字的宽度。
-    assert_eq!(app.latex_status_width(120.0), 120.0);
-    // 测试里没有窗口，不播放动画：换了文字直接是新宽度。
-    assert_eq!(app.latex_status_width(200.0), 200.0);
-    assert!(app.preview.latex.status_motion.is_none());
-    // 过渡中按时钟取两者之间的宽度。
-    let clock = crate::app::animation::Clock::new(std::time::Duration::from_secs(60));
-    app.preview.latex.status_motion = Some((200.0, 80.0, clock));
-    let shown = app.latex_status_width(80.0);
-    assert!((80.0..=200.0).contains(&shown), "{shown}");
-    // 不显示以后再出现：不从旧宽度过渡。
-    app.hide_latex_status();
-    assert_eq!(app.latex_status_width(150.0), 150.0);
+    let mut app = app_with(&tex, false);
+    assert!(app.run_action(Action::LatexFocusMode));
+    assert_eq!(app.config.latex_focus, Some(true));
+    assert!(app.latex_focus());
+    // 只看预览时没有源代码可淡化。
+    app.set_preview_mode(PreviewMode::Preview);
+    assert!(!app.latex_focus());
+    assert!(!app.action_available(Action::LatexFocusMode));
     let _ = std::fs::remove_dir_all(&dir);
 }

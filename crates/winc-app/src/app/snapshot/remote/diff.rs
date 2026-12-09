@@ -32,10 +32,9 @@ fn right_text(app: &App) -> String {
 
 /// 回归：远端文件的差异右侧进入编辑时，界面线程不读取该文件；读入的文档可以编辑，右侧不会
 /// 变成空白。未打开的远端文件替换一段改动时，先在后台读入文档，再经文档替换。
-///
-/// 由 [`super::a_folder_on_a_connected_host_opens_as_the_workspace`] 调用，原因同
-/// [`super::folders_on_a_remote_host_are_not_taken_for_files`]。
-pub(super) fn a_remote_diff_keeps_its_working_tree_side() {
+#[test]
+fn a_remote_diff_keeps_its_working_tree_side() {
+    let _connections = remote_test();
     let dir = sample_folder("remote-diff").canonicalize().unwrap();
     let work = "one\ntwo\nthree\n";
     std::fs::write(dir.join("a.c"), work).unwrap();
@@ -44,7 +43,6 @@ pub(super) fn a_remote_diff_keeps_its_working_tree_side() {
     let file = root.join("a.c");
     let mut app = blank_app(false);
     app.config.remote_enabled = Some(true);
-    remote::forbid_blocking();
     app.open_folder(&root);
 
     remote_diff(&mut app, &file, "one\n2\nthree\n", work);

@@ -3,14 +3,13 @@
 //!
 //! 远程是同一台机器上的裸仓库；依赖本机 `git`，找不到时跳过。
 
+use super::super::tests::fixtures::{Template, copy_template, fixture_command, init_repo};
 use super::super::tests::real_git;
 use super::*;
 
 /// 在 `dir` 中运行 `git args`，失败时 panic。
 fn sh(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = fixture_command(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
@@ -20,24 +19,87 @@ fn sh(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// 建一个裸仓库作为远程，以及推送过一个提交、上游为 `origin/main` 的工作仓库。
-///
-/// 返回的工作仓库路径已规范化，与 `git` 输出的路径形式一致。
+/// 复制裸仓库和已跟踪 `origin/main` 的工作仓库。
 fn cloned(name: &str) -> (PathBuf, PathBuf) {
-    let remote = crate::test_util::scratch(&format!("{name}-remote"));
-    sh(&remote, &["init", "-q", "--bare", "-b", "main"]);
-    let work = crate::test_util::scratch(name);
-    sh(&work, &["init", "-q", "-b", "main"]);
-    std::fs::write(work.join("a.txt"), "one\n").unwrap();
-    sh(&work, &["add", "."]);
-    sh(&work, &["commit", "-q", "-m", "one"]);
-    sh(
-        &work,
-        &["remote", "add", "origin", remote.to_str().unwrap()],
+    cloned_with(name, false)
+}
+
+/// 复制已推送三行内容的仓库，各测试在不同的行上改动。
+fn three_lines(name: &str) -> (PathBuf, PathBuf) {
+    cloned_with(name, true)
+}
+
+fn cloned_with(name: &str, three_lines: bool) -> (PathBuf, PathBuf) {
+    let dir = crate::test_util::scratch(name);
+    copy_sync(&dir, three_lines);
+    (dir.join("work"), dir.join("remote"))
+}
+
+fn copy_sync(root: &Path, three_lines: bool) {
+    copy_template(root, Template::Sync(three_lines), |dir| {
+        let remote = dir.join("remote");
+        let work = dir.join("work");
+        if three_lines {
+            copy_sync(dir, false);
+            std::fs::write(work.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+            sh(&work, &["commit", "-q", "-am", "three lines"]);
+            sh(&work, &["push", "-q"]);
+        } else {
+            std::fs::create_dir(&remote).unwrap();
+            std::fs::create_dir(&work).unwrap();
+            init_bare(&remote);
+            init_repo(&work);
+            std::fs::write(work.join("a.txt"), "one\n").unwrap();
+            sh(&work, &["add", "."]);
+            sh(&work, &["commit", "-q", "-m", "one"]);
+            sh(
+                &work,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            sh(&work, &["push", "-q", "-u", "origin", "main"]);
+        }
+    });
+    set_origin(&root.join("work"), &root.join("remote"));
+}
+
+fn init_bare(root: &Path) {
+    copy_template(root, Template::Bare, |dir| {
+        sh(dir, &["init", "-q", "--bare", "-b", "main"]);
+        // 推到本机路径时 `git` 不把 `-c` 的设置传给接收端，接收端随后在后台运行自动维护
+        // （`git maintenance run --auto --detach`），推送返回后仍可能在仓库中建立、删除文件，
+        // 复制模板或删除目录时读到的条目随即消失。在仓库的配置中关掉。
+        sh(dir, &["config", "receive.autoGc", "false"]);
+    });
+}
+
+fn set_origin(work: &Path, remote: &Path) {
+    // 带引号的配置值保留空格，转义反斜杠以保留 Windows 路径。
+    let value = remote
+        .to_str()
+        .unwrap()
+        .replace('\\', "\\\\")
+        .replace('"', r#"\""#)
+        .replace('\n', "\\n")
+        .replace('\t', "\\t");
+    let config = work.join(".git/config");
+    let original = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(
+        original
+            .lines()
+            .filter(|line| line.trim_start().starts_with("url = "))
+            .count(),
+        1
     );
-    sh(&work, &["push", "-q", "-u", "origin", "main"]);
-    let work = winc_config::files::canonicalize(&work).unwrap();
-    (work, remote)
+    let mut updated = String::new();
+    for line in original.lines() {
+        if line.trim_start().starts_with("url = ") {
+            updated.push_str(&format!("\turl = \"{value}\"\n"));
+        } else {
+            updated.push_str(line);
+            updated.push('\n');
+        }
+    }
+    std::fs::write(config, updated).unwrap();
 }
 
 #[test]
@@ -45,7 +107,7 @@ fn an_amended_pushed_commit_is_pushed_over_its_old_version() {
     let Some(git) = real_git() else {
         return;
     };
-    let (work, remote) = cloned("sync-amend");
+    let (work, remote) = cloned("sync amend");
     sh(&work, &["commit", "-q", "--amend", "-m", "one, reworded"]);
     // 领先、落后各 1 个提交：上游多出的是修改前的版本。
     assert_eq!(
@@ -71,8 +133,7 @@ fn commits_pushed_by_others_are_pulled_before_pushing() {
     };
     let (work, remote) = cloned("sync-others");
     // 另一个工作仓库推送了本地从未有过的提交，本地同时有自己的新提交。
-    let other = crate::test_util::scratch("sync-others-peer");
-    sh(&other, &["clone", "-q", remote.to_str().unwrap(), "."]);
+    let other = initial_peer("sync-others-peer", &remote, false);
     std::fs::write(other.join("b.txt"), "theirs\n").unwrap();
     sh(&other, &["add", "."]);
     sh(&other, &["commit", "-q", "-m", "theirs"]);
@@ -94,23 +155,31 @@ fn commits_pushed_by_others_are_pulled_before_pushing() {
     );
 }
 
-/// 从 `remote` 克隆一份，把 `file` 写成 `text` 并推送：模拟别人推送了本地还没有的提交。
-fn push_from_peer(name: &str, remote: &Path, file: &str, text: &str) {
+fn initial_peer(name: &str, remote: &Path, three_lines: bool) -> PathBuf {
     let peer = crate::test_util::scratch(name);
-    sh(&peer, &["clone", "-q", remote.to_str().unwrap(), "."]);
-    std::fs::write(peer.join(file), text).unwrap();
-    sh(&peer, &["add", "."]);
-    sh(&peer, &["commit", "-q", "-m", "theirs"]);
-    sh(&peer, &["push", "-q"]);
+    copy_template(&peer, Template::SyncPeer(three_lines), |dir| {
+        sh(dir, &["clone", "-q", remote.to_str().unwrap(), "."]);
+    });
+    set_origin(&peer, remote);
+    peer
 }
 
-/// [`cloned`] 之后把 `a.txt` 改成三行并推送，各测试在不同的行上改动。
-fn three_lines(name: &str) -> (PathBuf, PathBuf) {
-    let (work, remote) = cloned(name);
-    std::fs::write(work.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-    sh(&work, &["commit", "-q", "-am", "three lines"]);
-    sh(&work, &["push", "-q"]);
-    (work, remote)
+/// 将同伴的提交推到远程，工作仓库还没有此提交。
+fn push_from_peer(name: &str, remote: &Path, file: &str, text: &str) {
+    push_peer(&initial_peer(name, remote, true), file, text);
+}
+
+fn push_from_updated_peer(name: &str, remote: &Path, file: &str, text: &str) {
+    let peer = crate::test_util::scratch(name);
+    sh(&peer, &["clone", "-q", remote.to_str().unwrap(), "."]);
+    push_peer(&peer, file, text);
+}
+
+fn push_peer(peer: &Path, file: &str, text: &str) {
+    std::fs::write(peer.join(file), text).unwrap();
+    sh(peer, &["add", "."]);
+    sh(peer, &["commit", "-q", "-m", "theirs"]);
+    sh(peer, &["push", "-q"]);
 }
 
 #[test]
@@ -275,7 +344,7 @@ fn merging_pulls_work_with_git_before_merge_autostash() {
     use super::super::tests::real_git_with;
     let (work, remote) = three_lines("pull-old-git");
     // 按 2.25 的样子：报出旧版本号，合并方式的拉取遇到 `--autostash` 时退出。
-    let fake = work.join("../pull-old-git-program");
+    let fake = work.with_file_name("pull-old-git-program");
     let body = "#!/bin/sh\n\
                 case \" $* \" in *' version '*) echo 'git version 2.25.1'; exit 0;; esac\n\
                 case \" $* \" in *' pull '*' --autostash '*) case \" $* \" in *' --rebase '*) ;; \
@@ -292,11 +361,11 @@ fn merging_pulls_work_with_git_before_merge_autostash() {
     assert!(work.join("b.txt").exists());
     assert_eq!(sh(&work, &["status", "--porcelain"]), "M a.txt");
 
-    push_from_peer("pull-old-git-peer-2", &remote, "c.txt", "theirs\n");
+    push_from_updated_peer("pull-old-git-peer-2", &remote, "c.txt", "theirs\n");
     git.pull_from(&work, "origin", "main", false).unwrap();
     assert!(work.join("c.txt").exists());
     // 变基方式的拉取一直接受 `--autostash`。
-    push_from_peer("pull-old-git-peer-3", &remote, "d.txt", "theirs\n");
+    push_from_updated_peer("pull-old-git-peer-3", &remote, "d.txt", "theirs\n");
     git.pull(&work, Some(true)).unwrap();
     assert!(work.join("d.txt").exists());
     assert_eq!(sh(&work, &["status", "--porcelain"]), "M a.txt");
@@ -362,7 +431,7 @@ fn a_differently_named_upstream_is_pushed_to_explicitly() {
     assert_eq!(sh(&remote, &["branch", "--list", "pr/1"]), "");
 
     // 同步：先拉取别人推送的提交，再推回不同名的上游。
-    push_from_peer("push-renamed-peer", &remote, "c.txt", "three\n");
+    push_from_updated_peer("push-renamed-peer", &remote, "c.txt", "three\n");
     std::fs::write(work.join("d.txt"), "four\n").unwrap();
     sh(&work, &["add", "."]);
     sh(&work, &["commit", "-q", "-m", "four"]);
@@ -378,7 +447,7 @@ fn a_differently_named_upstream_is_pushed_to_explicitly() {
     // 推送去另一个远程（从一个仓库拉取、推到自己的仓库）：按 `git` 的规则推到那里同名的
     // 分支，不改上游。
     let mine = crate::test_util::scratch("push-renamed-mine");
-    sh(&mine, &["init", "-q", "--bare", "-b", "main"]);
+    init_bare(&mine);
     sh(&work, &["remote", "add", "mine", mine.to_str().unwrap()]);
     sh(&work, &["config", "remote.pushDefault", "mine"]);
     std::fs::write(work.join("e.txt"), "five\n").unwrap();
@@ -391,4 +460,132 @@ fn a_differently_named_upstream_is_pushed_to_explicitly() {
         sh(&mine, &["rev-parse", "pr/1"]),
         sh(&work, &["rev-parse", "HEAD"])
     );
+}
+
+/// 推送的引用规则（`remote.<名字>.push`）只取对应当前分支的一项；推送去的远程配置了时
+/// `push.default` 不起作用（与 `git` 相同），别的远程的配置不算。
+#[test]
+fn a_push_refspec_maps_only_the_current_branch() {
+    let map = |specs: &[&str], branch| refspec_target(specs.iter().copied(), branch);
+    let specs = ["+refs/heads/dev:refs/for/dev", "HEAD:refs/for/main"];
+    assert_eq!(map(&specs, "x").as_deref(), Some("refs/for/main"));
+    assert_eq!(map(&specs, "dev").as_deref(), Some("refs/for/dev"));
+    let glob = ["refs/heads/*:refs/for/*"];
+    assert_eq!(map(&glob, "feat/x").as_deref(), Some("refs/for/feat/x"));
+    // 没有 `:` 的推到同名引用，与不配置相同；排除规则和删除规则不对应分支。
+    let none = ["refs/heads/main", "^refs/heads/main", ":refs/for/main"];
+    assert_eq!(map(&none, "main"), None);
+
+    let config = |extra: (&str, &str)| {
+        [
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+            extra,
+        ]
+        .map(|(k, v)| format!("{k}\n{v}\0"))
+        .concat()
+    };
+    let review = config(("remote.origin.push", "HEAD:refs/for/main")) + "push.default\ncurrent\0";
+    assert!(upstream_target(&review, "main").is_some());
+    let other = config(("remote.fork.push", "HEAD:refs/for/main"));
+    assert_eq!(upstream_target(&other, "main"), None);
+}
+
+/// 推到代码评审：对话框里写的完整引用名按原样推送；远程配置了通配的规则时，推送、发布都只把
+/// 当前分支推到规则给出的引用，不推其他分支、不建同名的分支，发布也不设上游。
+#[test]
+fn review_refs_are_pushed_without_touching_branches() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let (work, remote) = cloned("push-review");
+    sh(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    git.push_to(&work, ("HEAD", "origin", "refs/for/dev"), false, true)
+        .unwrap();
+
+    sh(
+        &work,
+        &["config", "remote.origin.push", "refs/heads/*:refs/for/*"],
+    );
+    sh(&work, &["branch", "other"]);
+    let target = git.push_destination(&work, None);
+    assert_eq!(target, Some(("origin".into(), "refs/for/main".into())));
+    git.push(&work, true).unwrap();
+    sh(&work, &["switch", "-q", "-c", "fix"]);
+    sh(&work, &["commit", "-q", "--allow-empty", "-m", "fix"]);
+    git.push(&work, false).unwrap();
+
+    let refs = sh(&remote, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(
+        refs,
+        "refs/for/dev\nrefs/for/fix\nrefs/for/main\nrefs/heads/main"
+    );
+    let upstream = fixture_command(&work)
+        .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .output()
+        .unwrap();
+    assert!(!upstream.status.success(), "发布到代码评审不设上游");
+}
+
+/// 推送不签出的分支：按推送去的远程、远程配置的推送的引用和 `push.default` 算出签出后推到的
+/// 目标；没有上游时不推送。
+#[test]
+fn another_branch_is_pushed_where_its_checkout_would_push() {
+    let target = |extra: &[(&str, &str)]| {
+        let lines = [
+            ("branch.pr.remote", "fork"),
+            ("branch.pr.merge", "refs/heads/feat"),
+        ];
+        let config = (lines.iter().chain(extra))
+            .map(|(k, v)| format!("{k}\n{v}\0"))
+            .collect::<String>();
+        branch_target(&config, "pr")
+    };
+    let to = |remote: &str, target: &str| Some((remote.to_owned(), target.to_owned()));
+    assert_eq!(target(&[]), to("fork", "refs/heads/feat"));
+    assert_eq!(
+        target(&[("push.default", "current")]),
+        to("fork", "refs/heads/pr")
+    );
+    assert_eq!(target(&[("push.default", "nothing")]), None);
+    let mine = ("branch.pr.pushremote", "mine");
+    assert_eq!(target(&[mine]), to("mine", "refs/heads/pr"));
+    let review = ("remote.fork.push", "refs/heads/*:refs/for/*");
+    assert_eq!(target(&[review]), to("fork", "refs/for/pr"));
+    assert_eq!(branch_target("", "pr"), None);
+}
+
+/// 不签出的分支：拉取快进到上游，与上游分叉时拒绝、不改分支；推送到上游，没有上游时发布并设为
+/// 上游。
+#[test]
+fn other_branches_are_pulled_and_pushed_without_a_checkout() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let (work, remote) = cloned("other-branches");
+    sh(&work, &["branch", "side"]);
+    sh(&work, &["push", "-q", "-u", "origin", "side"]);
+    sh(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    sh(&work, &["push", "-q", "origin", "HEAD:side"]);
+    git.fast_forward(&work, "side").unwrap();
+    let head = || sh(&work, &["rev-parse", "HEAD"]);
+    assert_eq!(sh(&work, &["rev-parse", "side"]), head());
+
+    sh(&work, &["commit", "-q", "--allow-empty", "-m", "three"]);
+    sh(&work, &["branch", "-f", "side", "HEAD"]);
+    git.push_branch(&work, "side", false).unwrap();
+    assert_eq!(sh(&remote, &["rev-parse", "side"]), head());
+
+    sh(&work, &["branch", "fresh"]);
+    git.push_branch(&work, "fresh", true).unwrap();
+    assert_eq!(sh(&remote, &["rev-parse", "fresh"]), head());
+    let merge = sh(&work, &["config", "branch.fresh.merge"]);
+    assert_eq!(merge, "refs/heads/fresh");
+
+    let local = head();
+    sh(&work, &["reset", "-q", "--hard", "HEAD~1"]);
+    sh(&work, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+    sh(&work, &["push", "-q", "-f", "origin", "HEAD:side"]);
+    assert!(git.fast_forward(&work, "side").is_err());
+    assert_eq!(sh(&work, &["rev-parse", "side"]), local);
 }

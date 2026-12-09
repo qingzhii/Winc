@@ -30,8 +30,95 @@ pub fn repository_dir_name(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches(['/', '\\']);
     let last = url.rsplit(['/', '\\', ':']).next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
-    let valid = !name.is_empty() && name != "." && name != ".." && !name.starts_with('-');
-    valid.then(|| name.to_owned())
+    valid_dir_name(name).then(|| name.to_owned())
+}
+
+/// 名称 `name` 能否用作新目录的名称：本机上恰好是一个普通的路径组成部分，不含路径分隔符，
+/// 不以 `-` 开头（`git` 会把它当作选项）。
+///
+/// Windows 上另外排除文件名中不允许的字符（`<>:"|?*` 和控制字符）以及末尾的点和空格：
+/// `C:foo` 是驱动器 `C:` 上的相对路径，拼接到其他目录后会指向该目录之外。
+pub fn valid_dir_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    let single = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(part)), None) if part == name
+    );
+    let reserved = |c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*');
+    let windows = cfg!(windows) && (name.contains(reserved) || name.ends_with(['.', ' ']));
+    single && !windows && !name.contains(['/', '\\']) && !name.starts_with('-')
+}
+
+/// 克隆各阶段在总进度中所占的百分点，依次为接收对象、解析差异、检出文件（取自调参：接收对象
+/// 即下载，占克隆的大部分时间）；更多的阶段计入最后一项。
+const PHASE_SHARES: [u32; 3] = [80, 15, 5];
+
+/// 克隆的总进度，由 `git clone --progress` 写到标准错误的内容算出。
+///
+/// 本机的各阶段（接收对象、解析差异、检出文件，文字随用户的语言）以回车改写同一行，行中带
+/// 百分比；按阶段出现的先后和 `PHASE_SHARES` 合成总进度，只增不减。远端主机上的阶段
+/// （`remote:` 开头，计数、压缩）不计入。
+#[derive(Debug, Default)]
+pub struct CloneProgress {
+    /// 尚未结束的一段：回车、换行之前读到的字节，可能截在多字节字符的中间。
+    partial: Vec<u8>,
+    /// 已出现的阶段的名称（百分比之前的文字），按出现的先后。
+    phases: Vec<String>,
+    /// 总进度（0 到 100）；本机的阶段还没开始时为 `None`。
+    percent: Option<u8>,
+}
+
+impl CloneProgress {
+    /// 读入输出 `bytes`；总进度有变化时返回 `true`。
+    pub fn feed(&mut self, bytes: &[u8]) -> bool {
+        let before = self.percent;
+        for &byte in bytes {
+            if byte != b'\r' && byte != b'\n' {
+                self.partial.push(byte);
+                continue;
+            }
+            let part = String::from_utf8_lossy(&self.partial).into_owned();
+            self.partial.clear();
+            if let Some((phase, percent)) = phase_percent(&part) {
+                self.advance(phase, percent);
+            }
+        }
+        self.percent != before
+    }
+
+    /// 阶段 `phase` 进行到 `percent`：换算为总进度，不小于此前的总进度。
+    fn advance(&mut self, phase: &str, percent: u32) {
+        let index = match self.phases.iter().position(|p| p == phase) {
+            Some(index) => index,
+            None => {
+                self.phases.push(phase.to_owned());
+                self.phases.len() - 1
+            }
+        }
+        .min(PHASE_SHARES.len() - 1);
+        let done: u32 = PHASE_SHARES[..index].iter().sum();
+        let total = done + PHASE_SHARES[index] * percent.min(100) / 100;
+        let total = u8::try_from(total.min(100)).unwrap_or(100);
+        self.percent = Some(self.percent.map_or(total, |p| p.max(total)));
+    }
+
+    /// 返回总进度（0 到 100）；本机的阶段还没开始时为 `None`。
+    pub fn percent(&self) -> Option<u8> {
+        self.percent
+    }
+}
+
+/// 从进度的一段中取出阶段名称和百分比，如「Receiving objects:  45% (6012/13360)」得到
+/// （「Receiving objects:」, 45）；远端主机上的阶段和不带百分比的内容返回 `None`。
+fn phase_percent(part: &str) -> Option<(&str, u32)> {
+    let part = part.trim();
+    if part.starts_with("remote:") {
+        return None;
+    }
+    let sign = part.find('%')?;
+    let digits = part[..sign].trim_end_matches(|c: char| c.is_ascii_digit());
+    let percent = part[digits.len()..sign].parse().ok()?;
+    Some((digits.trim_end(), percent))
 }
 
 /// 解析 `git remote -v` 的输出，每个远程只取获取地址。
@@ -82,14 +169,55 @@ impl Git {
     /// 把 `url` 克隆到目录 `parent` 下的 `dir`（相对路径），返回 `git` 的结论。
     ///
     /// 新仓库的配置由 `git clone` 生成，不含远端内容，因此不做信任检查；`ext` 协议能运行任意命令，
-    /// 不允许使用。
+    /// 不允许使用。总进度（0 到 100，见 [`CloneProgress`]）每有变化即交给 `progress`，在读取输出
+    /// 的线程上调用；在远端主机上运行时没有进度。由 `cancel` 取消时终止 `git` 并删除已写入的
+    /// 内容：目标目录原本不存在时整个删除，原本为空时清空，原本有内容时不动。
     ///
     /// # Errors
     ///
-    /// 地址不可用、认证失败、目标目录不为空时返回 `git` 给出的原因。
-    pub fn clone_repository(&self, parent: &Path, url: &str, dir: &str) -> Result<String, String> {
-        let args = ["-c", "protocol.ext.allow=never", "clone", "--", url, dir];
-        self.run_operation(parent, &args, CLONE_TIMEOUT)
+    /// 地址不可用、认证失败、目标目录不为空、已取消时返回原因。
+    pub fn clone_repository(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        cancel: &Cancel,
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<String, String> {
+        let target = parent.join(dir);
+        let before =
+            winc_backend::fs::read_dir(&target).map(|mut entries| entries.next().is_none());
+        let absent = !winc_backend::fs::exists(&target);
+        let state = Mutex::new(CloneProgress::default());
+        let watch: process::Watch = Arc::new(move |bytes: &[u8]| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.feed(bytes)
+                && let Some(percent) = state.percent()
+            {
+                progress(percent);
+            }
+        });
+        let control = Control {
+            cancel: cancel.clone(),
+            watch: Some(watch),
+        };
+        let args = [
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--progress",
+            "--",
+            url,
+            dir,
+        ];
+        let result = self.run_controlled(parent, &args, Vec::new(), CLONE_TIMEOUT, |_| {}, control);
+        if result.is_err() && cancel.is_cancelled() && (absent || before.is_ok_and(|empty| empty)) {
+            let _ = winc_backend::fs::remove_all(&target);
+            if !absent {
+                let _ = winc_backend::fs::create_dir(&target);
+            }
+        }
+        result
     }
 
     /// 返回仓库 `root` 配置的远程仓库。

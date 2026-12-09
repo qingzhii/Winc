@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+# 路径在消息中的写法（`host_path`）。
+winc-backend.workspace = true
 notify.workspace = true
 
 [dev-dependencies]

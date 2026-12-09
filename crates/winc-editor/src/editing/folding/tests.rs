@@ -290,7 +290,13 @@ fn wrapping_maps_rows_with_folds_and_follows_edits() {
     for line in 0..d.text().line_count() {
         assert_eq!(
             d.line_breaks(line),
-            line_breaks(d.text(), line, 10, 4, MAX_LINE_CHARS)
+            line_breaks(
+                d.text(),
+                line,
+                (10, 4),
+                MAX_LINE_CHARS,
+                winc_core::text::Gaps::NONE
+            )
         );
         assert_eq!(d.line_breaks(line).rows(), d.rows_of(line));
     }
@@ -330,27 +336,15 @@ fn whole_document_wrapping_matches_each_line() {
         let mut d = doc(&text);
         d.ensure_wrap(Some(width), 4);
         for line in 0..d.text().line_count() {
-            let rows = line_breaks(d.text(), line, width, 4, MAX_LINE_CHARS).rows();
+            let rows = line_breaks(
+                d.text(),
+                line,
+                (width, 4),
+                MAX_LINE_CHARS,
+                winc_core::text::Gaps::NONE,
+            )
+            .rows();
             assert_eq!(d.rows_of(line), rows, "宽 {width}，第 {line} 行");
-        }
-    }
-}
-
-#[test]
-fn measuring_first_agrees_with_breaking() {
-    // 先测量是否可容纳，结果应与直接交给 `wrap::breaks` 断行相同：样本覆盖恰好占满、
-    // 超出一列、Tab 与中文。
-    let rope = ropey::Rope::from_str(
-        "0123456789\n0123456789a\n\tif x:\t# 注释\n中文中文中文中文中文\nshort\na b c d e f g h i j\n",
-    );
-    for line in 0..rope.line_count() {
-        let chars: Vec<char> = rope.line_content(line).slice().chars().collect();
-        for width in [1, 8, 10, 11, 20, 40] {
-            assert_eq!(
-                line_breaks(&rope, line, width, 4, MAX_LINE_CHARS),
-                wrap::breaks(&chars, width, 4),
-                "第 {line} 行，宽 {width}"
-            );
         }
     }
 }

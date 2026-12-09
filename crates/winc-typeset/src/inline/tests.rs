@@ -1,4 +1,4 @@
-//! `inline` 的测试：折行时不能出现在行首的标点不放在行首，以及图片显示大小的上限。
+//! `inline` 的测试：折行时不能出现在行首的标点不放在行首、不断开字素簇，以及图片显示大小的上限。
 
 use super::*;
 
@@ -9,9 +9,11 @@ fn atoms(text: &str) -> Vec<Atom> {
     for c in text.chars() {
         out.push(Atom {
             kind: AtomKind::Char(c),
+            paragraph_at: 0,
             width: 1.0,
             run: 0,
             brk: prev.is_some_and(|p| can_break(p, c)),
+            joined: false,
             space: is_space(c),
             source: None,
         });
@@ -49,13 +51,19 @@ fn forced_breaks_keep_closing_marks_off_the_line_start() {
 }
 
 #[test]
-fn images_keep_their_shape_within_the_size_limits() {
-    assert_eq!(bounded(800.0, 600.0), (800.0, 600.0));
-    assert_eq!(bounded(800.0, 20_000.0), (800.0, 20_000.0));
-    // 高度取自文档：面积超出时两边按同一比例缩小。
-    let (w, h) = bounded(10.0, 4.0e9);
-    assert!(w >= 1.0 && w * h <= MAX_IMAGE_AREA);
-    let (w, h) = bounded(4000.0, 16_000.0);
-    assert!(w * h <= MAX_IMAGE_AREA);
-    assert!((h / w - 4.0).abs() < 0.01);
+fn forced_breaks_keep_clusters_whole() {
+    // `é` 由 `e` 和组合符号 U+0301 组成：句点不放在行首时断点前移，不落在 `e` 与组合符号之间。
+    let mut atoms = atoms("ae\u{301}.");
+    (atoms[2].width, atoms[2].joined) = (0.0, true);
+    assert_eq!(break_lines(&atoms, 2.5), [0..1, 1..4]);
+}
+
+#[test]
+fn a_cluster_wider_than_the_line_stays_whole() {
+    let mut atoms = atoms("ab\u{301}\u{302}");
+    for atom in &mut atoms[2..] {
+        (atom.width, atom.joined) = (0.0, true);
+    }
+    atoms[1].width = 5.0;
+    assert_eq!(break_lines(&atoms, 2.0), [0..1, 1..4]);
 }

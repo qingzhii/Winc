@@ -1,10 +1,11 @@
-//! 提取文件中的符号，供「转到符号」使用（在 ⌘P 面板中输入 `@`）。
+//! 提取文件中的符号，供「转到符号」（或在快速打开中输入 `@`）和侧栏底部的大纲使用。
 //!
 //! 与 [`crate::navigation::definition`] 相同，本模块逐行用正则识别常见写法，不接入语言服务器。
 //! 识别的符号包括函数、方法、类型、模块、顶层的常量和变量、Markdown 标题、配置文件的小节。
 //!
 //! 符号的归属按缩进（Markdown 为标题级别）判断：位于其前、层级更浅且距离最近的类型、函数、
-//! 模块或标题是它的上级；直接位于类型或模块之下的函数记为方法。
+//! 模块或标题是它的上级；直接位于类型或模块之下的函数记为方法。层级记在 [`Symbol::depth`]，
+//! 两个列表据此缩进或排成树。
 
 use std::sync::LazyLock;
 
@@ -97,7 +98,7 @@ const ANNOTATIONS: &str = r"(?:@IDENT(?:\.IDENT)*(?:\([^()]*\))?\s+)*";
 /// 声明语句：关键字（`fn`、`def`、`class`、`struct` 等）后跟名字，关键字前可以有注解和修饰词。
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r#"^\s*ANNOTATIONS(?:(?:pub(?:\s*\([^)]*\))?|export|default|declare|abstract|final|sealed|open|data|inline|value|private|public|protected|internal|static|async|unsafe|extern(?:\s+"[^"]*")?|const|override|suspend|partial|enum|annotation|companion)\s+)*(?P<kw>fn|def|func|function\*?|fun|class|struct|enum|trait|interface|type|union|mod|module|namespace|protocol|extension|object|record|macro_rules!)\s+(?:<[^>]*>\s*)?(?:IDENT\.)*(?P<name>IDENT)"#,
+        r#"^\s*ANNOTATIONS(?:(?:pub(?:\s*\([^)]*\))?|export|default|declare|abstract|final|sealed|open|data|inline|value|private|public|protected|internal|static|async|unsafe|extern(?:\s+"[^"]*")?|const|override|suspend|partial|enum|annotation|companion|mut|redef|foreign)\s+)*(?P<kw>fn|def|func|function\*?|fun|class|struct|enum|trait|interface|type|union|mod|module|namespace|protocol|extension|object|record|macro_rules!)\s+(?:<[^>]*>\s*)?(?:IDENT\.)*(?P<name>IDENT)"#,
     )
 });
 
@@ -198,6 +199,18 @@ static TOP_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
 static PY_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<name>IDENT)\s*(?::[^=]*)?=(?:[^=]|$)"));
 
+/// Jai 的声明以名字和冒号开头；双冒号后面的值决定是类型、过程、模块还是普通常量。
+static JAI_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?x) ^\s*(?:using\s+)?(?P<name>IDENT)\s*:
+        (?: :\s* (?:
+            (?P<ty>struct|enum_flags|enum|union|interface)\b
+          | (?P<module>\#import\b)
+          | (?P<proc>\(\s*(?:\)|$|(?:using\s+)?IDENT(?:\s*,\s*IDENT)*\s*:))
+        ))?",
+    )
+});
+
 /// shell 函数：`name() {` 或 `function name {`。
 static SHELL_FUNCTION: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^\s*(?:function\s+(?P<name>[\w.:-]+)|(?P<bare>[\w.:-]+)\s*\(\))"));
@@ -270,13 +283,29 @@ pub fn symbols(text: &Rope, language: &Language) -> Vec<Symbol> {
     let mut line = String::new();
     let mut c = CContext::default();
     let c_family = is_c_family(language);
+    let mut jai = (language.id == "jai")
+        .then(|| winc_syntax::by_id("jai").map(winc_syntax::Highlighter::new))
+        .flatten();
+    let mut tokens = Vec::new();
 
     for (i, slice) in text.lines().enumerate() {
         line.clear();
         line.extend(slice.chunks());
         let content = line.trim_end_matches(['\n', '\r']);
 
-        if skip.line(content, language) {
+        if let Some(highlighter) = &mut jai {
+            highlighter.tokens(text, i, &mut tokens);
+            if highlighter.known_quoted(i) == Some(true)
+                || tokens.first().is_some_and(|token| {
+                    matches!(
+                        token.kind,
+                        winc_syntax::TokenKind::String | winc_syntax::TokenKind::Comment
+                    ) && content.chars().take(token.start).all(char::is_whitespace)
+                })
+            {
+                continue;
+            }
+        } else if skip.line(content, language) {
             continue;
         }
         let recognized = if c_family {
@@ -452,7 +481,7 @@ fn long_bracket_left_open(content: &str, comment: &str) -> Option<String> {
 }
 
 /// 是否是 C 系语言（C、C++、Objective-C）。
-fn is_c_family(language: &Language) -> bool {
+pub(super) fn is_c_family(language: &Language) -> bool {
     matches!(language.id, "c" | "cpp" | "objective-c" | "objective-cpp")
 }
 
@@ -670,6 +699,21 @@ fn recognize(
     };
 
     match language.id {
+        "jai" => {
+            let caps = JAI_DECL.captures(content)?;
+            let kind = if caps.name("ty").is_some() {
+                SymbolKind::Type
+            } else if caps.name("proc").is_some() {
+                SymbolKind::Function
+            } else if caps.name("module").is_some() {
+                SymbolKind::Module
+            } else if indent == 0 {
+                SymbolKind::Variable
+            } else {
+                return None;
+            };
+            return found(&caps, kind);
+        }
         "markdown" => {
             let caps = HEADING.captures(content)?;
             let level = caps["hashes"].len();

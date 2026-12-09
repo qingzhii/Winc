@@ -28,6 +28,9 @@ pub struct NameInput {
     pub rename: Option<(PathBuf, bool)>,
     /// 把文本或图片粘贴为新文件时要写入的内容；新建空文件、目录或改名时为 `None`。
     pub contents: Option<Vec<u8>>,
+    /// 把标签拖到文件树上另存的未命名文档：新建成功后文档保存到新文件，不另开标签；其余情况为
+    /// `None`。
+    pub save: Option<DocumentId>,
 }
 
 /// 返回文件树的最大滚动位置（逻辑像素）。
@@ -304,6 +307,64 @@ impl App {
         self.request_redraw();
     }
 
+    /// 文件树按设置（`tree.showDetails`）读出各文件的大小和修改时间；开始显示时在后台重读已缓存
+    /// 的目录补齐。
+    pub(in crate::app) fn apply_tree_details(&mut self) {
+        let details = self.tree_details();
+        let Some(ws) = &mut self.editor.workspace else {
+            return;
+        };
+        if ws.set_details(details) {
+            self.rescan_tree(|_| {});
+        }
+    }
+
+    /// 鼠标停在文件上时是否显示它的大小和修改时间（`tree.showDetails`）。
+    pub(crate) fn tree_details(&self) -> bool {
+        self.config.tree_show_details == Some(true)
+    }
+
+    /// 文件树第 `index` 行的文件的详情：大小和修改时间（本机时区，精确到分钟），读不到的一项
+    /// 不写；不显示详情、这一行是目录或两项都读不到时返回 `None`。
+    pub(crate) fn tree_details_of(&self, index: usize) -> Option<String> {
+        let ws = self
+            .editor
+            .workspace
+            .as_ref()
+            .filter(|_| self.tree_details())?;
+        let entry = ws.rows().get(index).filter(|e| e.kind == EntryKind::File)?;
+        let size = entry.size.map(winc_preview::image::size_label);
+        let time = entry.modified.map(|at| {
+            let (y, mo, d, h, mi, _) = crate::system::local_time_at(at.secs);
+            format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+        });
+        match (size, time) {
+            (Some(size), Some(time)) => {
+                Some(t!("workspace-tip-file-details", size = size, time = time))
+            }
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        }
+    }
+
+    /// 让文件树按设置排序（`tree.sortOrder`）；需要补齐修改时间时在后台重读已缓存的目录。
+    pub(in crate::app) fn apply_tree_sort_order(&mut self) {
+        let order = self.config.tree_sort_order.unwrap_or_default();
+        let Some(ws) = &mut self.editor.workspace else {
+            return;
+        };
+        if ws.sort_order() == order {
+            return;
+        }
+        let needs_rescan = ws.set_sort_order(order);
+        if needs_rescan {
+            self.rescan_tree(|_| {});
+        }
+        self.panels.tree.motion = None;
+        self.clamp_tree_scroll();
+        self.request_redraw();
+    }
+
     /// 返回第 `index` 行里横坐标 `x` 处合并显示的目录；不在其中时返回 `None`。
     pub(in crate::app) fn tree_segment_at(&self, index: usize, x: f32) -> Option<PathBuf> {
         self.hits
@@ -329,16 +390,19 @@ impl App {
         }
     }
 
-    /// 切换侧栏的显示（`⌘B`、`⌘1` 和顶栏按钮）。
+    /// 通过命令或顶栏按钮切换侧栏的显示。
     ///
-    /// 显示时焦点交给文件树或搜索输入框，隐藏时还给编辑区；焦点在终端里时保持不变。
+    /// 显示或隐藏时保留终端及其输入框的焦点。其他情况下，显示时焦点交给当前侧栏视图，
+    /// 隐藏时焦点回到编辑区。
     pub(in crate::app) fn toggle_sidebar(&mut self) {
         self.set_sidebar(!self.panels.sidebar.visible);
+        if self.focus.in_terminal() {
+            return;
+        }
         self.focus = match (self.panels.sidebar.visible, self.panels.sidebar.view) {
             (true, SidebarView::Files) => Focus::Tree,
             (true, SidebarView::Search) => Focus::GlobalQuery,
             (true, SidebarView::Commit) => self.commit_view_focus(),
-            (false, _) if self.focus == Focus::Terminal => Focus::Terminal,
             (false, _) => Focus::Editor,
         };
     }
@@ -657,12 +721,21 @@ impl App {
         self.reveal_path(&path);
     }
 
-    /// 当前标签在文件树中对应的路径：文件的路径，差异标签对应的磁盘文件
-    /// （[`DiffView::disk_path`]）；都没有时返回 `None`。
+    /// 当前标签在文件树中对应的路径：打开时选用的写法（[`Document::opened_path`]）仍在打开的
+    /// 目录中且指向该文档时使用该写法，否则使用文档路径；差异标签使用对应的磁盘文件
+    /// （[`DiffView::disk_path`]）。都没有时返回 `None`。
     ///
+    /// [`Document::opened_path`]: winc_editor::Document::opened_path
     /// [`DiffView::disk_path`]: winc_editor::diff_view::DiffView::disk_path
     fn active_tree_path(&self) -> Option<PathBuf> {
         let doc = self.editor.active()?;
+        if let Some(path) = doc.opened_path.as_deref()
+            && let Some(ws) = &self.editor.workspace
+            && ws.folder_of(path).is_some()
+            && doc.path.as_ref() == Some(&self.editor.document_path(path))
+        {
+            return Some(path.to_path_buf());
+        }
         let disk = || doc.diff.as_deref().and_then(|view| view.disk_path());
         doc.path.as_deref().or_else(disk).map(Path::to_path_buf)
     }
@@ -756,7 +829,7 @@ impl App {
         } else {
             EntryKind::File
         };
-        self.open_new_entry(kind, TextField::default(), None);
+        self.open_new_entry(kind, TextField::default(), None, None);
     }
 
     /// 与新建文件相同，插入一行用于输入名字，新文件的内容为 `contents`（粘贴的文本或图片）。
@@ -764,23 +837,36 @@ impl App {
     /// 输入框中填好建议的名字 `name`，并选中扩展名之前的部分，直接键入即替换主名；
     /// 按 `↩` 用该名字新建。
     pub(in crate::app) fn start_pasted_entry(&mut self, name: String, contents: Vec<u8>) {
-        let mut field = TextField::default();
-        field.set_text(&name);
-        let stem = name.rfind('.').filter(|&dot| dot > 0).unwrap_or(name.len());
-        field.set_caret(0, false);
-        field.set_caret(stem, true);
-        self.open_new_entry(EntryKind::File, field, Some(contents));
+        self.open_new_entry(EntryKind::File, name_field(&name), Some(contents), None);
     }
 
-    /// 插入输入名字的那一行：新建 `kind`，输入框为 `field`，新文件的内容为 `contents`。
-    fn open_new_entry(&mut self, kind: EntryKind, field: TextField, contents: Option<Vec<u8>>) {
+    /// 把未命名的文档 `id` 的标签拖到文件树中的目录 `dir` 上：与新建文件相同，在 `dir` 中插入一行
+    /// 用于输入名字，填好另存时默认的名字（见 [`App::save_name`]）并选中主名；按 `↩` 在该目录中
+    /// 新建文件，文档保存到其中。
+    pub(in crate::app) fn start_save_entry(&mut self, id: DocumentId, dir: PathBuf) {
+        let name = self.save_name(id);
+        self.open_new_entry(EntryKind::File, name_field(&name), None, Some((id, dir)));
+    }
+
+    /// 插入输入名字的那一行：新建 `kind`，输入框为 `field`，新文件的内容为 `contents`；`save` 为
+    /// （另存的文档，所在的目录），没有时在选中的那一行所在的目录中新建。
+    fn open_new_entry(
+        &mut self,
+        kind: EntryKind,
+        field: TextField,
+        contents: Option<Vec<u8>>,
+        save: Option<(DocumentId, PathBuf)>,
+    ) {
         self.bars.goto_input = None;
         let Some(ws) = self.editor.workspace.as_mut() else {
             self.flash(winc_i18n::t!("workspace-open-folder-first"));
             return;
         };
 
-        let dir = ws.target_dir();
+        let (save, dir) = match save {
+            Some((id, dir)) => (Some(id), dir),
+            None => (None, ws.target_dir()),
+        };
         let at = (dir != ws.root).then(|| ws.row_of(&dir)).flatten();
         let (index, depth) = match at {
             Some(at) => (at + 1, ws.rows()[at].depth + 1),
@@ -804,6 +890,7 @@ impl App {
             error: None,
             rename: None,
             contents,
+            save,
         });
         self.focus = Focus::Prompt;
         self.ime.field_preedit.clear();
@@ -908,7 +995,14 @@ impl App {
                     Focus::Editor
                 };
 
-                if entry.kind == EntryKind::File {
+                if let Some(id) = entry.save {
+                    // 新建的空文件由文档的内容写入：新建时已确认名字没有被占用。
+                    if self.save_document(id, Some(path.clone()))
+                        && let Some(index) = self.editor.index_of(id)
+                    {
+                        self.activate_tab(index);
+                    }
+                } else if entry.kind == EntryKind::File {
                     self.open_path(&path);
                 }
 
@@ -1019,6 +1113,8 @@ pub struct TreeState {
     /// 文件树中连续键入的字符与最后一次键入的时刻，用于跳到名称以这些字符开头的行
     /// （`App::on_key_tree`）。
     pub(crate) typed: Option<(String, std::time::Instant)>,
+    /// 文件树上方的过滤框；关着时为 `None`（见 `App::open_tree_filter`）。
+    pub(crate) filter: Option<TextField>,
     /// 目录展开、收起的动画。
     pub(crate) motion: Option<TreeMotion>,
     /// 在文件树中按住的项；拖动该项可移动到其他目录。
@@ -1042,6 +1138,7 @@ impl Default for TreeState {
             hover_segment: None,
             labels: Default::default(),
             typed: None,
+            filter: None,
             motion: None,
             drag: None,
             scans: Default::default(),
@@ -1050,4 +1147,14 @@ impl Default for TreeState {
             dragged_out: Vec::new(),
         }
     }
+}
+
+/// 返回填好名字 `name` 的输入框，选中扩展名之前的部分：直接键入即替换主名。
+fn name_field(name: &str) -> TextField {
+    let mut field = TextField::default();
+    field.set_text(name);
+    let stem = name.rfind('.').filter(|&dot| dot > 0).unwrap_or(name.len());
+    field.set_caret(0, false);
+    field.set_caret(stem, true);
+    field
 }

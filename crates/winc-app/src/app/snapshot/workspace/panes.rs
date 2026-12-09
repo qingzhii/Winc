@@ -1,8 +1,8 @@
-//! 编辑区窗格的测试：拆分、点击换前台、拖动分隔线、关掉窗格最后一个标签时合并，以及随现场保存
-//! 和恢复。
+//! 编辑区窗格的测试：拆分、点击换前台、拖动分隔线、关掉窗格最后一个标签时合并、展开前台窗格，
+//! 以及随现场保存和恢复。
 
 use super::*;
-use crate::app::workspace::panes::TabDrop;
+use crate::app::workspace::panes::{DIVIDER, PANE_MIN, PaneRects, TabDrop};
 use crate::keymap::Action;
 use winc_editor::panes::{Axis, PaneId};
 
@@ -81,31 +81,6 @@ fn splits_are_saved_with_the_session_and_restored() {
     );
     editor.focus_pane(PaneId(0));
     assert_eq!(editor.tab_count(), 2);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn drawing_other_panes_leaves_the_focused_panes_layout_alone() {
-    let dir = sample_folder("panes-parts");
-    std::fs::write(dir.join("notes.md"), "# Notes\n\nSome text.\n").unwrap();
-    let mut app = app_with(&dir.join("notes.md"), false);
-    app.config.minimap = Some(true);
-    app.run_action(Action::SplitRight);
-    app.relayout();
-    let parts = |app: &App| {
-        let l = &app.layout;
-        (l.tabs, l.text, l.preview, l.minimap)
-    };
-    let placed = parts(&app);
-    assert!(placed.2.w > 0.0);
-    // 画的时候其他窗格临时换到前台；画完前台窗格的标签栏、按钮和文字区域不变。
-    paint(&mut app);
-    assert_eq!(parts(&app), placed);
-    // 其他窗格按它自己的位置放这些部分。
-    let left = app.panes.rects[0];
-    let (minimap, preview) = app.with_pane(left.id, |app| (app.layout.minimap, app.layout.preview));
-    assert_eq!(minimap.right() + SCROLLBAR_HIT, left.editor.right());
-    assert!(preview.right() <= left.tabs.right() && preview.x > left.tabs.x);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -197,83 +172,6 @@ fn dragging_a_tab_to_an_edge_splits_and_onto_another_pane_moves_it() {
 }
 
 #[test]
-fn other_panes_load_their_current_file_and_hover_only_where_the_mouse_is() {
-    let dir = sample_folder("panes-load");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let index = app.editor.open_tab(&dir.join("src/main.rs"));
-    app.editor.active = Some(index);
-    let id = app.editor.documents[index].id;
-    app.run_action(Action::SplitRight);
-    app.open_path(&dir.join("short.rs"));
-    // 左边窗格的当前标签还没读：排版时交给后台读取（测试中没有窗口，就地读完）。
-    assert!(!app.editor.document(id).unwrap().is_pending());
-    assert_eq!(app.editor.document(id).unwrap().text().line_count(), 4);
-
-    // 鼠标在右边（前台）窗格的新建按钮上：只有右边显示悬停。
-    paint(&mut app);
-    let hovers = |app: &mut App| {
-        let mut seen = Vec::new();
-        app.draw_panes(|app, _| seen.push((app.editor.panes.focused, app.pointer.hover)));
-        seen
-    };
-    let [left, right] = [app.panes.rects[0].id, app.panes.rects[1].id];
-    let plus = app.tabs.new_tab;
-    app.on_mouse_move(plus.x + plus.w / 2.0, plus.y + plus.h / 2.0);
-    assert_eq!(app.pointer.hover, Hover::NewTab);
-    assert_eq!(
-        hovers(&mut app),
-        [(left, Hover::None), (right, Hover::NewTab)]
-    );
-
-    // 鼠标移到左边窗格的新建按钮上：左边显示悬停，右边不显示。
-    let plus = app.with_pane(left, |app| app.tabs.new_tab);
-    app.on_mouse_move(plus.x + plus.w / 2.0, plus.y + plus.h / 2.0);
-    assert_eq!(
-        hovers(&mut app),
-        [(left, Hover::NewTab), (right, Hover::None)]
-    );
-    assert_eq!(app.pointer.hover, Hover::NewTab);
-    assert_eq!(app.panes.hover, Some(left));
-
-    // 左边窗格的文字上是文本光标。
-    let text = app.with_pane(left, |app| app.layout.text);
-    app.on_mouse_move(text.x + 40.0, text.y + 10.0);
-    assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Text);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn buttons_appearing_in_the_focused_pane_do_not_show_in_other_panes() {
-    use crate::app::animation::{Clock, MODULE_FADE};
-    let dir = sample_folder("panes-buttons");
-    std::fs::write(dir.join("notes.md"), "# Notes\n").unwrap();
-    let mut app = app_with(&dir.join("a.txt"), false);
-    app.run_action(Action::SplitRight);
-    app.open_path(&dir.join("notes.md"));
-    // 右边（前台）切到 Markdown，「源代码 / 分栏 / 预览」正在展开。
-    let fx = &mut app.motion.module_fx.preview;
-    fx.track(false, None);
-    fx.track(true, Some(Clock::frozen(MODULE_FADE / 3, MODULE_FADE)));
-    app.relayout();
-    let mut seen = Vec::new();
-    app.draw_panes(|app, front| {
-        // 不在前台的窗格画得淡一些（当前标签）。
-        assert_eq!(app.panes.drawing_background, !front);
-        seen.push(app.layout.preview.w);
-    });
-    let [left, right] = seen[..] else {
-        panic!("{seen:?}");
-    };
-    assert_eq!(left, 0.0);
-    assert!(
-        right > 0.0 && right < crate::layout::PREVIEW_GROUP_W,
-        "{right}"
-    );
-    assert!(app.motion.module_fx.preview.moving());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn each_pane_keeps_its_own_markdown_preview() {
     use winc_editor::PreviewMode;
     let dir = sample_folder("panes-preview");
@@ -332,74 +230,10 @@ fn closing_a_document_removes_it_from_every_pane() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_wheel_glide_over_another_pane_scrolls_that_pane() {
-    use crate::app::animation::{Clock, MODULE_FADE};
-    let dir = sample_folder("panes-wheel");
-    let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
-    std::fs::write(dir.join("long.txt"), text).unwrap();
-    let mut app = app_with(&dir.join("long.txt"), false);
-    app.run_action(Action::SplitRight);
-    paint(&mut app);
-    let left = app.panes.rects[0];
-    app.pointer.mouse = (left.editor.x + 100.0, left.editor.y + 100.0);
-    // 鼠标滚轮在左边（不在前台）开始一段平滑滚动，之后逐帧推进。
-    let clock = Clock::frozen(MODULE_FADE, MODULE_FADE);
-    app.with_pane(left.id, |app| app.start_wheel_glide((0.0, -400.0), clock));
-    app.advance_wheel_glide();
-    let scrolled = |app: &mut App| app.editor.active().unwrap().scroll_line;
-    assert!(app.with_pane(left.id, scrolled) > 0.0);
-    assert_eq!(scrolled(&mut app), 0.0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pane_commands_are_unavailable_without_a_split() {
-    let dir = sample_folder("panes-available");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    for action in [Action::Unsplit, Action::NextPane, Action::MoveToSplitRight] {
-        assert!(!app.action_available(action), "{action:?}");
-    }
-    assert!(!app.action_available(Action::NextTerminalPane));
-    assert!(app.action_available(Action::SplitRight));
-    app.run_action(Action::SplitRight);
-    assert!(app.action_available(Action::NextPane));
-    assert!(app.action_available(Action::Unsplit));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 前台窗格中第 `index` 个标签的中点。
 fn tab_point(app: &App, index: usize) -> (f32, f32) {
     let rect = app.hits.tabs.iter().find(|h| h.index == index).unwrap().tab;
     (rect.x + 20.0, rect.y + rect.h / 2.0)
-}
-
-#[test]
-fn the_tab_menu_counts_only_the_tabs_of_its_pane() {
-    use MenuCommand::*;
-    let dir = sample_folder("panes-tab-menu");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    app.open_path(&dir.join("src/main.rs"));
-    // 右侧窗格只有未保存的 main.rs，左侧窗格保留已保存的 short.rs。
-    app.run_action(Action::MoveToSplitRight);
-    app.run(Command::Insert("// x\n".into()));
-    paint(&mut app);
-    assert_eq!(app.editor.tab_count(), 1);
-
-    let at = tab_point(&app, 0);
-    right_click(&mut app, at);
-    let commands = menu_commands(&app);
-    for command in [
-        CloseOthers,
-        CloseLeft,
-        CloseRight,
-        CloseSaved,
-        MoveToSplitRight,
-        MoveToSplitDown,
-    ] {
-        assert!(commands.contains(&(command, false)), "{command:?}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -453,30 +287,6 @@ fn files_dropped_at_a_pane_edge_open_in_a_new_split() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_tab_dropped_after_the_last_tab_of_a_pane_goes_last() {
-    let dir = sample_folder("panes-slot");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    app.open_path(&dir.join("src/main.rs"));
-    app.open_path(&dir.join("a.txt"));
-    let left = app.editor.panes.focused;
-    let short = app.editor.tabs()[0].id;
-    app.run_action(Action::SplitRight);
-    app.open_path(&dir.join("short.rs"));
-    // 右边的 short.rs 复制到左边标签栏的最后：左边原有的 short.rs 挪到最后。
-    let into = TabDrop::Into {
-        pane: left,
-        at: Some(3),
-    };
-    app.drop_tabs(&[short], short, into, true);
-    assert_eq!(app.editor.panes.focused, left);
-    let names: Vec<String> = (app.editor.tabs().iter())
-        .map(|d| d.name().into_owned())
-        .collect();
-    assert_eq!(names, ["main.rs", "a.txt", "short.rs"]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 手动运行：截一张三个窗格（右边再上下拆）加上拆分过的终端的图。
 #[cfg(unix)]
 #[test]
@@ -499,76 +309,468 @@ fn shoot_split_panes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回归：编辑区卡片的圆角按整张卡片修整。此前按前台窗格的编辑区计算，上下拆分、前台在上时
-/// 圆角修在了两个窗格之间，卡片底部反而是直角；三栏合并时同样修在了操作栏上沿。
-#[test]
-fn the_editor_card_keeps_its_corners_when_split() {
-    let dir = sample_folder("panes-corners");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    app.panels.sidebar.visible = true;
-    app.relayout();
-    paint(&mut app);
-    let card = app.editor_card();
-    let bar = app.layout.top_bar;
-    assert_eq!((card.x, card.right(), card.y), (bar.x, bar.right(), bar.y));
+/// 窗格 `id` 的位置。
+fn pane_rect(app: &App, id: PaneId) -> PaneRects {
+    *app.panes.rects.iter().find(|r| r.id == id).unwrap()
+}
 
-    app.run_action(Action::SplitDown);
+/// 在 `(x, y)` 双击。
+fn double_click(app: &mut App, at: (f32, f32)) {
+    app.pointer.last_click = None;
+    click(app, at);
+    click(app, at);
+    app.pointer.last_click = None;
+}
+
+/// 按住第 `index` 个分隔线的前沿拖过 `by`（左右拆分为横向，上下拆分为纵向）。
+fn drag_divider(app: &mut App, index: usize, by: f32) {
+    let divider = *app
+        .panes
+        .dividers
+        .iter()
+        .find(|d| d.index == index)
+        .unwrap();
+    let line = divider.line;
+    let ((x, y), to) = match divider.axis {
+        Axis::Row => {
+            let y = line.y + line.h / 2.0;
+            ((line.x, y), (line.x + by, y))
+        }
+        Axis::Column => {
+            let x = line.x + line.w / 2.0;
+            ((x, line.y), (x, line.y + by))
+        }
+    };
+    app.pointer.last_click = None;
+    app.on_mouse_move(x, y);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(to.0, to.1);
+    app.on_mouse_up(MouseButton::Left);
+    app.pointer.last_click = None;
+}
+
+#[test]
+fn expanding_gives_the_focused_pane_the_room_and_turning_it_off_restores_the_layout() {
+    let dir = sample_folder("panes-expand");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.run_action(Action::SplitRight);
     paint(&mut app);
-    let top = app.panes.rects[0];
-    app.focus_pane(top.id);
+    // 先把分隔线拖离正中，开启再关闭后回到这里，而不是一半。
+    drag_divider(&mut app, 0, -120.0);
     paint(&mut app);
-    assert_eq!(app.editor.panes.focused, top.id);
+    let before = app.panes.rects.clone();
+    let tree = app.editor.panes.tree.clone();
     let card = app.editor_card();
-    let frame = app.palette.frame_bg;
-    // 卡片底部的两个角在圆弧外侧露出窗口底色；上面窗格的底边在卡片中间，不修圆角。
-    assert!(near(
-        pixel(&app, (card.x + 0.5, card.bottom() - 0.5)),
-        frame
-    ));
-    assert!(near(
-        pixel(&app, (card.right() - 0.5, card.bottom() - 0.5)),
-        frame
-    ));
-    let inner = top.editor;
-    assert!(!near(
-        pixel(&app, (inner.x + 0.5, inner.bottom() - 0.5)),
-        frame
-    ));
+    let [left, right] = [before[0].id, before[1].id];
+    assert_eq!(app.editor.panes.focused, right);
+
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    assert!(app.editor.panes.expanded);
+    assert_eq!(pane_rect(&app, left).whole.w, PANE_MIN);
+    let front = pane_rect(&app, right);
+    assert_eq!(front.whole.w, card.w - PANE_MIN - DIVIDER);
+    assert_eq!(front.whole.right(), card.right());
+    assert_eq!(app.layout.editor, front.editor);
+    // 保存的比例不变。
+    assert_eq!(app.editor.panes.tree, tree);
+
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    assert!(!app.editor.panes.expanded);
+    assert_eq!(app.panes.rects, before);
+    assert_eq!(app.editor.panes.tree, tree);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 拆分、合并时各窗格一开始就在最终的位置，变化之前的画面在上面淡出。
 #[test]
-fn panes_crossfade_when_split_and_merged() {
-    let dir = sample_folder("panes-motion");
+fn the_expanded_pane_follows_focus() {
+    let dir = sample_folder("panes-expand-focus");
     let mut app = app_with(&dir.join("short.rs"), false);
-    app.panes.animate_without_window = true;
-    paint(&mut app);
-    let whole = app.layout.editor;
-
     app.run_action(Action::SplitRight);
+    // 切换用窗格增减时的淡入淡出过渡；之后换前台不过渡，画面与命中测试始终是同一个布局。
+    app.panes.animate_without_window = true;
+    app.run_action(Action::ToggleExpandedPane);
     assert!(app.panes.motion.is_some());
+    // 过渡已结束。
+    app.panes.motion = None;
     paint(&mut app);
-    let right = app.panes.rects[1].whole;
-    let line = app.panes.dividers[0].line;
-    let at = (line.x + 0.5, line.y + line.h / 2.0);
-    // 刚开始时画面还是拆分之前的，结束时是新布局。
-    app.freeze_pane_motion(std::time::Duration::ZERO);
-    paint(&mut app);
-    let start = pixel(&app, at);
-    app.freeze_pane_motion(std::time::Duration::from_secs(1));
-    paint(&mut app);
-    let end = pixel(&app, at);
-    assert_ne!(start, end);
-    app.settle_animations();
+    let card = app.editor_card();
+    let wide = card.w - PANE_MIN - DIVIDER;
+    let [left, right] = [app.panes.rects[0].id, app.panes.rects[1].id];
+    let squeezed = pane_rect(&app, left);
+    assert_eq!(squeezed.whole.w, PANE_MIN);
+
+    // 点压小的窗格：它换到前台并展开。
+    let at = (squeezed.editor.x + 60.0, squeezed.editor.y + 40.0);
+    click(&mut app, at);
     assert!(app.panes.motion.is_none());
     paint(&mut app);
-    assert_eq!(app.panes.rects[1].whole, right);
-    assert_eq!(pixel(&app, at), end);
+    assert_eq!(app.editor.panes.focused, left);
+    assert_eq!(app.focus, Focus::Editor);
+    let grown = pane_rect(&app, left);
+    assert_eq!(grown.whole.w, wide);
+    assert_eq!(pane_rect(&app, right).whole.w, PANE_MIN);
+    assert_eq!(app.layout.editor, grown.editor);
 
-    app.run_action(Action::Unsplit);
-    assert!(app.panes.motion.is_some());
+    // 换到下一个窗格：展开的随之换。
+    app.run_action(Action::NextPane);
+    assert!(app.panes.motion.is_none());
     paint(&mut app);
-    assert_eq!(app.layout.editor, whole);
+    assert_eq!(app.editor.panes.focused, right);
+    assert_eq!(pane_rect(&app, right).whole.w, wide);
+    assert_eq!(pane_rect(&app, left).whole.w, PANE_MIN);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn moving_a_divider_leaves_the_expanded_mode_where_the_panes_are() {
+    let dir = sample_folder("panes-expand-divider");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.run_action(Action::SplitRight);
+    app.run_action(Action::SplitDown);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let expanded = app.panes.rects.clone();
+    let [left, top, bottom] = [0, 1, 2].map(|i| expanded[i].id);
+
+    // 拖动左右之间的分隔线：退出模式，左边跟着鼠标变宽，上下之间的分隔线留在眼前的位置。
+    drag_divider(&mut app, 0, 100.0);
+    paint(&mut app);
+    assert!(!app.editor.panes.expanded);
+    assert_eq!(pane_rect(&app, left).whole.w, PANE_MIN + 100.0);
+    assert_eq!(pane_rect(&app, top).whole.h, PANE_MIN);
+    assert_eq!(pane_rect(&app, bottom).whole.h, expanded[2].whole.h);
+    // 之后再开、再关，回到拖动后的布局。
+    let dragged = app.panes.rects.clone();
+    app.run_action(Action::ToggleExpandedPane);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    assert_eq!(app.panes.rects, dragged);
+
+    // 双击上下之间的分隔线：退出模式，这一道恢复各占一半，左右之间的留在展开时的位置。
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let line = app.panes.dividers[1].line;
+    double_click(&mut app, (line.x + line.w / 2.0, line.y));
+    paint(&mut app);
+    assert!(!app.editor.panes.expanded);
+    assert_eq!(pane_rect(&app, left).whole.w, PANE_MIN);
+    let t = pane_rect(&app, top).whole;
+    let b = pane_rect(&app, bottom).whole;
+    assert!((t.h - b.h).abs() <= DIVIDER, "{t:?} {b:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn double_clicking_a_tab_toggles_the_expanded_mode_unless_it_is_a_preview_tab() {
+    let dir = sample_folder("panes-expand-tab");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.config.preview_on_click = Some(true);
+    paint(&mut app);
+    // 没有拆分：双击普通标签什么也不切换。
+    let at = tab_point(&app, 0);
+    double_click(&mut app, at);
+    assert!(!app.editor.panes.expanded);
+
+    app.run_action(Action::SplitRight);
+    paint(&mut app);
+    // 第二下松开时才切换。
+    let at = tab_point(&app, 0);
+    app.pointer.last_click = None;
+    click(&mut app, at);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(!app.editor.panes.expanded);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.editor.panes.expanded);
+    app.pointer.last_click = None;
+    paint(&mut app);
+    // 标签栏跟着窗格换了位置；再双击一次还原。
+    let at = tab_point(&app, 0);
+    double_click(&mut app, at);
+    paint(&mut app);
+    assert!(!app.editor.panes.expanded);
+
+    // 双击预览标签：只使它成为普通标签，不切换；再双击就是普通标签，切换。
+    app.preview_path(&dir.join("a.txt"));
+    paint(&mut app);
+    let preview = app.preview_index().unwrap();
+    let at = tab_point(&app, preview);
+    double_click(&mut app, at);
+    assert_eq!(app.preview_index(), None);
+    assert!(!app.editor.panes.expanded);
+    paint(&mut app);
+    let at = tab_point(&app, preview);
+    double_click(&mut app, at);
+    assert!(app.editor.panes.expanded);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_expanded_mode_is_saved_with_the_session_and_cleared_when_joined() {
+    let dir = sample_folder("panes-expand-session");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.open_path(&dir.join("src/main.rs"));
+    app.run_action(Action::SplitDown);
+    app.run_action(Action::ToggleExpandedPane);
+    app.save_session();
+    let root = app.editor.root().unwrap().to_path_buf();
+    let session = app.state.session_for(&root).cloned().unwrap();
+    assert!(session.panes.as_ref().unwrap().expanded);
+
+    let mut editor = winc_editor::Editor::default();
+    editor.open_folder(&root).unwrap();
+    crate::app::lifecycle::backup::restore_tabs(&mut editor, Some(&session), None);
+    assert!(editor.panes.is_split());
+    assert!(editor.panes.expanded);
+
+    // 合并全部窗格：模式清除，没有拆分时现场也不再记窗格。
+    app.run_action(Action::Unsplit);
+    assert!(!app.editor.panes.expanded);
+    app.save_session();
+    let session = app.state.session_for(&root).cloned().unwrap();
+    assert!(session.panes.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 绘制、悬停、滚动其他窗格时临时把它换到前台（`App::with_pane`）：展开的仍是用户的前台窗格。
+#[test]
+fn working_in_another_pane_for_a_moment_keeps_the_expanded_layout() {
+    use winit::event::{MouseScrollDelta, TouchPhase};
+    let dir = sample_folder("panes-expand-with-pane");
+    let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("long.txt"), text).unwrap();
+    let mut app = app_with(&dir.join("long.txt"), false);
+    app.run_action(Action::SplitRight);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let rects = app.panes.rects.clone();
+    let dividers = app.panes.dividers.clone();
+    let front = rects[1];
+    let left = rects[0];
+    assert_eq!(app.editor.panes.focused, front.id);
+
+    // 悬停、滚轮（含之后逐帧的平滑滚动）和重绘都在压小的左边窗格上。
+    app.on_mouse_move(left.editor.x + 60.0, left.editor.y + 40.0);
+    assert_eq!(app.panes.hover, Some(left.id));
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -3.0), TouchPhase::Moved);
+    for _ in 0..3 {
+        app.advance_wheel_glide();
+        paint(&mut app);
+    }
+    assert_eq!(app.panes.rects, rects);
+    assert_eq!(app.panes.dividers, dividers);
+    assert_eq!(app.editor.panes.focused, front.id);
+    assert_eq!(app.layout.editor, front.editor);
+
+    // 即使在临时换到前台期间重新排版，展开的也不是临时换上来的窗格。
+    app.with_pane(left.id, |app| {
+        app.relayout();
+        assert_eq!(app.layout.editor, left.editor);
+    });
+    assert_eq!(app.panes.rects, rects);
+    assert_eq!(app.layout.editor, front.editor);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 上下拆分、两边各开一个三百行的文件：上面是 long.txt，下面的窗格另开 other.txt（同时留着
+/// long.txt 的标签），前台换回上面。返回下面的窗格和两个文档。
+fn stacked_long_files(app: &mut App, dir: &Path) -> (PaneId, DocumentId, DocumentId) {
+    let text: String = (0..300).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("long.txt"), &text).unwrap();
+    std::fs::write(dir.join("other.txt"), &text).unwrap();
+    app.open_path(&dir.join("long.txt"));
+    let long = app.editor.active().unwrap().id;
+    let top = app.editor.panes.focused;
+    app.run_action(Action::SplitDown);
+    let bottom = app.editor.panes.focused;
+    app.open_path(&dir.join("other.txt"));
+    let other = app.editor.active().unwrap().id;
+    app.focus_pane(top);
+    paint(app);
+    (bottom, long, other)
+}
+
+/// 双击普通标签的第二下按住拖动：开始拖动标签，把它挪到后面，不切换展开前台窗格。
+#[test]
+fn pressing_a_tab_again_and_dragging_it_moves_the_tab_without_toggling() {
+    let dir = sample_folder("panes-expand-tab-drag");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.open_path(&dir.join("src/main.rs"));
+    app.run_action(Action::SplitRight);
+    app.open_path(&dir.join("a.txt"));
+    paint(&mut app);
+    assert_eq!(tab_names(&app), ["main.rs", "a.txt"]);
+    let at = tab_point(&app, 0);
+    let past = app
+        .hits
+        .tabs
+        .iter()
+        .map(|h| h.tab.right())
+        .fold(0.0, f32::max)
+        + 10.0;
+    app.pointer.last_click = None;
+    click(&mut app, at);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(past, at.1);
+    assert!(app.tab_dragging());
+    app.on_mouse_up(MouseButton::Left);
+    assert!(!app.editor.panes.expanded);
+    assert_eq!(tab_names(&app), ["a.txt", "main.rs"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 前台窗格的标签名，按标签栏中的顺序。
+fn tab_names(app: &App) -> Vec<String> {
+    (app.editor.tabs().iter())
+        .map(|d| d.name().into_owned())
+        .collect()
+}
+
+/// 下面窗格中文字区域里第 `line` 个显示行的一点。
+fn line_point(app: &mut App, pane: PaneId, line: f32) -> (f32, f32) {
+    let text = app.with_pane(pane, |app| app.layout.text);
+    let h = app.fonts.line_height;
+    (text.x + 40.0, text.y + h * (line + 0.5))
+}
+
+/// 前台文档光标所在的行。
+fn caret_line(app: &App) -> usize {
+    let doc = app.editor.active().unwrap();
+    doc.text().line_of(doc.selection.head)
+}
+
+/// 展开前台窗格时按在压小的窗格显示的一行上：按住期间布局不变，这次按下按看到的布局处理，光标
+/// 落在按下的那一行；松开后才展开这个窗格。
+#[test]
+fn a_press_on_a_squeezed_pane_is_handled_in_the_layout_it_was_pressed_in() {
+    let dir = sample_folder("panes-expand-press");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    let (bottom, _, other) = stacked_long_files(&mut app, &dir);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let card = app.editor_card();
+    let rects = app.panes.rects.clone();
+    assert_eq!(pane_rect(&app, bottom).whole.h, PANE_MIN);
+    let at = line_point(&mut app, bottom, 2.0);
+
+    app.pointer.last_click = None;
+    app.on_mouse_move(at.0, at.1);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.editor.panes.focused, bottom);
+    assert_eq!(app.editor.active().unwrap().id, other);
+    assert_eq!(app.panes.rects, rects);
+    assert_eq!(caret_line(&app), 2);
+    app.on_mouse_up(MouseButton::Left);
+    assert_eq!(caret_line(&app), 2);
+    assert_eq!(pane_rect(&app, bottom).whole.h, card.h - PANE_MIN - DIVIDER);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 一次按下就能把压小的窗格的标签拖到另一个窗格里。
+#[test]
+fn a_tab_can_be_dragged_out_of_a_squeezed_pane_in_one_gesture() {
+    let dir = sample_folder("panes-expand-drag-out");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    let (bottom, _, other) = stacked_long_files(&mut app, &dir);
+    let top = app.editor.panes.focused;
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let tab = app.with_pane(bottom, |app| {
+        let index = app.editor.index_of(other).unwrap();
+        app.hits.tabs.iter().find(|h| h.index == index).unwrap().tab
+    });
+    let at = (tab.x + 20.0, tab.y + tab.h / 2.0);
+    let bar = pane_rect(&app, top).tabs;
+    app.pointer.last_click = None;
+    app.on_mouse_move(at.0, at.1);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(at.0, at.1 - 40.0);
+    app.on_mouse_move(bar.x + bar.w / 2.0, bar.y + bar.h / 2.0);
+    assert!(matches!(app.panes.drop, Some((TabDrop::Into { pane, .. }, _)) if pane == top));
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.editor.pane_tabs(top).0.contains(&other));
+    assert!(!app.editor.pane_tabs(bottom).0.contains(&other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 松开后布局变了：紧接着在同一处再按，下面已是别的内容，按单击处理，不与上一次合成双击。
+#[test]
+fn after_a_release_that_moves_the_panes_a_second_press_there_is_a_single_click() {
+    let dir = sample_folder("panes-expand-second-press");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    let (bottom, _, _) = stacked_long_files(&mut app, &dir);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let at = line_point(&mut app, bottom, 1.0);
+    app.pointer.last_click = None;
+    click(&mut app, at);
+    paint(&mut app);
+    click(&mut app, at);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.selection.anchor, doc.selection.head);
+    assert_ne!(caret_line(&app), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按下以后没有收到松开（切到别的应用，或者直接又一次按下）：保持的布局在下一次按下之前、或
+/// 窗口失去焦点时结束，不会一直停在按下时的布局。
+#[test]
+fn a_press_without_its_release_does_not_hold_the_layout() {
+    let dir = sample_folder("panes-expand-stale");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    let (bottom, _, _) = stacked_long_files(&mut app, &dir);
+    let top = app.editor.panes.focused;
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let card = app.editor_card();
+    let wide = card.h - PANE_MIN - DIVIDER;
+
+    // 又一次按下：在命中测试之前就按新的前台窗格排版。
+    let at = line_point(&mut app, bottom, 1.0);
+    app.on_mouse_move(at.0, at.1);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(pane_rect(&app, bottom).whole.h, PANE_MIN);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(pane_rect(&app, bottom).whole.h, wide);
+    app.on_mouse_up(MouseButton::Left);
+
+    // 窗口失去焦点。
+    app.focus_pane(top);
+    paint(&mut app);
+    let at = line_point(&mut app, bottom, 1.0);
+    app.on_mouse_move(at.0, at.1);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(pane_rect(&app, bottom).whole.h, PANE_MIN);
+    app.focus_changed(false);
+    assert_eq!(pane_rect(&app, bottom).whole.h, wide);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按在压小的窗格标签栏的空白处：这次按下交给窗口管理器拖动窗口，可能收不到松开；保持的布局
+/// 当即结束，这个窗格展开。
+#[test]
+fn a_press_handed_to_the_window_manager_ends_the_hold() {
+    let dir = sample_folder("panes-expand-title-bar");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    let left = app.editor.panes.focused;
+    app.run_action(Action::SplitRight);
+    let right = app.editor.panes.focused;
+    app.focus_pane(left);
+    app.run_action(Action::ToggleExpandedPane);
+    paint(&mut app);
+    let squeezed = pane_rect(&app, right);
+    assert_eq!(squeezed.whole.w, PANE_MIN);
+    let at = (
+        squeezed.tabs.right() - 4.0,
+        squeezed.tabs.y + squeezed.tabs.h / 2.0,
+    );
+    app.pointer.title_click = None;
+    app.on_mouse_move(at.0, at.1);
+    app.on_mouse_down(MouseButton::Left);
+    // 按下到了标题栏的处理，之后没有松开。
+    assert!(app.pointer.title_click.is_some());
+    assert_eq!(app.editor.panes.focused, right);
+    assert!(pane_rect(&app, right).whole.w > PANE_MIN);
     let _ = std::fs::remove_dir_all(&dir);
 }

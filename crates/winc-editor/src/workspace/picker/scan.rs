@@ -141,14 +141,16 @@ fn list(
         return;
     };
     let mut matcher = matcher;
+    let parent = root.join(dir);
+    let (_, rules) = winc_search::rules_for(&parent);
     for entry in entries.flatten() {
         let Some(name) = entry.name.to_str() else {
             continue;
         };
-        if HIDDEN.contains(&name) {
+        let kind = entry.kind;
+        if rules.excludes_child(&parent, name, kind.is_dir()) {
             continue;
         }
-        let kind = entry.kind;
         // `entry.path()` 需要分配，只为符号链接计算。
         let file = kind.is_file() || kind.is_symlink() && is_listed_file(kind, &entry.path());
         if !file && !kind.is_dir() {
@@ -388,33 +390,6 @@ pub(super) fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     x.len().cmp(&y.len()).then_with(|| a.cmp(b))
-}
-
-/// 由远端的服务进程查看根目录 `root` 下的各个路径（见 [`winc_search::probe`]），一次往返；任务
-/// 被取消、无法启动或连接中断时返回 `None`。
-fn probe_remote(
-    root: &Path,
-    paths: &[String],
-    layers: Option<usize>,
-    cancel: &AtomicBool,
-) -> Option<Vec<Probe>> {
-    let at = winc_backend::locate(root)?;
-    let listing = Listing {
-        root: at.path,
-        paths: paths.to_vec(),
-        layers,
-    };
-    let exec = Exec::this_server().arg(host::FILES).stdin(listing.encode());
-    let mut input = std::io::BufReader::new(winc_backend::remote::spawn(root, &exec).ok()?);
-    let mut found = Vec::with_capacity(paths.len());
-    while found.len() < paths.len() {
-        // 放弃读取时远端的进程随之结束。
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        found.push(host::read_probe(&mut input).ok()??);
-    }
-    Some(found)
 }
 
 /// 收录远端主机上目录 `root` 中的文件：由远端的服务进程遍历（规则与本机的遍历相同），一次

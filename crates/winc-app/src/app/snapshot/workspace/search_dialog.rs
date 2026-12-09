@@ -1,8 +1,57 @@
 //! 在文件中查找的对话框和底部面板「搜索」标签的测试：搜索、选择、打开、移动和改变大小、
-//! 按设置打开、放进底部面板、文件掩码和范围、预览的缓存。
+//! 按设置打开、放进底部面板、文件掩码和范围、预览的缓存、结果列表的滚动条。
 
 use super::*;
-use crate::keymap::{Action, Context};
+use crate::keymap::Context;
+
+#[test]
+fn committing_composition_searches_the_dialog_sidebar_and_find_bar() {
+    use winit::event::Ime;
+
+    let dir = search_folder("search-ime");
+    let file = dir.join("src/chinese.txt");
+    std::fs::write(&file, "中文\n").unwrap();
+    let mut app = app_with(&file, false);
+    // 光标放在空的末行，打开搜索时不以光标处的词作为初始查询。
+    app.run(winc_editor::Command::DocEnd { extend: false });
+    paint(&mut app);
+
+    app.open_search_dialog();
+    assert_eq!(app.focus, Focus::SearchDialog);
+    app.on_ime(Ime::Preedit("zhong".into(), None));
+    assert!(app.search_dialog.query.text().is_empty());
+    assert!(app.search_dialog.due.is_none());
+    app.on_ime(Ime::Preedit(String::new(), None));
+    app.on_ime(Ime::Commit("中".into()));
+    assert_eq!(app.search_dialog.query.text(), "中");
+    let due = app.search_dialog.due.expect("提交文字后应安排搜索");
+    app.poll_search_dialog(due);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(due);
+    assert_eq!(app.search_dialog.hits.len(), 1);
+
+    app.close_search_dialog();
+    app.open_global_search(false);
+    assert_eq!(app.focus, Focus::GlobalQuery);
+    app.on_ime(Ime::Preedit("zhong".into(), None));
+    assert!(app.panels.global.due.is_none());
+    app.on_ime(Ime::Commit("中".into()));
+    assert_eq!(app.panels.global.query.text(), "中");
+    assert!(app.panels.global.due.is_some());
+    app.panels.global.due = Some(Instant::now());
+    app.tick();
+    finish_search(&mut app);
+    assert_eq!(app.panels.global.engine.total(), 1);
+
+    app.open_search(false);
+    assert_eq!(app.focus, Focus::Search);
+    app.on_ime(Ime::Preedit("zhong".into(), None));
+    assert!(app.bars.search.query.is_empty());
+    app.on_ime(Ime::Commit("中".into()));
+    assert_eq!(app.bars.search.query, "中");
+    assert_eq!(app.bars.search.matches(), &[(0, 1)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
 
 /// 在文件中查找的对话框：搜索、方向键选择、回车打开并选中匹配；拖动空白处移动、拖动边缘改变
 /// 大小；点编辑区不关闭，Esc 关闭。
@@ -80,27 +129,141 @@ fn the_search_dialog_finds_moves_and_stays_open() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 「在文件中查找」按设置打开侧栏或对话框；没有设置时按键位方案。
+/// 放进面板的书签与查找结果各占一个标签：切换时各自的列表和选中项留着，书签标签不在前面时增删
+/// 的书签在切回来时列出；再放进书签时换掉原来的书签标签；关闭正在看的标签时显示余下的一个。
+/// 结果标签上没有终端的按钮。
 #[test]
-fn find_in_files_follows_the_search_style() {
-    use winc_config::SearchStyle;
-    let dir = search_folder("find-in-files-style");
-    let mut app = app_with(&dir, false);
-    paint(&mut app);
-    app.config.keymap = Some("vscode".into());
-    assert_eq!(app.search_style(), SearchStyle::Sidebar);
-    app.config.keymap = Some("idea".into());
-    assert_eq!(app.search_style(), SearchStyle::Dialog);
+fn pinned_lists_take_their_own_tabs() {
+    use crate::app::editor::definition::PlacesKind::Bookmarks;
+    use crate::app::terminal::HeaderHit;
+    use crate::keymap::Action;
 
-    app.config.find_in_files = Some(SearchStyle::Sidebar);
-    app.run_action(Action::FindInFiles);
-    assert!(!app.search_dialog.open);
-    assert_eq!(app.focus, Focus::GlobalQuery);
-    app.config.find_in_files = Some(SearchStyle::Dialog);
-    app.run_action(Action::FindInFiles);
-    assert!(app.search_dialog.open);
-    assert_eq!(app.focus, Focus::SearchDialog);
+    let dir = search_folder("search-pins");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    paint(&mut app);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("load_config");
+    app.search_dialog_changed(true);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    app.dock_search_results();
+    let count = app.search_dialog.hits.len();
+    app.search_dialog_select(1);
+
+    app.run_action(Action::ToggleBookmark);
+    app.run_action(Action::ListBookmarks);
+    app.pin_places();
+    paint(&mut app);
+    assert_eq!(app.result_tabs(), [None, Some(Bookmarks)]);
+    assert!(app.docked_search_shown());
+    assert_eq!(app.search_dialog.hits.len(), 1);
+
+    let tab = |app: &App, tab| {
+        let hit = app
+            .hits
+            .terminal
+            .iter()
+            .find(|(_, h)| *h == HeaderHit::AuxTab(crate::app::AuxTab::Result(tab)));
+        let rect = hit.unwrap().0;
+        (rect.x + 8.0, rect.y + rect.h / 2.0)
+    };
+    let at = tab(&app, None);
+    click(&mut app, at);
+    assert_eq!(app.search_dialog.pinned, None);
+    assert_eq!(
+        (app.search_dialog.hits.len(), app.search_dialog.selected),
+        (count, 1)
+    );
+
+    app.focus = Focus::Editor;
+    app.run(winc_editor::Command::DocEnd { extend: false });
+    app.run_action(Action::ToggleBookmark);
+    paint(&mut app);
+    let at = tab(&app, Some(Bookmarks));
+    click(&mut app, at);
+    assert_eq!(app.search_dialog.pinned, Some(Bookmarks));
+    assert_eq!(app.search_dialog.hits.len(), 2);
+
+    app.run_action(Action::ListBookmarks);
+    app.pin_places();
+    assert_eq!(app.result_tabs(), [None, Some(Bookmarks)]);
+
+    app.close_result_tab(Some(Bookmarks));
+    assert!(app.docked_search_shown());
+    assert_eq!(app.search_dialog.pinned, None);
+    assert_eq!(app.search_dialog.hits.len(), count);
+
+    paint(&mut app);
+    let hits: Vec<HeaderHit> = app.hits.terminal.iter().map(|&(_, hit)| hit).collect();
+    assert!(hits.contains(&HeaderHit::SearchDialog));
+    assert!(!hits.contains(&HeaderHit::New) && !hits.contains(&HeaderHit::Split));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 辅助栏的布局随目录的现场保存：换目录再回来，各辅助标签回到原来的一侧，各面板显示的标签、
+/// 展开状态和大小都恢复；「搜索」标签显示时按记下的查询重新搜索，书签按文档的书签列出。
+#[test]
+fn the_aux_panel_layout_returns_with_the_folder() {
+    use crate::app::AuxTab::{Outline, Result};
+    use crate::app::editor::definition::PlacesKind::Bookmarks;
+    use crate::keymap::Action;
+
+    let dir = search_folder("aux-session");
+    let other = sample_folder("aux-session-other");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    let root = app.editor.workspace.as_ref().unwrap().root.clone();
+    paint(&mut app);
+    app.set_outline_position(winc_config::OutlinePosition::Right);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("load_config");
+    app.search_dialog.case_sensitive = true;
+    app.search_dialog_changed(true);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    app.dock_search_results();
+    let count = app.search_dialog.hits.len();
+    app.run_action(Action::ToggleBookmark);
+    app.run_action(Action::ListBookmarks);
+    app.pin_places();
+    app.move_aux_tab(Result(Some(Bookmarks)), true);
+    app.move_aux_tab(Result(None), false);
+    app.show_aux_tab(Outline);
+    app.show_aux_tab(Result(None));
+    (app.terminal.height, app.terminal.width) = (222.0, 333.0);
+    let layout = |app: &App| {
+        let (bottom, right) = (app.side_dock(false), app.side_dock(true));
+        let open = |dock| app.terminal.dock(dock).open;
+        (
+            [app.aux_tabs_in(bottom), app.aux_tabs_in(right)],
+            [app.shown_aux_tab_in(bottom), app.shown_aux_tab_in(right)],
+            [open(bottom), open(right)],
+            (app.terminal.height, app.terminal.width),
+        )
+    };
+    let before = layout(&app);
+    assert_eq!(
+        before.0,
+        [vec![Result(None)], vec![Outline, Result(Some(Bookmarks))]]
+    );
+    assert_eq!(before.1, [Some(Result(None)), Some(Outline)]);
+
+    app.open_path(&other);
+    assert!(app.result_tabs().is_empty());
+    (app.terminal.height, app.terminal.width) = (0.0, 0.0);
+    app.open_path(&root);
+    assert_eq!(layout(&app), before);
+    let d = &app.search_dialog;
+    assert_eq!((d.query.text(), d.case_sensitive), ("load_config", true));
+
+    // 显示着的「搜索」标签在下一次唤醒时重新搜索；书签标签显示时列出文档中的书签。
+    app.poll_search_dialog(Instant::now());
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    assert_eq!(app.search_dialog.hits.len(), count);
+    app.show_aux_tab(Result(Some(Bookmarks)));
+    assert_eq!(app.search_dialog.hits.len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
 }
 
 /// 「在底部显示」把结果放进底部面板的「搜索」标签：对话框关闭，结果和选中项留着；方向键选择、
@@ -122,7 +285,7 @@ fn search_results_move_to_the_bottom_panel() {
     app.dock_search_results();
     paint(&mut app);
     assert!(!app.search_dialog.open);
-    assert!(app.docked_search_shown() && app.terminal.open);
+    assert!(app.docked_search_shown() && app.terminal.primary.open);
     assert_eq!(app.focus, Focus::SearchDock);
     assert_eq!(app.search_dialog.hits.len(), count);
     let dock = app.docked_parts().unwrap();
@@ -172,32 +335,18 @@ fn search_results_move_to_the_bottom_panel() {
     assert_eq!(app.search_dialog.hits.len(), 1);
     assert!(app.docked_search_shown() && !app.search_dialog.open);
 
-    app.close_docked_search();
-    assert!(!app.search_dialog.docked);
-    assert!(!app.terminal.open);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 侧栏搜索面板顶部的「在对话框中打开」：带上面板的查询和搜索选项打开对话框。
-#[test]
-fn the_sidebar_search_opens_in_a_dialog() {
-    use crate::layout::{PanelButton, PanelTool};
-    let dir = search_folder("search-pop-out");
-    let mut app = app_with(&dir.join("src/main.rs"), false);
+    // 收起底部面板或关闭「搜索」标签时，焦点从标签里的查询回到编辑区。
+    app.set_terminal_open(false);
+    assert_eq!(app.focus, Focus::Editor);
+    app.set_terminal_open(true);
     paint(&mut app);
-    app.open_global_search(false);
-    app.edit_field(|f| f.insert("load_config"));
-    app.panels.global.whole_word = true;
-    app.run_global_search();
-    finish_search(&mut app);
-
-    let parts = app.panel_parts();
-    assert!(parts.tools.iter().any(|(_, t)| *t == PanelTool::OpenDialog));
-    app.press_panel_button(PanelButton::Tool(PanelTool::OpenDialog));
-    assert!(app.search_dialog.open);
-    assert_eq!(app.focus, Focus::SearchDialog);
-    assert_eq!(app.search_dialog.query.text(), "load_config");
-    assert!(app.search_dialog.whole_word);
+    let field = app.docked_parts().unwrap().query;
+    app.press_docked_search(DialogPart::Query, field.x + 4.0, field.y + 4.0);
+    assert!(app.docked_query_focused());
+    app.close_result_tab(None);
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(!app.search_dialog.docked);
+    assert!(!app.terminal.primary.open);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -269,70 +418,48 @@ fn a_short_file_preview_is_read_once() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 预览的首行带着文件中推算出的高亮状态：Vue 的 `<script>` 中的行按脚本着色，没有打开的文件
-/// 和已打开的文件相同。
+/// 预览的代码可以横向滚动（#843）：匹配在长行的右端时先露出匹配；横向滚轮（鼠标滚轮按住
+/// `Shift`）在代码上滚动代码，不超出最长的一行；换了选中处后恢复为露出匹配。
 #[test]
-fn the_preview_highlights_lines_inside_a_vue_script() {
-    let dir = search_folder("search-dialog-vue");
-    // 匹配的一行在 `<script>` 中靠后的位置：预览的首行也在脚本中，从文件开头推算才知道。
-    let filler = "const filler = 0\n".repeat(40);
-    let text = format!(
-        "<template>\n<p>hi</p>\n</template>\n<script setup>\n{filler}{}",
-        "const vue_marker = 1\n</script>\n"
+fn the_preview_scrolls_sideways_to_long_lines() {
+    use winit::event::{MouseScrollDelta, TouchPhase};
+
+    let dir = search_folder("search-preview-wide");
+    let wide = format!(
+        "let {} = far_marker;\nlet near_marker = 1;\n",
+        "x".repeat(300)
     );
-    std::fs::write(dir.join("src/App.vue"), text).unwrap();
+    std::fs::write(dir.join("src/wide.rs"), wide).unwrap();
     let mut app = app_with(&dir, false);
     paint(&mut app);
     app.open_search_dialog();
-    app.search_dialog.query.set_text("vue_marker");
+    app.search_dialog.query.set_text("_marker");
     app.search_dialog_changed(true);
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
-    let closed = app.search_dialog_context().unwrap();
-    assert_ne!(
-        closed.3,
-        winc_syntax::LineState::Normal,
-        "首行在 <template> 中"
+    paint(&mut app);
+    let preview = |app: &App| app.hits.search_preview.unwrap();
+    let far = preview(&app);
+    assert!(far.scroll > 0.0 && far.max >= far.scroll, "{far:?}");
+
+    let at = (far.area.x + far.area.w / 2.0, far.area.y + 10.0);
+    app.on_mouse_move(at.0, at.1);
+    app.on_wheel_event(
+        MouseScrollDelta::PixelDelta((400.0, 0.0).into()),
+        TouchPhase::Moved,
     );
+    paint(&mut app);
+    assert!(preview(&app).scroll < far.scroll);
+    app.pointer.modifiers = winit::keyboard::ModifiersState::SHIFT;
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -100.0), TouchPhase::Moved);
+    paint(&mut app);
+    assert_eq!(preview(&app).scroll, far.max);
+    assert_eq!(app.search_dialog.scroll, 0.0, "横向滚动滚到了列表");
 
-    // 着色从首行起依次传下去：匹配的一行按脚本着色。
-    let language = winc_syntax::detect("App.vue");
-    let mut state = closed.3;
-    let mut tokens = Vec::new();
-    for line in &closed.2 {
-        let chars: Vec<char> = line.chars().collect();
-        let next = winc_syntax::highlight_line(language, &chars, state, &mut tokens);
-        if line.contains("vue_marker") {
-            assert!(
-                tokens
-                    .iter()
-                    .any(|t| t.kind == winc_syntax::TokenKind::Keyword),
-                "{line}"
-            );
-        }
-        state = next;
-    }
-
-    // 列表中的一行：没有打开的文件在后台推算行首的状态，送回后按脚本着色。
-    let place = &app.search_dialog.places.as_ref().unwrap().items[0];
-    let (file, line) = (place.path.clone(), place.line);
-    let deadline = Instant::now() + std::time::Duration::from_secs(10);
-    while app.place_highlight(&file, line).1 == winc_syntax::LineState::Normal {
-        assert!(Instant::now() < deadline, "后台一直没有送回状态");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        app.poll_search_dialog(Instant::now());
-    }
-
-    // 打开文件后用文档推算出的状态，结果相同；文档还没推算到列出的行时接着推算。
-    app.open_path(&dir.join("src/App.vue"));
-    app.poll_search_dialog(Instant::now());
-    assert_ne!(
-        app.place_highlight(&file, line).1,
-        winc_syntax::LineState::Normal
-    );
-    app.search_dialog.context_forget();
-    assert_eq!(app.search_dialog_context().unwrap().3, closed.3);
-    std::fs::remove_dir_all(&dir).unwrap();
+    app.search_dialog_select(1);
+    paint(&mut app);
+    assert_eq!(app.search_dialog.preview_x, None);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 换了查询而新的结果还没到时，列表留着上一次的结果（淡色），新的结果到了再换上并回到第一条。
@@ -366,63 +493,6 @@ fn old_results_stay_until_new_ones_arrive() {
     assert!(app.search_dialog.hits.len() < before);
     assert_eq!(app.search_dialog.selected, 0);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 收起底部面板或关闭「搜索」标签时，焦点从标签里的查询或结果列表回到编辑区。
-#[test]
-fn hiding_the_search_tab_returns_focus_to_the_editor() {
-    let dir = search_folder("search-dock-focus");
-    let mut app = app_with(&dir.join("src/main.rs"), false);
-    paint(&mut app);
-    app.open_search_dialog();
-    app.search_dialog.query.set_text("config");
-    app.search_dialog_changed(true);
-    app.search_dialog.engine.wait();
-    app.poll_search_dialog(Instant::now());
-    app.dock_search_results();
-    paint(&mut app);
-    let field = app.docked_parts().unwrap().query;
-    let query = crate::app::workspace::search_dialog::DialogPart::Query;
-
-    app.press_docked_search(query, field.x + 4.0, field.y + 4.0);
-    assert!(app.docked_query_focused());
-    app.set_terminal_open(false);
-    assert_eq!(app.focus, Focus::Editor);
-
-    app.set_terminal_open(true);
-    paint(&mut app);
-    app.press_docked_search(query, field.x + 4.0, field.y + 4.0);
-    app.close_docked_search();
-    assert_eq!(app.focus, Focus::Editor);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 对话框的样子（浅色和深色）：四周留同样的边距，标题、输入的文字和列表的图标在同一列，预览
-/// 一直排到底边；侧栏搜索标题行上是「在对话框中打开」的按钮。
-///
-/// 运行：`cargo test -p winc-app shoot_search_dialog -- --ignored`。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_search_dialog() {
-    for dark in [false, true] {
-        let dir = search_folder(if dark {
-            "dialog-shot-dark"
-        } else {
-            "dialog-shot-light"
-        });
-        let mut app = app_with(&dir.join("src/main.rs"), dark);
-        paint(&mut app);
-        app.open_global_search(false);
-        app.open_search_dialog();
-        app.search_dialog.query.set_text("config");
-        app.search_dialog_changed(true);
-        app.search_dialog.engine.wait();
-        app.poll_search_dialog(Instant::now());
-        paint(&mut app);
-        let theme = if dark { "dark" } else { "light" };
-        shoot(&mut app, &format!("search-dialog-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// 回归：开着在文件中查找的对话框时打开设置，鼠标在两者重叠处滚动：滚的是上面的设置，不是下面
@@ -460,6 +530,33 @@ fn the_wheel_scrolls_settings_over_the_search_dialog() {
     app.on_mouse_move(at.0, at.1);
     app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -1.0), TouchPhase::Moved);
     assert_eq!(app.search_dialog.scroll, 0.0, "滚到了下面的对话框");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 结果超出列表时拖动滚动条的滑块滚动结果，选中项不变，对话框不关闭。
+#[test]
+fn the_search_results_scrollbar_scrolls_without_choosing() {
+    let dir = search_folder("search-dialog-scrollbar");
+    std::fs::write(dir.join("src/many.rs"), "let needle = 1;\n".repeat(200)).unwrap();
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    paint(&mut app);
+    app.open_search_dialog();
+    app.search_dialog.query.set_text("needle");
+    app.search_dialog_changed(true);
+    app.search_dialog.engine.wait();
+    app.poll_search_dialog(Instant::now());
+    paint(&mut app);
+
+    let (list, _, content) = app.search_results_extent().unwrap();
+    let thumb = scrollbar_thumb(list, 0.0, content).expect("结果多于一屏");
+    let x = thumb.x + thumb.w / 2.0;
+    app.on_mouse_move(x, thumb.y + 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(x, thumb.y + 2.0 + list.h / 4.0);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.search_dialog.open);
+    assert!(app.search_dialog.scroll > 0.0);
+    assert_eq!(app.search_dialog.selected, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -515,28 +612,49 @@ fn right_clicks_on_the_search_tab_reach_no_menu() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 截图：搜索 Vue 文件中 `<script>` 里的名字，列表和预览都按脚本着色。
+/// Vim 模式中对话框按 `Esc` 进入普通模式：字母键在结果中移动而不输入查询，`i` 回到输入；普通
+/// 模式中再按 `Esc` 才关闭，关掉 Vim 模式也回到输入。底部面板的结果同样用 `j` `k` 移动。
 #[test]
-#[ignore = "截图，手动运行"]
-fn shoot_search_dialog_vue() {
-    let dir = search_folder("search-dialog-vue-shot");
-    let filler = "const filler = ref(0)\n".repeat(30);
-    let template = "<template>\n  <div class=\"app\">{{ count }}</div>\n</template>\n";
-    let script = "<script setup lang=\"ts\">\nimport { ref } from 'vue'\n";
-    let text = format!("{template}{script}{filler}const count = ref(1) // count\n</script>\n");
-    std::fs::write(dir.join("src/App.vue"), text).unwrap();
-    let mut app = app_with(&dir, false);
-    paint(&mut app);
-    app.open_search_dialog();
-    app.search_dialog.query.set_text("count");
-    app.search_dialog_changed(true);
-    app.search_dialog.engine.wait();
-    for _ in 0..50 {
-        app.poll_search_dialog(Instant::now());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+fn the_search_dialog_has_a_vim_normal_mode() {
+    use winit::keyboard::Key;
+    let (mut app, dir) = search_dialog_with_results("search-vim");
+    app.config.vim_enabled = Some(true);
+    app.vim_apply_config();
+    let press = |app: &mut App, typed: &str| {
+        let base = typed.to_lowercase();
+        app.vim_list_key(&Key::Character(typed.into()), &base)
+    };
+    let last = app.search_dialog.hits.len() - 1;
+    assert!(last > 0);
+
+    app.search_dialog_escape();
+    assert!(app.search_dialog.open && app.search_dialog.vim_normal);
+    assert!(!app.takes_text());
+    for (typed, selected) in [("j", 1), ("g", 1), ("g", 0), ("G", last), ("x", last)] {
+        assert!(press(&mut app, typed), "{typed}");
+        assert_eq!(app.search_dialog.selected, selected, "{typed}");
     }
-    app.search_dialog.selected = 1;
-    paint(&mut app);
-    shoot(&mut app, "search-dialog-vue");
+    assert_eq!(app.search_dialog.query.text(), "load_config");
+
+    assert!(press(&mut app, "i"));
+    assert!(!app.search_dialog.vim_normal && app.takes_text());
+    assert!(!press(&mut app, "j"));
+    app.search_dialog_escape();
+    app.search_dialog_escape();
+    assert!(!app.search_dialog.open);
+
+    // 普通模式中关掉 Vim 模式：回到输入。
+    app.open_search_dialog();
+    app.search_dialog_escape();
+    app.config.vim_enabled = Some(false);
+    app.vim_apply_config();
+    assert!(app.takes_text());
+    app.config.vim_enabled = Some(true);
+    app.vim_apply_config();
+
+    app.focus = Focus::SearchDock;
+    app.search_dialog.selected = 0;
+    assert!(press(&mut app, "j"));
+    assert_eq!(app.search_dialog.selected, 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }

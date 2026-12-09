@@ -4,6 +4,9 @@
 //! 调用是异步的：`OpenFile`、`SaveFile` 立即返回请求对象，用户选完以后该对象发出 `Response`
 //! 信号。后台线程等待该信号，把结果交给回调。请求对象的路径按门户文档事先算出（连接的唯一名
 //! 加 `handle_token`），先订阅信号再发起调用，因此不会错过回应。
+//!
+//! 选目录的选项 `directory` 是接口的第 3 版才有的（xdg-desktop-portal 1.7 起）：更早的门户
+//! 不认这个选项，照常弹出只能选文件的面板，因此选目录前先看接口的版本。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,7 +42,8 @@ fn folder_bytes(dir: &Path) -> Vec<u8> {
 /// 在后台显示门户的面板，用户选完后以结果调用 `done`。
 ///
 /// 结果为：选中时 `Ok(Some(路径))`；取消时 `Ok(None)`；门户不可用（没有会话总线、没有安装
-/// xdg-desktop-portal 或其文件选择后端）时 `Err(None)`；其他错误为 `Err(Some(原因))`。
+/// xdg-desktop-portal 或其文件选择后端，或者要选目录而门户不支持）时 `Err(None)`；其他错误为
+/// `Err(Some(原因))`。
 pub fn choose(
     choose: Choose<'_>,
     title: &str,
@@ -49,8 +53,23 @@ pub fn choose(
     std::thread::spawn(move || done(request.run()));
 }
 
+/// 能选目录的文件选择接口的最低版本（见模块说明）。
+const DIRECTORY_VERSION: u32 = 3;
+
+/// 门户对一次请求的回答。
+enum Answer {
+    /// 用户选完：选中的路径，取消时为 `None`。
+    Chosen(Option<PathBuf>),
+    /// 门户不支持这次请求（要选目录而接口的版本太低），没有弹出面板。
+    Unsupported,
+}
+
 /// `error` 是否表示门户不存在：总线上没有该服务，或服务没有文件选择接口。
+///
+/// 读取接口的版本（`Properties.Get`）时错误以 [`zbus::fdo::Error`] 返回；门户在运行而没有文件
+/// 选择接口（没有安装对应桌面的后端）时回答 `InvalidArgs`（`No such interface`）。
 fn missing(error: &zbus::Error) -> bool {
+    use zbus::fdo::Error as Fdo;
     match error {
         zbus::Error::MethodError(name, ..) => matches!(
             name.as_str(),
@@ -58,6 +77,14 @@ fn missing(error: &zbus::Error) -> bool {
                 | "org.freedesktop.DBus.Error.UnknownObject"
                 | "org.freedesktop.DBus.Error.UnknownInterface"
                 | "org.freedesktop.DBus.Error.UnknownMethod"
+        ),
+        zbus::Error::FDO(error) => matches!(
+            **error,
+            Fdo::ServiceUnknown(_)
+                | Fdo::UnknownObject(_)
+                | Fdo::UnknownInterface(_)
+                | Fdo::UnknownMethod(_)
+                | Fdo::InvalidArgs(_)
         ),
         _ => false,
     }
@@ -107,12 +134,15 @@ impl Request {
     fn run(self) -> Result<Option<PathBuf>, Option<String>> {
         // 连不上会话总线：没有桌面会话，也就没有门户。
         let connection = Connection::session().map_err(|_| None)?;
-        self.ask(&connection)
-            .map_err(|e| (!missing(&e)).then(|| e.to_string()))
+        match self.ask(&connection) {
+            Ok(Answer::Chosen(path)) => Ok(path),
+            Ok(Answer::Unsupported) => Err(None),
+            Err(e) => Err((!missing(&e)).then(|| e.to_string())),
+        }
     }
 
     /// 发起调用，等待用户选择。
-    fn ask(&self, connection: &Connection) -> zbus::Result<Option<PathBuf>> {
+    fn ask(&self, connection: &Connection) -> zbus::Result<Answer> {
         // 本进程内的请求编号：和进程号一起拼进 `handle_token`，同一进程的每次请求都不重复。
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let token = format!(
@@ -139,6 +169,9 @@ impl Request {
             "/org/freedesktop/portal/desktop",
             "org.freedesktop.portal.FileChooser",
         )?;
+        if self.directory && chooser.get_property::<u32>("version")? < DIRECTORY_VERSION {
+            return Ok(Answer::Unsupported);
+        }
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
         options.insert("handle_token", Value::from(token.as_str()));
         options.insert("modal", Value::from(true));
@@ -158,19 +191,19 @@ impl Request {
         let _: OwnedObjectPath = chooser.call(self.method, &("", self.title.as_str(), options))?;
 
         let Some(message) = responses.next() else {
-            return Ok(None);
+            return Ok(Answer::Chosen(None));
         };
         let (response, results): (u32, HashMap<String, OwnedValue>) =
             message.body().deserialize()?;
         // 0 表示用户确认，1 表示用户取消，2 表示因其他原因结束。
         if response != 0 {
-            return Ok(None);
+            return Ok(Answer::Chosen(None));
         }
         let uris = results
             .get("uris")
             .and_then(|v| Vec::<String>::try_from(v.try_clone().ok()?).ok())
             .unwrap_or_default();
-        Ok(uris.first().and_then(|uri| file_path(uri)))
+        Ok(Answer::Chosen(uris.first().and_then(|uri| file_path(uri))))
     }
 }
 

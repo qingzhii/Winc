@@ -109,20 +109,6 @@ fn code_escapes_links_and_blank_lines_stay_text() {
 }
 
 #[test]
-fn table_cells_keep_display_math_inline() {
-    let doc = parse("| a |\n|---|\n| \\[x\\] |\n");
-    let Some(Block::Table(_, rows, _)) = doc.blocks.first() else {
-        panic!("不是表格：{:?}", doc.blocks);
-    };
-    let cell = &rows[1][0];
-    let math: Vec<_> = (cell.runs())
-        .filter(|(_, style)| style.has(Style::MATH))
-        .map(|(range, _)| &cell.text[range])
-        .collect();
-    assert_eq!(math, ["x"]);
-}
-
-#[test]
 fn unclosed_openers_only_search_their_paragraph() {
     // 很多没有收尾的 `\[`：每个只在自己那一段里找，不扫到文末。
     let line = "\\[1] 参考文献\n\n";
@@ -137,4 +123,29 @@ fn unclosed_openers_only_search_their_paragraph() {
     // 收尾在下一段的不算。
     assert_eq!(mask("\\(x\n\ny\\)"), "\\(x\n\ny\\)");
     assert_eq!(mask("\\begin{equation"), "\\begin{equation");
+}
+
+/// 单独成行的公式中间单独一行的 `=`、行首的 `-`、`+` 不被当作标题下划线、列表等新块，公式原文
+/// 不变；公式以外的标题下划线、代码块里的 `$$`、原有的控制字符照常。
+#[test]
+fn lines_inside_display_math_stay_math() {
+    let text = "before\n$$\na\n=\nb\n- c\n+ d\n$$\nafter\n";
+    assert_eq!(maths(text), [None, Some("a\n=\nb\n- c\n+ d".into()), None]);
+    let aligned = "\\begin{align}\na\n= b\n\\end{align}\n";
+    assert_eq!(
+        maths(aligned),
+        [Some("\\begin{align}\na\n= b\n\\end{align}".into())]
+    );
+
+    // 公式以外原有的控制字符不动。
+    let doc = parse("a\u{2}b\n\n$$\nx\n=\n$$\n");
+    assert!(matches!(&doc.blocks[0], Block::Paragraph(inline) if inline.text == "a\u{2}b"));
+
+    let doc = parse("Title\n=\n\n```\n$$\n=\n```\n");
+    assert!(
+        matches!(doc.blocks[0], Block::Heading(1, _)),
+        "{:?}",
+        doc.blocks
+    );
+    assert!(matches!(&doc.blocks[1], Block::Code { text, .. } if text == "$$\n="));
 }

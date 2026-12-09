@@ -85,7 +85,11 @@ impl App {
     ///
     /// 查找条未打开或查找内容为空时返回 `false`，按键交给编辑区。
     pub(in crate::app) fn select_all_matches(&mut self) -> bool {
-        if !self.bars.find.open || self.bars.search.query.is_empty() || self.diff_active() {
+        if !self.bars.find.open
+            || self.bars.search.query.is_empty()
+            || self.diff_active()
+            || self.combined_active()
+        {
             return false;
         }
         let Some(doc) = self
@@ -98,9 +102,10 @@ impl App {
         if !doc.edits_text() {
             return false;
         }
-        // 通常按时间片分段查找；此处需要全部结果，因此一次查找完毕。
+        // 选区只使用前 `MAX_MATCHES` 处匹配，达到上限即可结束等待。
         self.bars.search.update(doc);
-        while !self.bars.search.is_complete() {
+        self.bars.find.pending_jump = None;
+        while !self.bars.search.prepare_first_window() {
             self.bars.search.update(doc);
         }
         let matches = self.bars.search.matches();
@@ -113,7 +118,7 @@ impl App {
         let all = matches.iter().map(|&(a, b)| Selection::new(a, b)).collect();
         doc.record_cursors();
         doc.set_selections(all, primary);
-        if self.bars.search.is_truncated() {
+        if self.bars.search.exceeds_match_limit() || !self.bars.search.is_counted() {
             let count = winc_editor::MAX_MATCHES;
             self.flash(t!("editor-too-many-matches", count = count));
         }
@@ -181,7 +186,7 @@ impl App {
             .floor()
             .max(0.0) as usize;
         let line = doc.line_of_row(row.min(doc.row_count().saturating_sub(1)));
-        let cell = ((x - (t.x + TEXT_PAD - doc.scroll_x)) / self.metrics.cell)
+        let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
             .round()
             .max(0.0) as usize;
         Some((line, cell))

@@ -284,7 +284,7 @@ fn big_pngs_shrink_row_by_row_like_the_whole_picture() {
         (png::ColorType::Rgba, &rgba, &whole),
         (png::ColorType::Grayscale, &gray, &gray_whole),
     ] {
-        let (pixels, size) = decode_png(&png(width, height, color, data)).unwrap();
+        let (pixels, size) = decode_png(&png(width, height, color, data), KEEP_MAX).unwrap();
         assert_eq!(size, (width, height));
         assert_eq!((pixels.width, pixels.height), (KEEP_MAX, 6));
         assert!(pixels == shrink(expected.clone(), KEEP_MAX), "{color:?}");
@@ -297,9 +297,22 @@ fn big_pngs_shrink_row_by_row_like_the_whole_picture() {
         rgba: (0..3 * (KEEP_MAX + 1) * 4).map(|_| next()).collect(),
     };
     let bytes = png(tall.width, tall.height, png::ColorType::Rgba, &tall.rgba);
-    let (pixels, _) = decode_png(&bytes).unwrap();
+    let (pixels, _) = decode_png(&bytes, KEEP_MAX).unwrap();
     assert!(pixels == shrink(tall.clone(), KEEP_MAX));
-    assert!(decode_png(&bytes[..bytes.len() / 2]).is_err());
+    assert!(decode_png(&bytes[..bytes.len() / 2], KEEP_MAX).is_err());
+}
+
+#[test]
+fn bilinear_regions_interpolate_alpha_at_the_same_positions_as_the_full_image() {
+    let pixels = Pixels {
+        width: 2,
+        height: 2,
+        rgba: vec![0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255],
+    };
+    let full = pixels.bilinear_region((3, 3), [0, 0, 3, 3]);
+    let part = pixels.bilinear_region((3, 3), [1, 1, 2, 1]);
+    assert_eq!(part.rgba, full.rgba[16..24]);
+    assert_eq!(part.rgba, [255, 0, 0, 128, 255, 0, 0, 128]);
 }
 
 #[test]
@@ -317,25 +330,29 @@ fn shrinking_averages_and_keeps_transparent_edges_clean() {
         resize(&pixels, 4, 1).rgba[..8],
         [255, 0, 0, 255, 255, 0, 0, 255]
     );
-    // 长边超过上限才缩小，且比例不变；分段并行与单段处理的结果相同。
+    // 长边超过上限时按比例缩小，分段并行与单段处理的结果相同。
+    let (width, height) = (KEEP_MAX * 2, 64);
     let big = Pixels {
-        width: 4000,
-        height: 2000,
-        rgba: (0..4000 * 2000 * 4).map(|i| (i * 7 % 251) as u8).collect(),
+        width,
+        height,
+        rgba: (0..width * height * 4)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect(),
     };
     let small = shrink(big.clone(), KEEP_MAX);
-    assert_eq!((small.width, small.height), (KEEP_MAX, KEEP_MAX / 2));
+    assert_eq!((small.width, small.height), (KEEP_MAX, height / 2));
     let mut whole = vec![0; small.rgba.len()];
     resize_rows(
         &big,
         KEEP_MAX as usize,
-        KEEP_MAX as usize / 2,
+        (height / 2) as usize,
         0,
         &mut whole,
     );
     assert!(whole == small.rgba);
     assert_eq!(size_label(245 * 1024), "245 KB");
     assert_eq!(size_label(1_468_006), "1.4 MB");
+    assert_eq!(size_label(3 << 30), "3.0 GB");
 }
 
 #[cfg(target_os = "macos")]
@@ -375,7 +392,7 @@ fn big_jpegs_decode_scaled_like_the_whole_picture() {
         imageio::decode_scaled(&bytes, KEEP_MAX).is_some(),
         "ImageIO 解不出来"
     );
-    let (scaled, size) = decode_jpeg_fitted(&bytes).unwrap();
+    let (scaled, size) = decode_jpeg_fitted(&bytes, KEEP_MAX).unwrap();
     let whole = shrink(decode_jpeg(&bytes).unwrap(), KEEP_MAX);
     assert_eq!(size, (width, height));
     assert_eq!(scaled.width, KEEP_MAX);
@@ -471,43 +488,16 @@ fn interlaced_pngs_shrink_without_decoding_the_whole_picture() {
         (seed >> 16) as u8
     };
     let rgba: Vec<u8> = (0..width * height * 4).map(|_| next()).collect();
-    let plain = decode_png(&png(width, height, png::ColorType::Rgba, &rgba)).unwrap();
+    let plain = decode_png(&png(width, height, png::ColorType::Rgba, &rgba), KEEP_MAX).unwrap();
     let bytes = interlaced_png(width, height, &rgba);
-    let interlaced = decode_png(&bytes).unwrap();
+    let interlaced = decode_png(&bytes, KEEP_MAX).unwrap();
     assert_eq!(interlaced.1, (width, height));
     assert_eq!((interlaced.0.width, interlaced.0.height), (KEEP_MAX, 6));
     assert!(interlaced.0 == plain.0);
     // 小图不缩小，仍然整张解码。
     let small: Vec<u8> = (0..5 * 3 * 4).map(|_| next()).collect();
-    let (pixels, _) = decode_png(&interlaced_png(5, 3, &small)).unwrap();
+    let (pixels, _) = decode_png(&interlaced_png(5, 3, &small), KEEP_MAX).unwrap();
     assert_eq!(pixels.rgba, small);
     // 数据不足时返回错误，不 panic。
-    assert!(decode_png(&bytes[..bytes.len() / 2]).is_err());
-}
-
-#[test]
-fn retina_screenshots_count_two_pixels_per_point() {
-    // 只含 IHDR、pHYs（每米 `ppm` 个像素）、IDAT 块头的 PNG，不含有效的校验码。
-    let png = |ppm: u32, unit: u8| {
-        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = |kind: &[u8], data: &[u8]| {
-            out.extend((data.len() as u32).to_be_bytes());
-            out.extend(kind);
-            out.extend(data);
-            out.extend([0; 4]);
-        };
-        chunk(b"IHDR", &[0; 13]);
-        let mut phys = ppm.to_be_bytes().to_vec();
-        phys.extend(ppm.to_be_bytes());
-        phys.push(unit);
-        chunk(b"pHYs", &phys);
-        chunk(b"IDAT", &[]);
-        out
-    };
-    assert_eq!(density(None, &png(5669, 1)), 2);
-    assert_eq!(density(None, &png(3780, 1)), 1);
-    // 300 dpi 的密度为 1；单位不是米时忽略 `pHYs`。
-    assert_eq!(density(None, &png(11811, 1)), 1);
-    assert_eq!(density(None, &png(5669, 0)), 1);
-    assert_eq!(density(Some(Path::new("icon@3x.png")), b""), 3);
+    assert!(decode_png(&bytes[..bytes.len() / 2], KEEP_MAX).is_err());
 }

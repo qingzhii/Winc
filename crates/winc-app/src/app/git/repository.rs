@@ -1,8 +1,9 @@
-//! 创建仓库和管理远程仓库：初始化当前目录、克隆、添加和修改远程仓库，以及标签的推送和删除。
+//! 创建仓库和管理远程仓库：初始化当前目录、添加和修改远程仓库，以及标签的推送和删除；克隆见
+//! [`super::clone`]。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use winc_editor::git::{Remote, TagTarget, repository_dir_name};
+use winc_editor::git::{Remote, TagTarget};
 use winc_i18n::t;
 
 use super::branch::{TagOp, Then};
@@ -11,23 +12,6 @@ use super::log::LogConfirmed;
 use crate::app::editor::find::ref_name_field;
 use crate::app::{App, TextField};
 use crate::layout::DialogPart;
-
-/// 返回当前用户的主目录；相应的环境变量未设置时返回 `None`。
-fn home_dir() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(name).map(PathBuf::from)
-}
-
-/// 目录 `dir` 是否已存在且不为空：`git clone` 只接受不存在或为空的目录。
-/// 是否可以把仓库克隆到目录 `parent` 之下。远端的目录在界面线程上查不到：按可用处理，不存在时
-/// 由克隆命令报告。
-fn clone_parent_usable(parent: &Path) -> bool {
-    winc_backend::is_remote(parent) || winc_backend::fs::is_dir(parent)
-}
-
-fn occupied(dir: &Path) -> bool {
-    winc_backend::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
-}
 
 impl App {
     /// 在当前目录中初始化仓库，完成后重新查找仓库。
@@ -42,81 +26,6 @@ impl App {
             git.write_starter_ignore(dir);
             Ok((summary, Then::Rescan))
         });
-    }
-
-    /// 打开克隆仓库的对话框。
-    pub(in crate::app) fn open_clone_dialog(&mut self) {
-        if self.overlays.form_dialog.is_none() {
-            let field = TextField::default();
-            self.show_form_dialog(FormKind::Clone, field, DialogPart::Branch);
-        }
-    }
-
-    /// 返回克隆默认存放的目录：当前目录的上一级，没有打开目录时是主目录。
-    fn default_clone_parent(&self) -> Option<PathBuf> {
-        (self.editor.root().and_then(Path::parent))
-            .map(Path::to_path_buf)
-            .or_else(home_dir)
-    }
-
-    /// 按对话框填写的地址 `url` 和选择的位置 `folder`，说明克隆的结果。
-    ///
-    /// 能确定目录名时 [`FormPlan::dir`] 是目标目录，否则是存放的位置。
-    pub(super) fn clone_plan(&self, url: &str, folder: Option<&Path>) -> FormPlan {
-        let parent = (folder.map(Path::to_path_buf)).or_else(|| self.default_clone_parent());
-        let name = repository_dir_name(url);
-        let dir = (parent.as_ref())
-            .zip(name.as_ref())
-            .map(|(parent, name)| parent.join(name));
-        let problem = if url.is_empty() {
-            None
-        } else if name.is_none() || url.starts_with('-') {
-            Some(t!("git-clone-invalid-url"))
-        } else if parent.as_ref().is_none_or(|p| !clone_parent_usable(p)) {
-            Some(t!("git-clone-no-parent"))
-        } else if dir.as_deref().is_some_and(occupied) {
-            Some(t!("git-clone-occupied"))
-        } else {
-            None
-        };
-        FormPlan {
-            enabled: !url.is_empty() && problem.is_none(),
-            problem: problem.map(str::to_owned),
-            confirm: t!("git-clone-button"),
-            base: String::new(),
-            base_enabled: false,
-            dir: dir.or(parent),
-        }
-    }
-
-    /// 执行克隆，成功后打开新仓库：已打开目录时在新窗口中打开。
-    pub(super) fn submit_clone(&mut self) {
-        let Some(dialog) = &self.overlays.form_dialog else {
-            return;
-        };
-        let url = dialog.name.text().trim().to_owned();
-        let plan = self.clone_plan(&url, dialog.folder.as_deref());
-        let Some(dir) = plan.dir else {
-            return;
-        };
-        let Some(parent) = dir.parent().map(Path::to_path_buf) else {
-            return;
-        };
-        // `git` 在 `parent` 中运行，目标只需目录名：`parent` 可能与当前仓库不在同一系统中，
-        // 绝对路径的写法取决于 `git` 在哪一侧运行。
-        let Some(target) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            return;
-        };
-        let new_window = self.editor.root().is_some();
-        let name = winc_editor::display_name(&dir).into_owned();
-        self.git_operate_in(
-            parent,
-            t!("git-op-clone", name = name.as_str()),
-            move |git, parent| {
-                git.clone_repository(parent, &url, &target)
-                    .map(|summary| (summary, Then::Open(dir, new_window)))
-            },
-        );
     }
 
     /// 打开添加远程仓库（`remote` 为 `None`）或修改其地址的对话框。
@@ -162,6 +71,7 @@ impl App {
         FormPlan {
             enabled: !name.is_empty() && !url.is_empty() && problem.is_none(),
             problem: problem.map(str::to_owned),
+            problem_in: None,
             confirm: if editing.is_some() {
                 t!("git-remote-save-button")
             } else {

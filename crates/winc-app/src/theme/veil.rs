@@ -13,7 +13,9 @@ const fn hex(rgb: u32) -> Color {
 }
 
 /// 「夜幕」：冷色的近黑底，蓝色强调色，适合冷色调或颜色丰富的图片。
-pub static VEIL_NIGHT: Palette = Palette::build(Tokens {
+pub static VEIL_NIGHT: Palette = Palette::build(VEIL_NIGHT_TOKENS);
+
+pub(super) const VEIL_NIGHT_TOKENS: Tokens = Tokens {
     dark: true,
     frame: hex(0x0A0B0D),
     card: hex(0x101114),
@@ -39,6 +41,7 @@ pub static VEIL_NIGHT: Palette = Palette::build(Tokens {
         hex(0xA3D3FF),
         hex(0xF0D987),
         hex(0xFFBDC8),
+        hex(0x8DBBFF),
     ],
     ansi: [
         hex(0x2A2E36),
@@ -58,10 +61,12 @@ pub static VEIL_NIGHT: Palette = Palette::build(Tokens {
         hex(0xA6F0EC),
         hex(0xF4F5F8),
     ],
-});
+};
 
 /// 「檀幕」：暖色的近黑底，琥珀色强调色，适合暖色调的图片；色相与「夜幕」错开，函数用金色。
-pub static VEIL_UMBER: Palette = Palette::build(Tokens {
+pub static VEIL_UMBER: Palette = Palette::build(VEIL_UMBER_TOKENS);
+
+pub(super) const VEIL_UMBER_TOKENS: Tokens = Tokens {
     dark: true,
     frame: hex(0x0D0B09),
     card: hex(0x14110E),
@@ -87,6 +92,7 @@ pub static VEIL_UMBER: Palette = Palette::build(Tokens {
         hex(0xF2CE7A),
         hex(0xB7D1F2),
         hex(0xF7C3B6),
+        hex(0xF0B463),
     ],
     ansi: [
         hex(0x2E2924),
@@ -106,10 +112,12 @@ pub static VEIL_UMBER: Palette = Palette::build(Tokens {
         hex(0xB8E6DA),
         hex(0xF8F5EF),
     ],
-});
+};
 
 /// 「雪幕」：冷色的近白底，深蓝强调色；语法色取深的宝石色，在偏暗的图片上仍然清晰。
-pub static VEIL_SNOW: Palette = Palette::build(Tokens {
+pub static VEIL_SNOW: Palette = Palette::build(VEIL_SNOW_TOKENS);
+
+pub(super) const VEIL_SNOW_TOKENS: Tokens = Tokens {
     dark: false,
     frame: hex(0xEDEFF2),
     card: hex(0xFCFCFD),
@@ -135,6 +143,7 @@ pub static VEIL_SNOW: Palette = Palette::build(Tokens {
         hex(0x14408A),
         hex(0x574000),
         hex(0x792441),
+        hex(0x14408A),
     ],
     ansi: [
         hex(0x14171C),
@@ -154,10 +163,12 @@ pub static VEIL_SNOW: Palette = Palette::build(Tokens {
         hex(0x08676B),
         hex(0xB4B9C2),
     ],
-});
+};
 
 /// 「纱幕」：暖色的近白底，棕色强调色，适合暖色调的图片；色相与「雪幕」错开，函数用深琥珀色。
-pub static VEIL_LINEN: Palette = Palette::build(Tokens {
+pub static VEIL_LINEN: Palette = Palette::build(VEIL_LINEN_TOKENS);
+
+pub(super) const VEIL_LINEN_TOKENS: Tokens = Tokens {
     dark: false,
     frame: hex(0xF0ECE4),
     card: hex(0xFDFBF7),
@@ -183,6 +194,7 @@ pub static VEIL_LINEN: Palette = Palette::build(Tokens {
         hex(0x5C3E00),
         hex(0x1F437B),
         hex(0x7B2435),
+        hex(0x5C3E00),
     ],
     ansi: [
         hex(0x1C1814),
@@ -202,4 +214,4 @@ pub static VEIL_LINEN: Palette = Palette::build(Tokens {
         hex(0x1F6A66),
         hex(0xBDB5A8),
     ],
-});
+};

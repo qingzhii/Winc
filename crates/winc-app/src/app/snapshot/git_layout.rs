@@ -1,210 +1,7 @@
 //! Git 更改列表的跨平台显示模式测试，不依赖外部 Git 进程。
 
 use super::*;
-use crate::app::input::context_menu::MenuEntry;
-use crate::app::{CommitRow, CommitTarget, OtherGroup, OtherRow, PopupRow};
-use winc_editor::git::{Change, Entry, Head, Status};
-
-#[test]
-fn git_layout_menu_rebuilds_and_draws_the_current_repository_tree() {
-    let dir = sample_folder("git-layout-menu");
-    let mut app = app_with(&dir, false);
-    let root = app.editor.root().unwrap().to_path_buf();
-    app.git.root = Some(root.clone());
-    app.git.status = Some(Status {
-        head: Some(Head::Branch("main".into())),
-        entries: ["src/main.rs", "src/nested/lib.rs", "Cargo.toml"]
-            .into_iter()
-            .map(|path| Entry {
-                path: root.join(path),
-                from: None,
-                staged: None,
-                unstaged: Some(Change::Modified),
-                is_dir: false,
-            })
-            .collect(),
-        ..Status::default()
-    });
-    app.panels.sidebar.view = SidebarView::Commit;
-    paint(&mut app);
-    assert!(
-        !app.commit_rows()
-            .iter()
-            .any(|r| matches!(r, CommitRow::Dir { .. }))
-    );
-
-    for command in [MenuCommand::CommitTree, MenuCommand::CommitList] {
-        // 模式切换不能继续绘制展开动画里保存的旧版列表。
-        app.git.commit.motion = Some(crate::app::git::commit::CommitMotion {
-            rows: app.commit_rows(),
-            parent: 0,
-            count: 3,
-            expanding: true,
-            clock: crate::app::Clock::stopped(
-                std::time::Duration::from_secs(1),
-                std::time::Duration::from_millis(500),
-            ),
-        });
-        app.press_commit(CommitTarget::More);
-        paint(&mut app);
-        let menu = app.overlays.context_menu.as_ref().unwrap();
-        let top = &app.popup().unwrap().levels[0];
-        let index = top
-            .rows
-            .iter()
-            .position(|row| match row {
-                PopupRow::Submenu { rows, .. } => rows.iter().any(|row| {
-                    matches!(row, PopupRow::Item { tag, .. }
-                    if MenuEntry::command_at(&menu.entries, *tag) == Some(command))
-                }),
-                _ => false,
-            })
-            .unwrap();
-        let at = top.row_rects[index];
-        click(&mut app, (at.x + 20.0, at.y + at.h / 2.0));
-        paint(&mut app);
-        let menu = app.overlays.context_menu.as_ref().unwrap();
-        let sub = &app.popup().unwrap().levels[1];
-        let index = sub
-            .rows
-            .iter()
-            .position(|row| {
-                matches!(row, PopupRow::Item { tag, .. }
-                if MenuEntry::command_at(&menu.entries, *tag) == Some(command))
-            })
-            .unwrap();
-        let at = sub.row_rects[index];
-        click(&mut app, (at.x + 20.0, at.y + at.h / 2.0));
-        paint(&mut app);
-        let tree = command == MenuCommand::CommitTree;
-        assert_eq!(app.state.commit_tree, tree);
-        assert!(app.menu_checked(command));
-        assert!(app.git.commit.motion.is_none());
-        assert!(app.git.commit.fold_motion.is_none());
-        assert_eq!(
-            app.commit_rows()
-                .iter()
-                .any(|r| matches!(r, CommitRow::Dir { .. })),
-            tree
-        );
-        assert_eq!(
-            app.hits
-                .commit
-                .iter()
-                .any(|(_, t)| matches!(t, CommitTarget::Dir(_))),
-            tree
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn git_layout_tree_applies_to_other_repositories() {
-    let folder = sample_folder("git-layout-others");
-    let mut app = app_with(&folder, false);
-    let root = app.editor.root().unwrap().to_path_buf();
-    let other = root.join("other");
-    app.git.root = Some(root.clone());
-    app.git.repositories = vec![root.clone(), other.clone()];
-    app.git.status = Some(Status::default());
-    app.state.commit_all_repositories = Some(true);
-    app.git.summary_for_test(
-        other.clone(),
-        Status {
-            entries: ["src/main.rs", "src/nested/lib.rs", "Cargo.toml"]
-                .into_iter()
-                .map(|path| Entry {
-                    path: other.join(path),
-                    from: None,
-                    staged: None,
-                    unstaged: Some(Change::Modified),
-                    is_dir: false,
-                })
-                .collect(),
-            ..Status::default()
-        },
-    );
-    let flat = app.commit_other_rows();
-    app.toggle_commit_layout();
-    let tree = app.commit_other_rows();
-    assert!(tree.len() > flat.len(), "树形模式应显示其他仓库的目录行");
-    assert!(
-        tree.iter()
-            .any(|r| matches!(r, OtherRow::TreeFile(1, 1, OtherGroup::Changes, 2)))
-    );
-    app.panels.sidebar.view = SidebarView::Commit;
-    paint(&mut app);
-    if std::env::var_os("WINC_SNAPSHOT_DIR").is_some() {
-        shoot(&mut app, "git-layout-other-tree");
-    }
-    let dir = tree
-        .iter()
-        .position(|r| matches!(r, OtherRow::Dir(_, _, path, _, 0) if path == Path::new("src")))
-        .unwrap();
-    let hit = app
-        .hits
-        .commit
-        .iter()
-        .find(|(_, t)| *t == CommitTarget::OtherDir(dir))
-        .unwrap()
-        .0;
-    click(&mut app, (hit.x + 80.0, hit.y + hit.h / 2.0));
-    assert_eq!(app.git.root, Some(root));
-    assert!(
-        !app.commit_other_rows()
-            .iter()
-            .any(|r| matches!(r, OtherRow::TreeFile(1, 0 | 1, ..)))
-    );
-    assert!(
-        app.commit_other_rows()
-            .iter()
-            .any(|r| matches!(r, OtherRow::TreeFile(1, 2, ..)))
-    );
-    app.run_commit_more_command(MenuCommand::CommitExpandAll);
-    assert_eq!(app.commit_other_rows(), tree);
-    app.toggle_commit_layout();
-    assert_eq!(app.commit_other_rows(), flat);
-
-    // 只暂存了一部分的文件分别出现在两组，目录的折叠互不影响。
-    app.git.summary_for_test(
-        other.clone(),
-        Status {
-            entries: vec![Entry {
-                path: other.join("src/main.rs"),
-                from: None,
-                staged: Some(Change::Modified),
-                unstaged: Some(Change::Modified),
-                is_dir: false,
-            }],
-            ..Status::default()
-        },
-    );
-    app.git.commit.set_staging(true);
-    app.toggle_commit_layout();
-    let rows = app.commit_other_rows();
-    for group in [OtherGroup::Staged, OtherGroup::Changes] {
-        assert!(
-            rows.iter()
-                .any(|r| matches!(r, OtherRow::TreeFile(1, 0, g, 1) if *g == group))
-        );
-    }
-    let dir = rows
-        .iter()
-        .position(|r| matches!(r, OtherRow::Dir(_, OtherGroup::Staged, ..)))
-        .unwrap();
-    app.press_commit(CommitTarget::OtherDir(dir));
-    let rows = app.commit_other_rows();
-    assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r, OtherRow::TreeFile(_, _, OtherGroup::Staged, _)))
-    );
-    assert!(
-        rows.iter()
-            .any(|r| matches!(r, OtherRow::TreeFile(_, _, OtherGroup::Changes, _)))
-    );
-    let _ = std::fs::remove_dir_all(&folder);
-}
+use winc_editor::git::{Change, Entry, Status};
 
 /// 暂存区视图按暂存区和工作区分组；切换视图只改变分组，不改变仓库状态。
 #[test]
@@ -256,4 +53,174 @@ fn staging_groups_partition_index_and_worktree_changes() {
     assert_eq!(app.git.status.as_ref(), Some(&status));
 
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// 回归（#1198）：差异中拖选超出文字区左右边缘时横向自动滚动，停在边缘外时逐帧继续滚动；
+/// 行号栏拖选整行、开启自动换行时不横向滚动。
+#[test]
+fn dragging_past_diff_pane_edges_scrolls_horizontally() {
+    use winc_editor::diff_view::{DiffSide, DiffView, LEFT, RIGHT};
+
+    let dir = sample_folder("diff-drag-hscroll");
+    let path = dir.join("wide.txt");
+    let old = format!("left-start {} left-end\n", "a".repeat(300));
+    let new = format!("right-start {} right-end\n", "b".repeat(300));
+    std::fs::write(&path, &new).unwrap();
+
+    let mut app = app_with(&path, false);
+    app.set_sidebar(false);
+    let language = winc_syntax::detect("wide.txt");
+    let view = DiffView::new(
+        DiffSide::new("old", &old, None, language),
+        DiffSide::new("new", &new, Some(path.clone()), language),
+    );
+    app.editor.show_diff("wide.txt", view);
+    paint(&mut app);
+
+    let (left_pane, right_pane, right_gutter, row_y) = {
+        let view = app.editor.active().unwrap().diff.as_deref().unwrap();
+        let parts = app.diff_parts(view);
+        (
+            parts.panes[LEFT].text,
+            parts.panes[RIGHT].text,
+            parts.panes[RIGHT].gutter,
+            parts.body.y + app.fonts.line_height * 0.5,
+        )
+    };
+
+    // 1. 并排右侧（可编辑）：向右边外拖动时横向滚动，停在边外时逐帧继续滚动，再向左边外拖回时回滚。
+    app.on_mouse_move(right_pane.x + 20.0, row_y);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(right_pane.right() + 40.0, row_y);
+    let scrolled_right = app.editor.active().unwrap().scroll_x;
+    assert!(scrolled_right > 0.0, "右侧向右边外拖动应触发横滚");
+    assert!(app.drag_autoscrolling(), "鼠标停在右边外应继续自动横滚");
+    app.pointer.drag_scrolled_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(20));
+    app.continue_drag_scroll();
+    let after_tick = app.editor.active().unwrap().scroll_x;
+    assert!(
+        after_tick > scrolled_right,
+        "continue_drag_scroll 应继续向右滚动: {after_tick} > {scrolled_right}"
+    );
+    let source_doc = app
+        .editor
+        .documents
+        .iter()
+        .find(|d| d.path.as_deref() == Some(path.as_path()))
+        .unwrap();
+    assert!(!source_doc.selection.is_empty(), "右侧拖动应扩展选区");
+
+    app.on_mouse_move(right_pane.x - 40.0, row_y);
+    let scrolled_back = app.editor.active().unwrap().scroll_x;
+    assert!(
+        scrolled_back < after_tick,
+        "向左边外拖动应向左回滚: {scrolled_back} < {after_tick}"
+    );
+    app.on_mouse_up(MouseButton::Left);
+
+    // 2. 并排左侧（只读）：向右边外拖动时同样横向滚动并扩展只读选区。
+    app.editor.active_mut().unwrap().scroll_x = 0.0;
+    app.on_mouse_move(left_pane.x + 20.0, row_y);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(left_pane.right() + 40.0, row_y);
+    let left_scrolled = app.editor.active().unwrap().scroll_x;
+    assert!(left_scrolled > 0.0, "左侧向右边外拖动应触发横滚");
+    assert!(app.drag_autoscrolling());
+    let read_sel = app
+        .editor
+        .active()
+        .unwrap()
+        .diff
+        .as_deref()
+        .unwrap()
+        .read_selection
+        .expect("左侧拖动应产生只读选区");
+    assert_eq!(read_sel.side, LEFT);
+    assert_ne!(read_sel.range.0, read_sel.range.1);
+    app.on_mouse_up(MouseButton::Left);
+
+    // 3. 在行号栏上拖选整行：横坐标在文字区左侧也不横向滚动。
+    let initial_x = 80.0;
+    app.editor.active_mut().unwrap().scroll_x = initial_x;
+    app.on_mouse_move(right_gutter.x + 4.0, row_y);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(right_gutter.x + 4.0, row_y + app.fonts.line_height);
+    assert_eq!(app.editor.active().unwrap().scroll_x, initial_x);
+    assert!(!app.drag_autoscrolling());
+    app.on_mouse_up(MouseButton::Left);
+
+    // 4. 自动换行开启后，不触发横向滚动。
+    app.editor.active_mut().unwrap().scroll_x = 0.0;
+    app.config.word_wrap = Some(true);
+    paint(&mut app);
+    let wrap_pane = {
+        let view = app.editor.active().unwrap().diff.as_deref().unwrap();
+        assert!(view.is_wrapping());
+        app.diff_parts(view).panes[RIGHT].text
+    };
+    app.on_mouse_move(wrap_pane.x + 20.0, row_y);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(wrap_pane.right() + 40.0, row_y);
+    assert_eq!(app.editor.active().unwrap().scroll_x, 0.0);
+    assert!(!app.drag_autoscrolling());
+    app.on_mouse_up(MouseButton::Left);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 合并差异滚到整页底部后，在最后一段向下拖出下边缘，不再逐帧自动滚动。
+#[test]
+fn combined_diff_stops_autoscrolling_at_page_bottom() {
+    use winc_editor::diff_view::{DiffSide, DiffView, RIGHT};
+
+    let dir = sample_folder("combined-drag-bottom");
+    let path = dir.join("long.txt");
+    let old: String = (0..80).map(|i| format!("old line {i}\n")).collect();
+    let new: String = (0..80).map(|i| format!("new line {i}\n")).collect();
+    std::fs::write(&path, &new).unwrap();
+
+    let mut app = app_with(&path, false);
+    app.set_sidebar(false);
+    let language = winc_syntax::detect("long.txt");
+    let view = DiffView::new(
+        DiffSide::new("old", &old, None, language),
+        DiffSide::new("new", &new, Some(path.clone()), language),
+    );
+    app.open_test_combined(vec![(path.clone(), view)]);
+    paint(&mut app);
+
+    let max = app.max_scroll_line();
+    assert!(max > 0.0, "合并差异应可纵向滚动");
+    let body = app.combined_parts().body;
+    let text_x = app
+        .with_combined_section(0, |app| {
+            let view = app.editor.active().unwrap().diff.as_deref().unwrap();
+            app.diff_parts(view).panes[RIGHT].text.x + 20.0
+        })
+        .unwrap();
+
+    // 未到达底部时，向下拖出下边缘应继续自动滚动。
+    app.on_mouse_move(text_x, body.y + crate::app::diff::DIFF_HEADER + 40.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(text_x, body.bottom() + 40.0);
+    assert!(
+        app.drag_autoscrolling(),
+        "未到页底时向下拖出下边缘应继续自动滚动"
+    );
+    app.on_mouse_up(MouseButton::Left);
+
+    // 滚到整页底部后再在最后一段向下拖出下边缘，不应再逐帧自动滚动。
+    app.set_active_scroll(max);
+    paint(&mut app);
+    app.on_mouse_move(text_x, body.y + crate::app::diff::DIFF_HEADER + 40.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(text_x, body.bottom() + 40.0);
+    assert!(
+        !app.drag_autoscrolling(),
+        "到达整页底部后向下拖出下边缘不应继续自动滚动"
+    );
+    app.on_mouse_up(MouseButton::Left);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -50,6 +50,8 @@ fn to_helper() -> Vec<ToHelper> {
             size,
             integration: Some(b"/Users/a/Library/Application Support/winc/shell".to_vec()),
             banner: Vec::new(),
+            replay: b"\x1b[0;1mok\x1b[0m\r\n".to_vec(),
+            record: Some("/tmp/记录/1".into()),
         },
         ToHelper::Spawn {
             tab: 8,
@@ -62,6 +64,8 @@ fn to_helper() -> Vec<ToHelper> {
             size,
             integration: None,
             banner: b"\x1b[2m> run\x1b[0m\r\n".to_vec(),
+            replay: Vec::new(),
+            record: None,
         },
         ToHelper::Input {
             tab: 1,
@@ -77,6 +81,11 @@ fn to_helper() -> Vec<ToHelper> {
             end: (1 << 40) + 50,
         },
         ToHelper::Clear { tab: 3 },
+        ToHelper::Record { tab: 4, save: true },
+        ToHelper::Record {
+            tab: 4,
+            save: false,
+        },
         ToHelper::Close { tab: 4 },
         ToHelper::Stop { tab: 4 },
         ToHelper::Theme(Theme {
@@ -106,8 +115,8 @@ fn from_helper() -> Vec<FromHelper> {
                 cursor: Cursor {
                     row: 3,
                     col: 4,
-                    shape: CursorShape::Bar,
-                    blink: true,
+                    shape: Some(CursorShape::Bar),
+                    blink: Some(true),
                     visible: false,
                 },
                 modes: Modes(Modes::APP_CURSOR | Modes::MOUSE_SGR),
@@ -176,6 +185,21 @@ fn from_helper() -> Vec<FromHelper> {
         },
         FromHelper::Event {
             tab: 1,
+            event: Event::Status(Some(crate::protocol::ProgramStatus {
+                state: crate::protocol::StatusState::Blocked,
+                kind: Some(crate::protocol::StatusKind::Question),
+                progress: Some(40),
+                app: Some("agent".into()),
+                title: None,
+                msg: Some("继续吗？".into()),
+            })),
+        },
+        FromHelper::Event {
+            tab: 1,
+            event: Event::Status(None),
+        },
+        FromHelper::Event {
+            tab: 1,
             event: Event::Link(2, "https://example.com".into()),
         },
         FromHelper::Event {
@@ -189,6 +213,24 @@ fn from_helper() -> Vec<FromHelper> {
         FromHelper::Event {
             tab: 1,
             event: Event::Command(CommandMark::Output),
+        },
+        FromHelper::Event {
+            tab: 2,
+            event: Event::Open {
+                path: b"/srv/\xff.rs".to_vec(),
+                directory: false,
+                line: 1 << 40,
+                col: 5,
+            },
+        },
+        FromHelper::Event {
+            tab: 3,
+            event: Event::Open {
+                path: b"/srv/src".to_vec(),
+                directory: true,
+                line: 0,
+                col: 0,
+            },
         },
         FromHelper::Process {
             tab: 1,
@@ -246,6 +288,26 @@ fn messages_to_the_helper_round_trip() {
 #[test]
 fn messages_from_the_helper_round_trip() {
     round_trip(&from_helper());
+}
+
+#[test]
+fn cursor_overrides_round_trip_independently() {
+    let FromHelper::Frame { tab, frame } = from_helper().remove(1) else {
+        panic!("缺少终端帧");
+    };
+    for shape in [
+        None,
+        Some(CursorShape::Block),
+        Some(CursorShape::Underline),
+        Some(CursorShape::Bar),
+    ] {
+        for blink in [None, Some(false), Some(true)] {
+            let mut frame = frame.clone();
+            frame.cursor.shape = shape;
+            frame.cursor.blink = blink;
+            round_trip(&[FromHelper::Frame { tab, frame }]);
+        }
+    }
 }
 
 #[test]

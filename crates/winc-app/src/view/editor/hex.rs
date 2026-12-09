@@ -1,5 +1,6 @@
 //! 十六进制视图的绘制：顶上一行列标题，下面每行一个偏移、16 个字节的十六进制和它们的 ASCII；
-//! 选中的字节在两栏里同时铺底色，值为 0 的字节和不可显示的字符用淡色。
+//! 选中的字节在两栏里同时铺底色，值为 0 的字节和不可显示的字符用淡色。远端的文件还没取回的
+//! 字节在十六进制一栏里用淡色的「··」占位，取回后重绘。
 //!
 //! 交互和各栏的位置见 `crate::app::editor::hex`。
 
@@ -15,14 +16,14 @@ use crate::layout::editor_content_height;
 pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let parts = app.hex_parts();
     let lh = app.fonts.line_height;
-    let (p, size) = (app.palette, app.fonts.code);
+    let (p, size) = (&*app.palette, app.fonts.code);
     let doc = &app.editor.documents[index];
     let (id, rows) = (doc.id, doc.row_count());
     let scroll = drawn_scroll_line(doc.scroll_line, lh);
     let Some(view) = doc.hex.as_deref() else {
         return;
     };
-    frame.rect(app.layout.editor, p.editor_bg);
+    frame.surface(app.layout.editor, p.editor_bg);
     if let Some(error) = view.error.clone() {
         draw_placeholder(app, frame, error, &[]);
         return;
@@ -47,10 +48,11 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
         let baseline = baseline_in(band, ascent, descent);
         let start = row * ROW;
         let bytes = view.bytes(start, ROW);
+        let len = ROW.min(view.size().saturating_sub(start));
 
         // 这一行里选中的字节：两栏各铺一块连续的底色。
         let from = selection.start.max(start);
-        let to = selection.end.min(start + bytes.len() as u64);
+        let to = selection.end.min(start + len);
         if from < to {
             let (a, b) = (from - start, to - start - 1);
             let half = parts.cell / 2.0;
@@ -60,17 +62,15 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
                 parts.hex_at(b) + 2.0 * parts.cell + half - (parts.hex_at(a) - half),
                 lh,
             );
-            frame.rect_clipped(hex, shade, 3.0, body);
+            frame.rect_clipped(hex, 3.0, shade, body);
             let ascii = Rect::new(parts.ascii_at(a), y, (b - a + 1) as f32 * parts.cell, lh);
-            frame.rect_clipped(ascii, shade, 2.0, body);
+            frame.rect_clipped(ascii, 2.0, shade, body);
         }
 
         let offset = format!("{start:0width$X}", width = parts.digits);
         frame.text(
-            FontKind::Mono,
-            size,
-            parts.offset_x,
-            baseline,
+            Font::mono(size),
+            (parts.offset_x, baseline),
             &offset,
             p.gutter_text,
             body,
@@ -84,6 +84,17 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
             colors,
             &mut run,
         );
+        if (bytes.len() as u64) < len {
+            let missing = bytes.len() as u64..len;
+            draw_missing(
+                frame,
+                &parts,
+                missing,
+                (size, baseline, body),
+                p.text_dim,
+                &mut run,
+            );
+        }
     }
 
     let content = editor_content_height(rows, body.h, lh);
@@ -136,14 +147,34 @@ fn draw_row(
                 true => parts.ascii_at(start as u64),
                 false => parts.hex_at(start as u64),
             };
-            frame.text(FontKind::Mono, size, x, baseline, run, shade, clip);
+            frame.text(Font::mono(size), (x, baseline), run, shade, clip);
         }
     }
 }
 
+/// 在十六进制一栏里为一行中还没取回的第 `missing` 个字节画占位的「··」，颜色 `dim`。
+fn draw_missing(
+    frame: &mut Frame<'_>,
+    parts: &HexParts,
+    missing: std::ops::Range<u64>,
+    (size, baseline, clip): (f32, f32, Rect),
+    dim: Color,
+    run: &mut String,
+) {
+    run.clear();
+    for i in missing.clone() {
+        if i > missing.start {
+            run.push_str(if i == ROW / 2 { "  " } else { " " });
+        }
+        run.push_str("··");
+    }
+    let x = parts.hex_at(missing.start);
+    frame.text(Font::mono(size), (x, baseline), run, dim, clip);
+}
+
 /// 绘制顶上的列标题：「偏移」，以及十六进制一栏各列的序号 `00`…`0F`；下边一条分隔线。
 fn draw_header(app: &App, frame: &mut Frame<'_>, parts: &HexParts) {
-    let p = app.palette;
+    let p = &*app.palette;
     let header = parts.header;
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
     let baseline = baseline_in(header, ascent, descent);
@@ -161,10 +192,8 @@ fn draw_header(app: &App, frame: &mut Frame<'_>, parts: &HexParts) {
         let text = format!("{i:02X}");
         let x = parts.hex_at(i);
         frame.text(
-            FontKind::Mono,
-            app.fonts.code,
-            x,
-            baseline,
+            Font::mono(app.fonts.code),
+            (x, baseline),
             &text,
             p.text_dim,
             header,

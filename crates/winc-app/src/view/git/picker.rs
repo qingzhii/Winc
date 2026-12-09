@@ -10,10 +10,12 @@
 use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 
+use winc_editor::git::BranchScope;
 use winc_i18n::t;
 
 use super::super::popup_menu::band_ink;
 use super::commit::draw_count_pill_in;
+use super::track;
 use crate::app::git::branch::local_name;
 use crate::app::git::branch::picker::{BranchRow, GIT_PICKER_ACTION_LIST, GIT_PICKER_ACTIONS_TOP};
 use crate::app::git::location_picker::Place;
@@ -52,7 +54,13 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
     let parts = picker_parts(app, rect);
-    draw_card(frame, app.palette, rect, RADIUS_POPUP, app.palette.popup_bg);
+    draw_card(
+        frame,
+        &app.palette,
+        rect,
+        RADIUS_POPUP,
+        app.palette.popup_bg,
+    );
     draw_search(app, frame, parts.bar);
 
     let mut hits = Vec::new();
@@ -70,7 +78,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
 
 /// 绘制内嵌的搜索框：左边是放大镜。
 fn draw_search(app: &mut App, frame: &mut Frame<'_>, bar: Rect) {
-    let p = app.palette;
+    let p = &*app.palette;
     let field = Rect::new(
         bar.x + GUTTER,
         bar.y + GUTTER,
@@ -85,7 +93,9 @@ fn draw_search(app: &mut App, frame: &mut Frame<'_>, bar: Rect) {
         t!("git-worktree-picker-placeholder")
     } else if app.picker_lists_locations() {
         t!("git-location-picker-placeholder")
-    } else if app.picker_filters_log() {
+    } else if app.picker_compares_branch() {
+        t!("git-compare-branch-picker-placeholder")
+    } else if app.picker_filters_log() || app.picker_chooses_form_base() {
         t!("git-log-branch-picker-placeholder")
     } else {
         t!("git-branch-picker-placeholder")
@@ -103,8 +113,8 @@ fn draw_search(app: &mut App, frame: &mut Frame<'_>, bar: Rect) {
 /// 绘制搜索框下面的操作：拉取、推送、获取、新建分支、新建工作树，自上而下各占一行，图标和字的
 /// 位置与列表各行相同，最下面一条分隔线把它们和分支隔开。
 ///
-/// 和上游差的提交数写在行的右端（「↓2」「↑1」）；按住 ⌥ 时拉取写成拉取并变基。不能用的灰掉，
-/// 原因写在悬停提示里。
+/// 和上游差的提交数写在行的右端：拉取一行是落后数（蓝色「↓2」），推送一行是领先数（绿色
+/// 「↑1」）。按住 ⌥ 时拉取写成拉取并变基。不能用的灰掉，原因写在悬停提示里。
 fn draw_actions(
     app: &App,
     frame: &mut Frame<'_>,
@@ -115,7 +125,7 @@ fn draw_actions(
     if area.h <= 0.0 {
         return;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     let (ahead, behind) = (app.git.status.as_ref()).map_or((0, 0), |s| (s.ahead, s.behind));
     let size = app.fonts.ui_small;
     for (i, part) in GIT_PICKER_ACTION_LIST.into_iter().enumerate() {
@@ -125,7 +135,7 @@ fn draw_actions(
         let enabled = app.picker_part_enabled(part);
         let hovered = enabled && app.pointer.hover == Hover::PickerPart(part);
         if hovered {
-            frame.rect_clipped(rect, p.hover, RADIUS_ROW, area);
+            frame.rect_clipped(rect, RADIUS_ROW, p.hover, area);
         }
         let color = match (enabled, hovered) {
             (false, _) => p.text_dim,
@@ -158,17 +168,14 @@ fn draw_actions(
         };
         let ink = if enabled { p.text } else { p.text_dim };
         ui_text_small(frame, app, area.x + TEXT_LEFT, band, text, ink, area);
-        if count > 0 {
-            let arrow = if part == PickerPart::Pull {
-                '↓'
-            } else {
-                '↑'
-            };
-            let count = format!("{arrow}{count}");
-            let w = frame.measure(FontKind::Ui, size, &count);
-            let x = band.right() - NAME_GAP - w;
-            ui_text_small(frame, app, x, band, &count, p.accent, area);
-        }
+        let counts = match part {
+            PickerPart::Pull => track::counts(0, count),
+            _ => track::counts(count, 0),
+        };
+        let x = band.right() - NAME_GAP - track::width(frame, size, &counts);
+        track::draw(frame, app, (x, band), &counts, area, |side| {
+            track::ink(p, side)
+        });
         // 不能用时也记下：悬停提示写明原因，点击不做事。
         hits.push((rect, part));
     }
@@ -251,7 +258,7 @@ impl Line {
         i: usize,
         gap: f32,
     ) -> Line {
-        let p = app.palette;
+        let p = &*app.palette;
         let (row, clip) = placed_row(app, parts, i);
         let row = Rect::new(row.x, row.y + gap, row.w, row.h - gap);
         let chosen =
@@ -266,13 +273,13 @@ impl Line {
                 Hover::PickerRow(r) | Hover::PickerPart(PickerPart::More(r)) if r == i);
         let band = row.inset(GUTTER, 1.0);
         let (text, dim) = if selected {
-            frame.rect_clipped(band, p.accent_fill, RADIUS_ROW, clip);
+            frame.rect_clipped(band, RADIUS_ROW, p.accent_fill, clip);
             band_ink(p)
         } else {
             if default {
-                frame.rect_clipped(band, p.selected_inactive, RADIUS_ROW, clip);
+                frame.rect_clipped(band, RADIUS_ROW, p.selected_inactive, clip);
             } else if hovered {
-                frame.rect_clipped(band, p.hover, RADIUS_ROW, clip);
+                frame.rect_clipped(band, RADIUS_ROW, p.hover, clip);
             }
             (p.text, p.text_dim)
         };
@@ -381,28 +388,34 @@ impl Line {
         }
         let room = (right - NAME_DOT_ROOM).max(x);
         self.draw_name(app, frame, (x, room), name, color);
-        let width = frame
-            .measure(FontKind::Ui, app.fonts.ui, name)
-            .min(room - x);
+        let width = frame.measure(Font::ui(app.fonts.ui), name).min(room - x);
         let ink = if self.selected {
             self.text
         } else {
             app.palette.accent
         };
         let dot = Rect::new(x + width + 6.0, self.cy - 2.5, 5.0, 5.0);
-        frame.rect_clipped(dot, ink, 2.5, self.clip);
+        frame.rect_clipped(dot, 2.5, ink, self.clip);
     }
 
     /// 在 `right` 左边绘制次要文字，把 `right` 移到文字左边。
     fn draw_meta(&self, app: &App, frame: &mut Frame<'_>, right: &mut f32, text: &str) {
         let size = app.fonts.ui_small;
-        *right -= frame.measure(FontKind::Ui, size, text);
+        *right -= frame.measure(Font::ui(size), text);
         ui_text_small(frame, app, *right, self.row, text, self.dim, self.clip);
+    }
+
+    /// 和上游差的提交数中 `side` 一侧的颜色：选中行的底色是强调色，用行内的字色。
+    fn count_ink(&self, app: &App, side: track::Side) -> Color {
+        match self.selected {
+            true => self.text,
+            false => track::ink(&app.palette, side),
+        }
     }
 
     /// 在行右端绘制数量徽标，把 `right` 移到徽标左边。
     fn draw_pill(&self, app: &App, frame: &mut Frame<'_>, right: &mut f32, count: usize) {
-        let p = app.palette;
+        let p = &*app.palette;
         let colors = if self.selected {
             (p.text_on_accent.alpha(ON_BAND), p.text_on_accent)
         } else {
@@ -413,7 +426,7 @@ impl Line {
         // 徽标右边和「⋯」按钮的右边缘对齐（`draw_count_pill_in` 留 4）。
         let band = Rect::new(row.x, row.y, self.end() + 4.0 - row.x, row.h);
         draw_count_pill_in(app, frame, band, &text, colors, self.clip);
-        *right = self.end() - frame.measure(FontKind::Ui, app.fonts.ui_small, &text) - 12.0 - 6.0;
+        *right = self.end() - frame.measure(Font::ui(app.fonts.ui_small), &text) - 12.0 - 6.0;
     }
 
     /// 绘制第 `i` 行行尾的「⋯」，记下它的位置，返回按钮左边可以写名字的右边；选中的行（含自动
@@ -445,11 +458,11 @@ impl Line {
 
     /// 绘制行内按钮悬停时的底色。
     fn draw_row_button(&self, app: &App, frame: &mut Frame<'_>, button: Rect, part: PickerPart) {
-        let p = app.palette;
+        let p = &*app.palette;
         let hovered = app.pointer.hover == Hover::PickerPart(part);
         if hovered && self.selected {
             let fill = p.text_on_accent.alpha(ON_BAND);
-            frame.rect_clipped(button, fill, RADIUS_ROW, self.clip);
+            frame.rect_clipped(button, RADIUS_ROW, fill, self.clip);
         } else {
             draw_button(frame, p, button, self.clip, hovered, false);
         }
@@ -512,14 +525,21 @@ fn draw_place_row(
     } else if place.missing {
         line.draw_meta(app, frame, &mut right, t!("git-worktree-missing"));
     } else {
-        let mut meta = state.head.clone().unwrap_or_default();
-        if state.behind > 0 {
-            meta.push_str(&format!(" ↓{}", state.behind));
+        // 分支名后跟着和上游差的提交数；放不下时截短的是分支名。
+        let size = app.fonts.ui_small;
+        let counts = track::counts(state.ahead, state.behind);
+        let mut room = line.row.w * 0.45;
+        if !counts.is_empty() {
+            right -= track::width(frame, size, &counts);
+            track::draw(frame, app, (right, line.row), &counts, line.clip, |side| {
+                line.count_ink(app, side)
+            });
+            let space = frame.measure(Font::ui(size), " ");
+            right -= space;
+            room -= space + track::width(frame, size, &counts);
         }
-        if state.ahead > 0 {
-            meta.push_str(&format!(" ↑{}", state.ahead));
-        }
-        let shown = ellipsize(frame, &meta, app.fonts.ui_small, line.row.w * 0.45);
+        let head = state.head.as_deref().unwrap_or_default();
+        let shown = ellipsize(frame, head, size, room.max(0.0));
         line.draw_meta(app, frame, &mut right, &shown);
     }
     let color = if place.missing { line.dim } else { line.text };
@@ -557,7 +577,11 @@ fn draw_branch_rows(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    let form_base = app
+        .picker_chooses_form_base()
+        .then(|| app.applied_form_base_row(rows));
     for i in drawn_rows(app, parts, rows.len()) {
+        let checked = form_base.map(|base| base == Some(i));
         // 展开的远程分支一组和其他分组一样，上沿有分隔线；选中时底色遮住它。收起时只有这一行，
         let group = matches!(
             rows[i],
@@ -568,14 +592,53 @@ fn draw_branch_rows(
         let gap = if group && i > 0 { GROUP_GAP } else { 0.0 };
         if gap > 0.0 {
             let (row, clip) = placed_row(app, parts, i);
-            draw_divider(frame, app.palette, row, row.y + (gap - 1.0) / 2.0, clip);
+            draw_divider(frame, &app.palette, row, row.y + (gap - 1.0) / 2.0, clip);
         }
         let line = Line::begin_below(app, frame, parts, i, gap);
         // 分组里的各行比标题缩进一层（日志的分支筛选也分组，与平时相同）。
         let inner = 1;
         match &rows[i] {
             BranchRow::All => {
-                draw_log_branch_row(app, frame, &line, t!("menu-log-all-branches"), None);
+                draw_log_branch_row(
+                    app,
+                    frame,
+                    &line,
+                    t!("menu-log-all-branches"),
+                    BranchScope::All,
+                );
+            }
+            BranchRow::LocalAll => {
+                draw_log_branch_row(
+                    app,
+                    frame,
+                    &line,
+                    t!("git-log-local-branches"),
+                    BranchScope::Local,
+                );
+            }
+            BranchRow::RemoteAll => {
+                draw_log_branch_row(
+                    app,
+                    frame,
+                    &line,
+                    t!("git-log-remote-branches"),
+                    BranchScope::Remote,
+                );
+            }
+            BranchRow::CurrentHead(label) => {
+                let (icon, text) = line.columns(inner);
+                if checked == Some(true) {
+                    line.draw_check(frame, icon);
+                } else {
+                    icons::ref_icon(
+                        frame,
+                        crate::icons::RefMark::Commit,
+                        (icon, line.cy),
+                        line.dim,
+                        line.clip,
+                    );
+                }
+                line.draw_name(app, frame, (text, line.right()), label, line.text);
             }
             // 和提交视图的组标题一样：小一号的次要色字，右端一个写数量的小圆角徽标。
             BranchRow::Locals {
@@ -615,7 +678,10 @@ fn draw_branch_rows(
                 let (icon, text) = line.columns(inner);
                 let mark = crate::icons::RefMark::Tag;
                 icons::ref_icon(frame, mark, (icon, line.cy), line.dim, line.clip);
-                let more = line.draw_more(app, frame, i, hits);
+                let more = app
+                    .picker_has_branch_menus()
+                    .then(|| line.draw_more(app, frame, i, hits))
+                    .flatten();
                 let name = app.git.tags.get(*index).map_or("", String::as_str);
                 let end = more.unwrap_or(line.right());
                 line.draw_name(app, frame, (text, end), name, line.text);
@@ -641,6 +707,7 @@ fn draw_branch_rows(
                     depth: *depth + inner,
                     label,
                     now,
+                    checked,
                 };
                 draw_branch_row(app, frame, &line, i, &row, hits);
             }
@@ -655,16 +722,16 @@ fn draw_branch_rows(
     }
 }
 
-/// 日志筛选的行：对勾表示已应用的筛选，名字用整行宽度显示。
+/// 日志筛选的范围行：对勾表示当前生效的分支范围，名字用整行宽度显示。
 fn draw_log_branch_row(
     app: &App,
     frame: &mut Frame<'_>,
     line: &Line,
     label: &str,
-    branch: Option<&str>,
+    scope: BranchScope,
 ) {
     let (check, text) = line.columns(0);
-    if app.log_branch_filter() == branch {
+    if app.log_branch_scope() == Some(scope) {
         line.draw_check(frame, check);
     }
     line.draw_name(app, frame, (text, line.right()), label, line.text);
@@ -673,7 +740,7 @@ fn draw_log_branch_row(
 /// 在纵坐标 `y` 画一条分隔线，两端对着 `GUTTER`。
 fn draw_divider(frame: &mut Frame<'_>, p: &Palette, rect: Rect, y: f32, clip: Rect) {
     let line = Rect::new(rect.x + GUTTER, y, rect.w - 2.0 * GUTTER, 1.0);
-    frame.rect_clipped(line, p.separator, 0.0, clip);
+    frame.rect_clipped(line, 0.0, p.separator, clip);
 }
 
 /// 一个分支行的内容。
@@ -684,11 +751,13 @@ struct BranchLine<'a> {
     label: &'a str,
     /// 此刻的 Unix 时间（秒）：写最后一次提交离现在多久。
     now: i64,
+    /// 表单起点的对勾状态。其他模式沿用当前分支标记。
+    checked: Option<bool>,
 }
 
-/// 绘制第 `i` 行的一个分支：当前分支打勾，右端淡色写它的上游（没有上游时写「当前」），被别的
-/// 工作树占着的写那个工作树，其余写最后一次提交的时间，都靠右对齐；选中的行和鼠标所在的行右端
-/// 换成「⋯」。
+/// 绘制第 `i` 行的一个分支：当前分支打勾（选择表单起点时是所选的起点），右端淡色写它的上游
+/// （没有上游时写「当前」），被别的工作树占着的写那个工作树，其余写最后一次提交的时间，都靠右
+/// 对齐。选中的行和鼠标所在的行右端换成「⋯」。
 fn draw_branch_row(
     app: &App,
     frame: &mut Frame<'_>,
@@ -700,9 +769,7 @@ fn draw_branch_row(
     let (check, text) = line.columns(row.depth);
     let branch = app.git.branches.get(row.index);
     let current = branch.is_some_and(|b| b.current);
-    // 名字前面一列：当前分支是对勾，其余是淡色的分支记号（远程分支用远程的记号），和标签一组
-    // 各行前面的标签记号同一个位置。
-    if current {
+    if row.checked.unwrap_or(current) {
         line.draw_check(frame, check);
     } else if let Some(branch) = branch {
         let mark = if branch.remote {
@@ -713,7 +780,10 @@ fn draw_branch_row(
         icons::ref_icon(frame, mark, (check, line.cy), line.dim, line.clip);
     }
     let mut right = line.right();
-    let more = line.draw_more(app, frame, i, hits);
+    let more = app
+        .picker_has_branch_menus()
+        .then(|| line.draw_more(app, frame, i, hits))
+        .flatten();
     let held = branch
         .filter(|b| !b.remote)
         .and_then(|b| app.git.worktree_holding(local_name(b)))
@@ -727,24 +797,21 @@ fn draw_branch_row(
         (_, _, Some(b)) if !b.remote => Some(display_local(&b.local, b.time, row.now)),
         _ => None,
     };
-    // 和上游差的提交数写在右侧文字的左边，用强调色（选中行上用行内的字色）：哪个分支有提交
-    // 没推送、落后了多少，不用切过去就看得到。
-    let track = branch.map_or_else(String::new, |b| match (b.behind, b.ahead) {
-        (0, 0) => String::new(),
-        (0, ahead) => format!("↑{ahead}"),
-        (behind, 0) => format!("↓{behind}"),
-        (behind, ahead) => format!("↓{behind} ↑{ahead}"),
+    // 和上游差的提交数写在右侧文字的左边（落后蓝色、领先绿色，选中行上用行内的字色）：哪个
+    // 分支有提交没推送、落后了多少，不用切过去就看得到。
+    let counts = branch.map_or_else(Vec::new, |b| {
+        track::counts(u32::from(b.ahead), u32::from(b.behind))
     });
     let size = app.fonts.ui_small;
-    let track_w = match track.is_empty() {
+    let track_w = match counts.is_empty() {
         true => 0.0,
-        false => NAME_GAP + frame.measure(FontKind::Ui, size, &track),
+        false => NAME_GAP + track::width(frame, size, &counts),
     };
     match (more, meta) {
         (Some(at), _) => right = at + NAME_GAP,
         // 名字优先：右端的文字使用名字和提交数之外的宽度，放不下时截短，过窄时不显示。
         (None, Some(meta)) => {
-            let name = frame.measure(FontKind::Ui, app.fonts.ui, row.label);
+            let name = frame.measure(Font::ui(app.fonts.ui), row.label);
             if let Some(room) = meta_room(right - text, name + NAME_GAP + track_w) {
                 let shown = ellipsize(frame, &meta, size, room);
                 line.draw_meta(app, frame, &mut right, &shown);
@@ -752,14 +819,11 @@ fn draw_branch_row(
         }
         (None, None) => {}
     }
-    if !track.is_empty() {
-        right -= NAME_GAP + frame.measure(FontKind::Ui, size, &track);
-        let ink = if line.selected {
-            line.text
-        } else {
-            app.palette.accent
-        };
-        ui_text_small(frame, app, right, line.row, &track, ink, line.clip);
+    if !counts.is_empty() {
+        right -= track_w;
+        track::draw(frame, app, (right, line.row), &counts, line.clip, |side| {
+            line.count_ink(app, side)
+        });
     }
     let at = (text, right - NAME_GAP);
     line.draw_name(app, frame, at, row.label, line.text);
@@ -783,7 +847,7 @@ fn draw_footer(
     parts: &PickerParts,
     hits: &mut Vec<(Rect, PickerPart)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let foot = parts.footer;
     if foot.h <= 0.0 {
         return;
@@ -800,7 +864,7 @@ fn draw_footer(
     for (part, text) in entries {
         let room = foot.w - 2.0 * GUTTER - (TEXT_LEFT - GUTTER) - 8.0;
         let text = fit(frame, text, size, room, false);
-        let w = TEXT_LEFT - GUTTER + frame.measure(FontKind::Ui, size, &text) + 8.0;
+        let w = TEXT_LEFT - GUTTER + frame.measure(Font::ui(size), &text) + 8.0;
         let button = Rect::new(x, y, w, BUTTON_SMALL);
         let hovered = app.pointer.hover == Hover::PickerPart(part);
         draw_button(frame, p, button, foot, hovered, false);

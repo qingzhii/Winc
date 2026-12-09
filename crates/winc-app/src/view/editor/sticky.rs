@@ -18,38 +18,49 @@ pub(super) fn draw_sticky(app: &mut App, frame: &mut Frame<'_>, index: usize) {
 
     let layout = app.layout;
     let text_rect = layout.text;
-    // 固定行覆盖到编辑区右边缘，阴影同样横贯整个宽度；滚动条之后绘制在固定行之上。
-    let area = Rect::new(layout.editor.x, text_rect.y, layout.editor.w, text_rect.h);
-    let states: Vec<Option<LineState>> = rows
+    // 固定行覆盖到缩略图左边（没有缩略图时到编辑区右边缘），阴影同样只横贯这段宽度，不压在
+    // 缩略图上；滚动条之后绘制在固定行之上。
+    let right = if layout.minimap.w > 0.0 {
+        layout.minimap.x
+    } else {
+        layout.editor.right()
+    };
+    let area = Rect::new(
+        layout.editor.x,
+        text_rect.y,
+        right - layout.editor.x,
+        text_rect.h,
+    );
+    let row_tokens: Vec<Vec<_>> = rows
         .iter()
-        .map(|row| app.editor.documents[index].highlight_state(row.line, HIGHLIGHT_BUDGET))
+        .map(|row| {
+            let mut tokens = Vec::new();
+            app.editor.documents[index].highlight_tokens(row.line, &mut tokens);
+            tokens
+        })
         .collect();
 
     let app = &*app;
-    let p = app.palette;
+    let p = &*app.palette;
     let doc = &app.editor.documents[index];
     let text = doc.text();
     let tab_width = doc.tab_width(app.editor.tab_width);
-    let language = doc.highlighter.language();
-    let origin_x = text_rect.x + TEXT_PAD - doc.scroll_x;
+    let origin_x = text_rect.x + app.text_pad() - doc.scroll_x;
     let gutter = Rect::new(layout.gutter.x, area.y, layout.gutter.w, area.h);
     let clip = Rect::new(text_rect.x, area.y, text_rect.w, area.h);
     let mut chars: Vec<char> = Vec::with_capacity(256);
-    let mut tokens = Vec::with_capacity(32);
 
     let hovered = |row: &StickyRow| app.pointer.hover == Hover::Sticky(row.depth);
     draw_pinned_shadow(app, frame, area, &rows);
     draw_pinned_rows(app, frame, area, &rows, hovered, |frame, i, baseline| {
         let row = rows[i];
-        if app.config.line_numbers != Some(false) {
+        if app.line_numbers_shown() {
             let number = (row.line + 1).to_string();
             let number_x =
                 layout.gutter.right() - GUTTER_PADDING - number.len() as f32 * app.metrics.cell;
             frame.text(
-                FontKind::Mono,
-                app.fonts.code,
-                number_x,
-                baseline,
+                Font::mono(app.fonts.code),
+                (number_x, baseline),
                 &number,
                 p.gutter_text,
                 gutter,
@@ -62,15 +73,9 @@ pub(super) fn draw_sticky(app: &mut App, frame: &mut Frame<'_>, index: usize) {
                 .chars()
                 .take(MAX_LINE_CHARS),
         );
-        // 尚未推算到该行的高亮状态时按普通文本绘制，推算完成后的下一帧显示语法着色。
-        match states[i] {
-            Some(state) => {
-                winc_syntax::highlight_line(language, &chars, state, &mut tokens);
-            }
-            None => tokens.clear(),
-        }
+        let tokens = &row_tokens[i];
         draw_glyphs(
-            app, frame, &chars, &tokens, origin_x, baseline, tab_width, clip,
+            app, frame, &chars, tokens, origin_x, baseline, tab_width, clip,
         );
     });
 }
@@ -111,16 +116,16 @@ pub(in crate::view) fn draw_pinned_rows(
     hovered: impl Fn(&StickyRow) -> bool,
     mut content: impl FnMut(&mut Frame<'_>, usize, f32),
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let line_height = app.fonts.line_height;
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
     frame.within(area, |frame| {
         for (i, row) in rows.iter().enumerate().rev() {
             let band = Rect::new(area.x, area.y + row.y, area.w, line_height);
-            frame.rect_clipped(band, p.editor_bg, 0.0, area);
+            frame.surface_clipped(band, 0.0, p.editor_bg, area);
             if hovered(row) {
                 let hover = Rect::new(area.x + 6.0, band.y, area.w - 12.0, line_height);
-                frame.rect_clipped(hover, p.hover, RADIUS_ROW, area);
+                frame.rect_clipped(hover, RADIUS_ROW, p.hover, area);
             }
             content(frame, i, baseline_in(band, ascent, descent));
         }

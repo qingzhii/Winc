@@ -14,6 +14,16 @@ impl Editor {
         self.panes.shown
     }
 
+    /// 记住当前标签从本窗格的哪个标签打开，供关闭时返回。
+    pub fn set_tab_opener(&mut self, source: DocumentId) {
+        if let Some(tab) = self.active().map(|d| d.id)
+            && tab != source
+            && self.tabs().iter().any(|d| d.id == source)
+        {
+            self.panes.openers.insert((self.panes.focused, tab), source);
+        }
+    }
+
     /// 返回窗格 `pane` 的标签（文档编号，按标签栏中的顺序）和当前标签。
     pub fn pane_tabs(&self, pane: PaneId) -> (Vec<DocumentId>, Option<DocumentId>) {
         if pane == self.panes.focused {
@@ -139,6 +149,7 @@ impl Editor {
         };
         self.panes.tree.remove(gone);
         let entering = self.panes.others.remove(next);
+        self.panes.clear_expanded_if_single();
         for doc in &mut self.documents {
             doc.forget_view(gone);
         }
@@ -153,17 +164,19 @@ impl Editor {
         let Some(at) = self.panes.others.iter().position(|p| p.id == pane) else {
             return;
         };
-        let other = &mut self.panes.others[at];
-        let Some(slot) = other.tabs.iter().position(|id| *id == doc) else {
+        let Some(slot) = self.panes.others[at].tabs.iter().position(|id| *id == doc) else {
             return;
         };
+        let opener = self.panes.take_opener(pane, doc);
+        let other = &mut self.panes.others[at];
         other.tabs.remove(slot);
         if other.active == Some(doc) {
-            other.active = other.tabs.get(slot).or(other.tabs.last()).copied();
+            other.active = opener.or_else(|| other.tabs.get(slot).or(other.tabs.last()).copied());
         }
         if other.tabs.is_empty() {
             self.panes.others.remove(at);
             self.panes.tree.remove(pane);
+            self.panes.clear_expanded_if_single();
         }
         if let Some(document) = self.documents.iter_mut().find(|d| d.id == doc) {
             document.forget_view(pane);
@@ -188,7 +201,11 @@ impl Editor {
                 doc.forget_view(pane.id);
             }
         }
+        self.panes
+            .openers
+            .retain(|&(pane, _), _| pane == self.panes.focused);
         self.panes.tree = Node::Pane(self.panes.focused);
+        self.panes.clear_expanded_if_single();
     }
 
     /// 按窗格树和各窗格的标签恢复拆分：`panes` 中每一项是（窗格编号，标签，当前标签）。
@@ -219,7 +236,9 @@ impl Editor {
         let entering = panes.remove(at);
         self.panes.next = ids.iter().map(|p| p.0 + 1).max().unwrap_or(1);
         self.panes.tree = tree;
+        self.panes.openers.clear();
         self.panes.others = panes;
+        self.panes.clear_expanded_if_single();
         // 恢复时各窗格的视图状态都从开头开始。
         self.enter(entering);
         // 不属于任何窗格的文档（现场之外恢复的备份）放进前台窗格。

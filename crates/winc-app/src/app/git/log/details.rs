@@ -117,6 +117,16 @@ impl FileFolds {
             self.version += 1;
         }
     }
+
+    /// 把文件组 `id` 里收起的目录换成 `dirs`（全部收起、全部展开）；`dirs` 为空时全部展开。
+    pub(super) fn set_all(&mut self, id: &str, dirs: HashSet<String>) {
+        if self.id == id && self.dirs == dirs {
+            return;
+        }
+        self.id = id.to_owned();
+        self.dirs = dirs;
+        self.version += 1;
+    }
 }
 
 /// 文件 `file` 相对仓库根目录 `root` 的路径；不在根目录下时只取文件名。
@@ -126,6 +136,32 @@ fn relative<'a>(root: Option<&Path>, file: &'a CommitFile) -> &'a Path {
         Some(rel) => rel,
         None => path.file_name().map_or(path.as_path(), Path::new),
     }
+}
+
+/// 各行里的目录中有没有展开着的；没有目录行（平铺、或文件都在根目录下）时为 `None`。标题行的
+/// 「全部折叠」「全部展开」按它切换。
+pub(crate) fn dirs_open(rows: &[LogFileRow]) -> Option<bool> {
+    let mut dirs = rows.iter().filter_map(|row| match row {
+        LogFileRow::Dir { open, .. } => Some(*open),
+        LogFileRow::File { .. } => None,
+    });
+    let first = dirs.next()?;
+    Some(first || dirs.any(|open| open))
+}
+
+/// 文件 `files` 排成树并全部展开时的各个目录（相对仓库根目录），全部收起时都记为收起。
+pub(super) fn tree_dirs(
+    root: Option<&Path>,
+    files: &[CommitFile],
+    shape: RowsShape,
+) -> HashSet<String> {
+    let rows = log_file_rows(root, files, shape, &HashSet::new());
+    rows.into_iter()
+        .filter_map(|row| match row {
+            LogFileRow::Dir { dir, .. } => Some(dir),
+            LogFileRow::File { .. } => None,
+        })
+        .collect()
 }
 
 /// 改动的文件 `files` 怎么排：平铺时按原来的顺序一个文件一行；否则同文件视图排成树，先是目录、
@@ -377,19 +413,7 @@ impl App {
     /// 线从第 `row` 行自己的圆点出去时不算这一行。
     /// 还没取回来时为 `None`。
     pub(crate) fn log_line_target(&self, row: usize, line: u32) -> Option<usize> {
-        let view = self.log_view()?;
-        view.graph
-            .iter()
-            .enumerate()
-            .skip(row)
-            .find(|(j, g)| {
-                if g.line == line {
-                    *j > row
-                } else {
-                    g.up.iter().any(|s| s.line == line && s.to == g.lane)
-                }
-            })
-            .map(|(j, _)| j)
+        log_line_target_in(self.log_view()?, row, line)
     }
 
     /// 详情（或比较）里第 `i` 个改动的文件。
@@ -452,7 +476,10 @@ impl App {
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_path(&path, command == MenuCommand::CopyRelativePath);
             }
-            MenuCommand::Reveal => self.reveal_in_file_manager(&path),
+            MenuCommand::CopyFileName => self.copy_file_names(&[path]),
+            MenuCommand::Reveal if self.can_reveal_file(&path) => {
+                self.reveal_in_file_manager(&path)
+            }
             MenuCommand::RevealInTree => {
                 self.show_files();
                 self.reveal_path(&path);
@@ -509,10 +536,6 @@ impl App {
 
     /// 文件列表里的名字本帧是否播放过渡；没有窗口、动态效果关闭时为假。
     pub(crate) fn animate_log_names(&mut self) -> bool {
-        #[cfg(test)]
-        if self.git.log.details_names.animate_without_window {
-            return true;
-        }
         self.clock(crate::app::status::motion::STATUS_SLIDE)
             .is_some()
     }
@@ -571,6 +594,25 @@ impl App {
         self.request_redraw();
     }
 
+    /// 收起详情里当前文件组的全部目录；已经全部收起时全部展开。不播放收起、展开的动画。
+    pub(in crate::app) fn fold_all_log_details(&mut self) {
+        let Some(open) = dirs_open(&self.log_file_layout()) else {
+            return;
+        };
+        let (id, shape) = self.log_details_shape();
+        let dirs = match open {
+            true => tree_dirs(
+                self.active_log_root(),
+                self.log_shown_files().unwrap_or_default(),
+                shape,
+            ),
+            false => HashSet::new(),
+        };
+        self.git.log.details_folds.set_all(&id, dirs);
+        self.git.log.details_fold = None;
+        self.request_redraw();
+    }
+
     /// 文件列表第 `parent` 行的目录从 `before` 变成 `after` 时的动画；没有行要露出、收回或者
     /// 动态效果关闭时为 `None`。
     pub(super) fn file_fold(
@@ -598,19 +640,20 @@ impl App {
         rows.iter().filter_map(LogFileRow::file).collect()
     }
 
-    /// 详情里排在最前的文件（收起的目录也算）：回车、双击提交时打开它。
+    /// 回车、双击提交时打开的文件：详情里排在最前（收起的目录也算）且有差异可显示的文件。
+    /// 二进制文件没有增删行数，跳过；全是二进制文件时取排在最前的，打开时提示不显示差异。
     pub(in crate::app) fn log_first_file(&self) -> Option<usize> {
         let files = self.log_shown_files()?;
         let (_, shape) = self.log_details_shape();
         let rows = log_file_rows(self.active_log_root(), files, shape, &HashSet::new());
-        rows.iter().find_map(LogFileRow::file)
+        let order = || rows.iter().filter_map(LogFileRow::file);
+        (order().find(|&i| files[i].lines.is_some())).or_else(|| order().next())
     }
 
     /// 让详情里第 `i` 个文件露出来：按上一帧画出来的文件行推算它在哪，在详情一栏外面就滚。
     pub(super) fn reveal_log_file(&mut self, i: usize) {
         let area = self.log_parts().details;
-        // 最下面一行小字（比较的提示）占 30 逻辑像素。
-        let bottom = area.bottom() - 30.0;
+        let bottom = area.bottom() - DETAILS_FOOTER;
         // 目录标题行和文件行一样高：按两个文件在各行里的位置之差推算。
         let rows = self.log_file_layout();
         let at = |i: usize| rows.iter().position(|r| r.file() == Some(i));
@@ -633,7 +676,49 @@ impl App {
         }
     }
 
-    /// 双击了第 `row` 个提交：打开它改动的第一个文件；文件还没取回来就等取回来再开。
+    /// 返回已读取的提交中以 `oid` 为父提交的提交号，按日志中的顺序。
+    ///
+    /// 结果缓存到日志重新读取、读到新的一批或改查其他提交为止：每帧绘制详情时都会调用。
+    pub(crate) fn log_child_oids(
+        &self,
+        view: &winc_editor::git::log::LogView,
+        oid: &str,
+    ) -> Rc<[String]> {
+        let (generation, loaded) = (view.generation(), view.commits.len());
+        let mut cache = self.git.log.children.borrow_mut();
+        if let Some(c) = cache.as_ref()
+            && (c.generation, c.loaded, c.parent.as_str()) == (generation, loaded, oid)
+        {
+            return Rc::clone(&c.oids);
+        }
+        let oids: Rc<[String]> = (view.commits.iter())
+            .filter(|c| c.parents.iter().any(|p| p == oid))
+            .map(|c| c.oid.clone())
+            .collect();
+        *cache = Some(Children {
+            generation,
+            loaded,
+            parent: oid.to_owned(),
+            oids: Rc::clone(&oids),
+        });
+        oids
+    }
+
+    /// 点击详情中的第 `i` 个子提交链接，跳转到该子提交。
+    pub(super) fn press_log_child(&mut self, i: usize) {
+        let row = self.log_doc().and_then(|d| {
+            let view = d.log.as_deref()?;
+            let oid = view.selected_oid()?;
+            let children = self.log_child_oids(view, oid);
+            let child = children.get(i)?;
+            view.commits.iter().position(|c| c.oid == *child)
+        });
+        if let Some(row) = row {
+            self.jump_log_row(row);
+        }
+    }
+
+    /// 双击了第 `row` 个提交：打开它第一个有差异的文件；文件还没取回来就等取回来再开。
     pub(in crate::app) fn open_log_row_first_file(&mut self, row: usize) {
         let Some(oid) = self
             .log_doc()
@@ -647,4 +732,24 @@ impl App {
             self.git.log.open_first = Some(oid);
         }
     }
+}
+
+/// 在日志视图 `view` 中查找从第 `row` 行的连线 `line` 向下走到的目标提交下标。
+pub(super) fn log_line_target_in(
+    view: &winc_editor::git::log::LogView,
+    row: usize,
+    line: u32,
+) -> Option<usize> {
+    view.graph
+        .iter()
+        .enumerate()
+        .skip(row)
+        .find(|(j, g)| {
+            if g.line == line {
+                *j > row
+            } else {
+                g.up.iter().any(|s| s.line == line && s.to == g.lane)
+            }
+        })
+        .map(|(j, _)| j)
 }

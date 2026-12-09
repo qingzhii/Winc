@@ -45,14 +45,14 @@ fn a_project_file_opens_its_folders_and_records_changes() {
             .all(|doc| doc.path.as_deref() != Some(&file))
     );
 
-    // 项目的名字取自项目文件：没有起名的一项，可以另存为。
+    // 项目的默认名称取自项目文件，也可以起名或另存为。
     let menu = project_menu(&mut app);
     assert!(menu.contains(&MenuCommand::SaveProjectAs));
     // 窗口内打开（文件树、快速打开）时作为文本编辑。
     app.open_path(&file);
     let active = app.editor.active().and_then(|doc| doc.path.clone());
     assert_eq!(active.as_deref(), Some(file.as_path()));
-    assert!(!menu.contains(&MenuCommand::RenameGroup));
+    assert!(menu.contains(&MenuCommand::RenameGroup));
 
     app.add_folder(&extra);
     let saved = std::fs::read_to_string(&file).unwrap();
@@ -158,7 +158,7 @@ fn an_invalid_project_file_is_reported() {
     assert_eq!(app.editor.root(), None);
     assert_eq!(app.editor.tab_count(), 0);
     assert_eq!(
-        app.notice.text.as_deref(),
+        app.notices.text(),
         Some("「broken.winc-project」不是有效的项目文件")
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -240,42 +240,4 @@ fn an_unsaved_project_is_marked_until_saved() {
     assert!(!menu.contains(&MenuCommand::SaveProject));
     let _ = std::fs::remove_dir_all(&main);
     let _ = std::fs::remove_dir_all(&other);
-}
-
-/// 在窗口内以文本打开其他项目的项目文件时提示可打开该项目：作为当前标签时常驻，切走收起、
-/// 切回再现，按钮打开项目；当前项目的文件不提示。
-#[test]
-fn a_project_file_opened_as_text_offers_to_open_it() {
-    let main = canonical(sample_folder("project-offer-main"));
-    let docs = canonical(sample_folder("project-offer-docs"));
-    let file = docs.join("docs.code-workspace");
-    std::fs::write(&file, "{ \"folders\": [ { \"path\": \".\" } ] }").unwrap();
-    let mut app = app_with(&main.join("short.rs"), false);
-    app.open_path(&file);
-    let offered = Some("「docs.code-workspace」是项目文件");
-    assert_eq!(app.notice.text.as_deref(), offered);
-    assert_eq!(app.notice.until, None);
-    app.activate_tab(0);
-    assert_eq!(app.notice.text, None);
-    app.activate_tab(1);
-    assert_eq!(app.notice.text.as_deref(), offered);
-    // 关掉以后，在换标签之前不再提示。
-    app.dismiss_notice();
-    app.relayout();
-    assert_eq!(app.notice.text, None);
-    app.activate_tab(0);
-    app.activate_tab(1);
-    assert_eq!(app.notice.text.as_deref(), offered);
-    app.run_notice_action();
-    assert_eq!(app.editor.root(), Some(docs.as_path()));
-
-    let own = main.join("own.winc-project");
-    std::fs::write(&own, "{ \"folders\": [ { \"path\": \".\" } ] }").unwrap();
-    let mut app = blank_app(false);
-    app.open_from_outside(&own);
-    app.dismiss_notice();
-    app.open_path(&own);
-    assert_eq!(app.notice.text, None);
-    let _ = std::fs::remove_dir_all(&main);
-    let _ = std::fs::remove_dir_all(&docs);
 }

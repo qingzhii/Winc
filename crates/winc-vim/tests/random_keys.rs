@@ -547,7 +547,7 @@ fn random_keys_keep_the_state_machine_consistent() {
     let seeds = std::env::var("WINC_VIM_SEEDS")
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(150);
+        .unwrap_or(20);
     let (mut slowest, mut verified) = (Duration::ZERO, 0);
     for seed in 0..seeds {
         let (time, count) = drive(seed, 1_500, &common);

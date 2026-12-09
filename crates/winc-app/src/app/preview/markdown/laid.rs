@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use winc_render::{Color, Frame, Rect};
+use cpui_render::{Color, Frame, Rect};
 use winc_typeset::{Item, LaidBlock, Span, margins};
 
 pub(crate) use winc_typeset::{DETAILS, Memo};
@@ -41,13 +41,24 @@ pub(crate) const PAD: f32 = 32.0;
 /// 窄的时候（分栏，区域宽不足 600 逻辑像素）两边的留白（逻辑像素，取自调参）。
 pub(crate) const PAD_NARROW: f32 = 20.0;
 
+/// 一个顶层块的排版结果和两种哈希。
+#[derive(Clone)]
+pub(crate) struct BlockEntry {
+    /// 排版哈希，包含光标所在块是否显示原文，用来判断外观是否改变、排版缓存是否命中。
+    pub(crate) hash: u64,
+    /// 解析结果中的内容哈希（`Markdown::hashes`），包含块的原文形状，用来在换序前后找到同一块。
+    pub(crate) content: u64,
+    /// 排版结果。
+    pub(crate) block: Arc<LaidBlock>,
+}
+
 /// 排版完成的文档。
 pub(crate) struct Laid {
     pub(crate) key: Key,
     /// 排版依据的解析结果的序号（`MarkdownPreview::parse_serial`），变了说明文字改了。
     pub(crate) source: usize,
-    /// 各顶层块：内容哈希和排版结果。
-    pub(crate) blocks: Vec<(u64, Arc<LaidBlock>)>,
+    /// 各顶层块：排版哈希、排版结果和解析内容哈希。
+    pub(crate) blocks: Vec<BlockEntry>,
     /// 各顶层块的上边缘（相对内容顶部）。
     pub(crate) tops: Vec<f32>,
     /// 各顶层块的文字在整份文字（各块的 [`LaidBlock::text`] 连起来）里从第几个字符开始。
@@ -90,7 +101,7 @@ pub(crate) struct Laid {
 /// 旧结果，由之后的各帧继续重排。
 pub(crate) struct Later<'a> {
     /// 旧的各顶层块，与本次排版的各块一一对应。
-    pub(crate) old: &'a [(u64, Arc<LaidBlock>)],
+    pub(crate) old: &'a [BlockEntry],
     /// 必须按当前条件重排的块，即视口内的块。
     pub(crate) window: std::ops::Range<usize>,
     /// 截止时刻：此后 `window` 之外的块沿用旧结果。
@@ -159,17 +170,24 @@ pub(crate) struct Key {
     /// mermaid 图的高度上限（逻辑像素，见 `Cx::tall`）。
     pub(crate) tall: f32,
     /// 比正文宽的表格可以占用的两侧留白（逻辑像素，见 `Cx::bleed`）。
-    ///
-    /// 只决定表格的位置，不影响排版缓存（列宽、折行不变）。
+    /// 计入表格可用宽度，影响列宽和单元格的折行。
     pub(crate) bleed: (f32, f32),
 }
 
 /// 重排之前各顶层块的排版和绘制位置，重排后据此计算过渡动画（见 `BlockMotion`）。
 pub(crate) struct Before {
-    /// 各块的内容哈希、排版结果和绘制时的上边缘（相对内容顶部、已减去滚动位置，含滑动偏移）。
-    pub(crate) blocks: Vec<(u64, Arc<LaidBlock>, f32)>,
+    /// 各块的内容哈希、排版哈希、排版结果和绘制时的上边缘（相对内容顶部、已减去滚动位置，
+    /// 含滑动偏移）。
+    pub(crate) blocks: Vec<BeforeBlock>,
     /// 排版时的文档版本（见 [`LiveKey`]）；版本未变表示只移动了光标。
     pub(crate) revision: Option<u64>,
+}
+
+/// 重排之前的一块：排版结果、两种哈希和绘制位置。
+pub(crate) struct BeforeBlock {
+    pub(crate) entry: BlockEntry,
+    /// 绘制时的上边缘（相对内容顶部、已减去滚动位置，含滑动偏移）。
+    pub(crate) top: f32,
 }
 
 impl Before {
@@ -181,9 +199,12 @@ impl Before {
             .iter()
             .zip(&laid.tops)
             .enumerate()
-            .map(|(i, ((hash, block), top))| {
+            .map(|(i, (entry, top))| {
                 let offset = motion.map_or(0.0, |m| m.offset(i));
-                (*hash, Arc::clone(block), top + offset - scroll)
+                BeforeBlock {
+                    entry: entry.clone(),
+                    top: top + offset - scroll,
+                }
             })
             .collect();
         // 排版中没有光标时（未在预览中编辑）取文档当前的版本号。
@@ -196,21 +217,47 @@ impl Before {
 
     /// 计算重排为 `laid`（滚动位置 `scroll`）后各块的起始偏移（见 `BlockMotion::from`）和淡入的项。
     ///
-    /// 块数不变时按序号对应；块数变化时按开头和末尾哈希相同的块对应，中间新增的块随前一块移动。
-    /// 仅移动光标时，外观变化的块中新增的标记（次要色 `muted` 的文字中比原来多出的段）淡入。文字
-    /// 已修改时各块直接到位、偏移全为 0；`slide` 为真（表格工具增删行列）时仍然滑动。
+    /// 拖动换序后（`reordered`）按内容哈希对应各块；块数不变时按序号对应，块数变化时按首尾哈希
+    /// 相同的块对应，中间新增的块随前一块移动。仅移动光标时，次要色 `muted` 中新增的标记淡入；
+    /// 文字已修改时偏移全为 0，`slide` 为真（表格工具增删行列、拖动块）时仍然滑动。
     pub(crate) fn motion(
         &self,
         laid: &Laid,
         scroll: f32,
         muted: Color,
         slide: bool,
+        reordered: bool,
     ) -> crate::app::preview::markdown::Moves {
         let (old, new) = (&self.blocks, &laid.blocks);
-        let matched: Vec<Option<usize>> = if old.len() == new.len() {
+        let matched: Vec<Option<usize>> = if reordered && old.len() == new.len() {
+            // 拖动块之后文字只是换了顺序：按内容找到各块原来的位置，被拖的块从原处滑到
+            // 新位置，其余的块让位。内容相同的块按原来的先后取用，重复的段落不会互换位置。
+            let mut old_by_content: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (j, block) in old.iter().enumerate() {
+                old_by_content
+                    .entry(block.entry.content)
+                    .or_default()
+                    .push(j);
+            }
+            for indices in old_by_content.values_mut() {
+                indices.reverse();
+            }
+            let by_content: Vec<Option<usize>> = (0..laid.blocks.len())
+                .map(|i| {
+                    old_by_content
+                        .get_mut(&laid.blocks[i].content)
+                        .and_then(Vec::pop)
+                })
+                .collect();
+            if by_content.iter().all(Option::is_some) {
+                by_content
+            } else {
+                (0..new.len()).map(Some).collect()
+            }
+        } else if old.len() == new.len() {
             (0..new.len()).map(Some).collect()
         } else {
-            let same = |i: usize, j: usize| new[i].0 == old[j].0;
+            let same = |i: usize, j: usize| new[i].hash == old[j].entry.hash;
             let short = old.len().min(new.len());
             let head = (0..short).take_while(|&i| same(i, i)).count();
             let tail = (0..short - head)
@@ -232,7 +279,7 @@ impl Before {
         let mut last = 0.0;
         for (i, j) in matched.iter().enumerate() {
             if let Some(j) = j {
-                last = old[*j].2 - (laid.tops[i] - scroll);
+                last = old[*j].top - (laid.tops[i] - scroll);
             }
             from.push(last);
         }
@@ -247,14 +294,14 @@ impl Before {
             if !moved && !slide {
                 break;
             }
-            match (old[j].1.preview, new[i].1.preview) {
+            match (old[j].entry.block.preview, new[i].block.preview) {
                 // 显示原文：渲染结果从原位置下移。
                 (None, Some((first, top))) => inner.push((i, first, -top)),
                 // 恢复排版：排版从原来渲染结果的位置上移，原文淡出。
                 (Some((first, top)), None) => {
                     leaving.push(Leaving {
                         block: i,
-                        old: Arc::clone(&old[j].1),
+                        old: Arc::clone(&old[j].entry.block),
                         items: first,
                         offset: from[i],
                     });
@@ -266,29 +313,14 @@ impl Before {
         let mut fading = Vec::new();
         for (i, j) in matched.iter().enumerate() {
             let Some(j) = *j else { continue };
-            if !moved || new[i].0 == old[j].0 {
+            if !moved || new[i].hash == old[j].entry.hash {
                 continue;
             }
-            let marks = |block: &LaidBlock| {
-                block
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, item)| match item {
-                        Item::Text { text, color, .. }
-                            if *color == muted && !text.trim().is_empty() =>
-                        {
-                            Some((k, Arc::clone(text)))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let mut seen: HashMap<Arc<str>, usize> = HashMap::new();
-            for (_, text) in marks(&old[j].1) {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for (_, text) in marks(&old[j].entry.block, muted) {
                 *seen.entry(text).or_default() += 1;
             }
-            let fresh: Box<[usize]> = marks(&new[i].1)
+            let fresh: Box<[usize]> = marks(&new[i].block, muted)
                 .into_iter()
                 .filter(|(_, text)| match seen.get_mut(text) {
                     Some(n) if *n > 0 => {
@@ -305,6 +337,7 @@ impl Before {
         }
         crate::app::preview::markdown::Moves {
             from,
+            matched,
             fading,
             inner,
             leaving,
@@ -421,11 +454,14 @@ pub(crate) fn lay_out(
     key: Key,
     source: usize,
     live: Option<&crate::app::preview::markdown::LiveLeaf>,
-    reuse: Vec<(u64, Arc<LaidBlock>)>,
+    reuse: Vec<BlockEntry>,
     later: Option<Later<'_>>,
     near: Option<Near>,
 ) -> Laid {
-    let reuse: HashMap<u64, Arc<LaidBlock>> = reuse.into_iter().collect();
+    let reuse: HashMap<u64, Arc<LaidBlock>> = reuse
+        .into_iter()
+        .map(|entry| (entry.hash, entry.block))
+        .collect();
     // 光标所在顶层块现在的原文，和叶子块在其中的范围。
     let raw = live_raw(app, parsed, live);
     let sections = parsed.sections();
@@ -458,7 +494,11 @@ pub(crate) fn lay_out(
                 tops.push(y);
                 let empty =
                     LaidBlock::new(0.0, Vec::new(), Vec::new(), "".into(), 0, Box::default());
-                blocks.push((!hash, Arc::new(empty)));
+                blocks.push(BlockEntry {
+                    hash: !hash,
+                    content: parsed.hashes[i],
+                    block: Arc::new(empty),
+                });
                 continue;
             }
             let raw = raw.as_ref().filter(|r| r.block == i);
@@ -468,12 +508,12 @@ pub(crate) fn lay_out(
                 None => hash,
             };
             let kept = later.as_ref().and_then(|later| {
-                let (old, block) = later.old.get(i)?;
-                let keep = *old == hash
+                let entry = later.old.get(i)?;
+                let keep = entry.hash == hash
                     && !later.window.contains(&i)
                     && !reuse.contains_key(&hash)
                     && std::time::Instant::now() >= later.deadline;
-                keep.then(|| Arc::clone(block))
+                keep.then(|| Arc::clone(&entry.block))
             });
             if kept.is_some() {
                 stale.resize(parsed.blocks.len(), false);
@@ -516,9 +556,13 @@ pub(crate) fn lay_out(
             tops.push(y);
             y += laid.height;
             below = Some(margin_bottom);
-            blocks.push((hash, laid));
+            blocks.push(BlockEntry {
+                hash,
+                content: parsed.hashes[i],
+                block: laid,
+            });
         }
-        cx.memo.sweep(blocks.iter().map(|(_, b)| &*b.memo));
+        cx.memo.sweep(blocks.iter().map(|entry| &*entry.block.memo));
         let wanted = std::mem::take(&mut cx.wanted);
         (blocks, tops, starts, chars, y, stale, wanted)
     });
@@ -533,19 +577,7 @@ pub(crate) fn lay_out(
         starts,
         chars,
         lines: parsed.lines.clone(),
-        ranges: {
-            // 解析结果中的范围换算为当前文字中的位置；光标所在的块换成现在的范围。
-            let drift = live.map_or(winc_typeset::Drift::NONE, |live| live.drift);
-            let mut ranges: Vec<_> = (parsed.ranges.iter())
-                .map(|r| drift.moved_start(r.start)..drift.moved(r.end))
-                .collect();
-            if let Some(live) = live
-                && let Some(range) = ranges.get_mut(live.block)
-            {
-                *range = live.range.clone();
-            }
-            ranges
-        },
+        ranges: current_ranges(parsed, live),
         live: live.map(|l| live_key(l, app.preedit_at(Focus::Editor))),
         caret: std::cell::Cell::new(None),
         upstream: std::cell::Cell::new(None),
@@ -558,6 +590,24 @@ pub(crate) fn lay_out(
         near,
         sections,
     }
+}
+
+/// 返回各顶层块在当前文字中的范围：解析结果中的范围按光标所在块的增减换算，该块换成现在的
+/// 范围。
+fn current_ranges(
+    parsed: &winc_preview::markdown::Markdown,
+    live: Option<&crate::app::preview::markdown::LiveLeaf>,
+) -> Vec<std::ops::Range<usize>> {
+    let drift = live.map_or(winc_typeset::Drift::NONE, |live| live.drift);
+    let mut ranges: Vec<_> = (parsed.ranges.iter())
+        .map(|r| drift.moved_start(r.start)..drift.moved(r.end))
+        .collect();
+    if let Some(live) = live
+        && let Some(range) = ranges.get_mut(live.block)
+    {
+        *range = live.range.clone();
+    }
+    ranges
 }
 
 /// 返回基线在 `baseline`、字号 `size` 的一行字在选中、查找时铺底色的范围：上边缘和高度
@@ -587,18 +637,18 @@ impl Laid {
         let hidden = hidden_blocks(&self.sections, folded, caret);
         if let Some(kept) = self.near.take() {
             for i in self.near_blocks(&kept) {
-                let (_, laid) = &self.blocks[i];
+                let laid = &self.blocks[i].block;
                 let keep = hidden[i]
                     || caret == Some(i)
                     || laid.is_shed()
                     || near.holds(i, self.tops[i], laid.height);
                 if !keep {
-                    self.blocks[i].1 = Arc::new(laid.shed());
+                    self.blocks[i].block = Arc::new(laid.shed());
                 }
             }
         }
         let entering: Vec<usize> = (self.near_blocks(&near).into_iter())
-            .filter(|&i| !hidden[i] && self.blocks[i].1.is_shed())
+            .filter(|&i| !hidden[i] && self.blocks[i].block.is_shed())
             .collect();
         if !entering.is_empty() {
             let key = self.key;
@@ -610,7 +660,7 @@ impl Laid {
                         true => parsed.hashes[..i].iter().filter(|&&h| h == hash).count() as u32,
                         false => 0,
                     };
-                    self.blocks[i].1 = Arc::new(lay_block(cx, block, key.width, env, None));
+                    self.blocks[i].block = Arc::new(lay_block(cx, block, key.width, env, None));
                 }
                 std::mem::take(&mut cx.wanted)
             });
@@ -619,7 +669,7 @@ impl Laid {
             }
         }
         // 释放了要画的项的块不再使用排版缓存，缓存只保留其余的块用到的条目。
-        let used = self.blocks.iter().map(|(_, laid)| &*laid.memo);
+        let used = self.blocks.iter().map(|entry| &*entry.block.memo);
         app.preview.markdown.memo.keep_only(used);
         self.near = Some(near);
         self.caret.set(None);
@@ -653,8 +703,17 @@ impl Laid {
         first..self.tops.partition_point(|&t| t < to).max(first)
     }
 
+    /// 查找用的文字是否以没有排版文字段的空行结尾。
+    pub(crate) fn has_trailing_empty_line(&self) -> bool {
+        self.blocks
+            .iter()
+            .rev()
+            .find(|entry| !entry.block.text.is_empty())
+            .is_none_or(|entry| entry.block.text.ends_with('\n'))
+    }
+
     /// 返回已按当前条件排好的块。
-    pub(crate) fn fresh(&self) -> Vec<(u64, Arc<LaidBlock>)> {
+    pub(crate) fn fresh(&self) -> Vec<BlockEntry> {
         let fresh = |i: &usize| !self.stale.get(*i).copied().unwrap_or(false);
         let blocks = (0..self.blocks.len()).filter(fresh);
         blocks.map(|i| self.blocks[i].clone()).collect()
@@ -670,8 +729,9 @@ impl Laid {
         self.blocks[blocks.clone()]
             .iter()
             .zip(blocks)
-            .flat_map(move |((_, block), i)| {
-                block
+            .flat_map(move |(entry, i)| {
+                entry
+                    .block
                     .items
                     .iter()
                     .enumerate()
@@ -679,7 +739,7 @@ impl Laid {
                         Item::Text {
                             x,
                             baseline,
-                            size,
+                            font,
                             text,
                             span: Some(span),
                             ..
@@ -688,7 +748,7 @@ impl Laid {
                             self.starts[i] + span.start,
                             *x - self.shift(i, k).0,
                             *baseline,
-                            *size,
+                            font.size,
                             span,
                             i,
                             &**text,
@@ -701,9 +761,10 @@ impl Laid {
     /// 第 `block` 块第 `item` 项的横向滚动位置（逻辑像素）和所在表格的显示区域（块里的坐标）；
     /// 不在可横向滚动的表格中时为 `(0.0, None)`。
     pub(crate) fn shift(&self, block: usize, item: usize) -> (f32, Option<Rect>) {
-        let Some((_, laid)) = self.blocks.get(block) else {
+        let Some(entry) = self.blocks.get(block) else {
             return (0.0, None);
         };
+        let laid = &entry.block;
         laid.scroller_of(item).map_or((0.0, None), |s| {
             (self.hscroll_of(block, s), Some(laid.scrolls[s].rect))
         })
@@ -714,7 +775,7 @@ impl Laid {
         let max = self
             .blocks
             .get(block)
-            .and_then(|(_, b)| b.scrolls.get(scroller))
+            .and_then(|entry| entry.block.scrolls.get(scroller))
             .map_or(0.0, |s| s.max());
         self.hscroll
             .get(&(block, scroller))
@@ -742,15 +803,15 @@ impl Laid {
         };
         let y = y - self.pad - self.tops[block];
         let Some(s) = self.blocks[block]
-            .1
+            .block
             .scrolls
             .iter()
             .position(|s| (s.rect.y..s.rect.bottom()).contains(&y))
         else {
             return;
         };
-        let rect = self.blocks[block].1.scrolls[s].rect;
-        let max = self.blocks[block].1.scrolls[s].max();
+        let rect = self.blocks[block].block.scrolls[s].rect;
+        let max = self.blocks[block].block.scrolls[s].max();
         // 光标两侧至少留出的距离（逻辑像素），与单元格的内边距相近。
         let margin = (self.key.base * 0.8125).round();
         let now = self.hscroll_of(block, s);
@@ -776,7 +837,7 @@ impl Laid {
     /// 取显示区域。该行没有表格时返回 `None`。
     pub(crate) fn table_span(&self, y: f32) -> Option<(f32, f32)> {
         let i = self.tops.partition_point(|&t| t <= y).checked_sub(1)?;
-        let (_, block) = self.blocks.get(i)?;
+        let block = &self.blocks.get(i)?.block;
         let y = y - self.tops[i];
         (block.items.iter().enumerate()).find_map(|(k, item)| {
             let Item::Table { rect, .. } = item else {
@@ -794,7 +855,7 @@ impl Laid {
     /// 内容坐标 `(x, y)`（相对内容左上角）处可横向滚动的表格：（块序号，表格序号，最大滚动距离）。
     pub(crate) fn scroller_at(&self, x: f32, y: f32) -> Option<(usize, usize, f32)> {
         let i = self.tops.partition_point(|&t| t <= y).checked_sub(1)?;
-        let (_, block) = self.blocks.get(i)?;
+        let block = &self.blocks.get(i)?.block;
         let y = y - self.tops[i];
         block
             .scrolls
@@ -810,7 +871,8 @@ impl Laid {
             .starts
             .partition_point(|&s| s <= from)
             .saturating_sub(1);
-        for (i, (_, block)) in self.blocks.iter().enumerate().skip(first) {
+        for (i, entry) in self.blocks.iter().enumerate().skip(first) {
+            let block = &entry.block;
             let start = self.starts[i];
             if start >= to {
                 break;
@@ -853,6 +915,12 @@ impl Laid {
     /// 预览滚到 `y` 时对应原文的第几行（小数）。
     pub(crate) fn line_of_y(&self, y: f32, total: usize) -> f32 {
         interpolate(&self.sync_points(total), y, true)
+    }
+
+    /// 返回离 [`Laid::caret_point`] 坐标中的点 `(x, y)` 最近的字在原文中的位置（字节偏移）。
+    pub(crate) fn source_near(&self, x: f32, y: f32) -> Option<usize> {
+        let hit = hit_in(self, x, y - self.pad)?;
+        Some(self.ranges.get(hit.block)?.start + hit.source.unwrap_or(0))
     }
 
     /// 原文第 `source` 个字节在预览上的位置（见 [`point_of`]），按上一次的结果缓存。
@@ -972,7 +1040,7 @@ pub(crate) fn table_cell(
 ) -> Option<(usize, Rect)> {
     for block in blocks {
         let y = y - laid.tops[block];
-        for (k, item) in laid.blocks[block].1.items.iter().enumerate() {
+        for (k, item) in laid.blocks[block].block.items.iter().enumerate() {
             let Item::Table {
                 rect, cols, rows, ..
             } = item
@@ -1007,7 +1075,11 @@ pub(crate) fn table_cell(
 pub(crate) fn hit(app: &App, x: f32, y: f32) -> Option<Hit> {
     let laid = app.preview.markdown.layout.as_ref()?;
     let origin = app.preview.markdown.area.y + laid.pad - app.preview.markdown.scroll();
-    let (x, y) = (x - laid.left, y - origin);
+    hit_in(laid, x - laid.left, y - origin)
+}
+
+/// 返回预览内容中 `(x, y)` 处最近的字（`x` 相对 [`Laid::left`]，`y` 相对内容顶部的留白之下）。
+fn hit_in(laid: &Laid, x: f32, y: f32) -> Option<Hit> {
     let mut best: Option<((f32, f32), Hit)> = None;
     // 只看鼠标所在的块和上下各一块。
     let i = laid.tops.partition_point(|&t| t <= y).saturating_sub(1);
@@ -1051,7 +1123,7 @@ pub(crate) fn hit(app: &App, x: f32, y: f32) -> Option<Hit> {
     // 点击图片时光标移到图片的原文处，因为图片中没有可定位的文字。
     for block in blocks {
         let top = laid.tops[block];
-        for (k, item) in laid.blocks[block].1.items.iter().enumerate() {
+        for (k, item) in laid.blocks[block].block.items.iter().enumerate() {
             let off = laid.shift(block, k).0;
             let spot = match item {
                 Item::Image {
@@ -1134,8 +1206,29 @@ pub(crate) fn point_of(laid: &Laid, source: usize) -> Option<Point> {
         .ranges
         .iter()
         .rposition(|r| r.start <= source && source <= r.end)?;
+    let live = laid
+        .live
+        .as_ref()
+        .filter(|key| key.0 == block && key.3 == Some(source));
     let upstream = laid.upstream.get() == Some(source);
     let source = source - laid.ranges[block].start;
+    // 隐藏的单元格前缀没有文字项，光标应停在该格开头，避免落在前一格的末尾。
+    let source = live
+        .and_then(|_| {
+            laid.blocks[block]
+                .block
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Table {
+                        caret_prefix: Some((at, start)),
+                        ..
+                    } if *at == source => Some(*start),
+                    _ => None,
+                })
+        })
+        .unwrap_or(source);
     // 光标应画在上一显示行的末尾：取原文位置在它之前的最后一段，该段正好在此结束时用其末尾。
     if upstream
         && let Some((top, x, baseline, size, span, text)) = laid
@@ -1194,30 +1287,25 @@ pub(crate) fn preedit_point(laid: &Laid, source: usize, k: usize, count: usize) 
 /// 返回原文位置 `source` 处（取法同 [`point_of`]）文字的字体、模拟粗斜体和字号。
 ///
 /// 输入法组字的文字按此样式绘制。
-pub(crate) fn font_at(
-    laid: &Laid,
-    source: usize,
-) -> Option<(winc_render::FontKind, winc_render::Faux, f32)> {
+pub(crate) fn font_at(laid: &Laid, source: usize) -> Option<cpui_render::Font> {
     let block = laid
         .ranges
         .iter()
         .rposition(|r| r.start <= source && source <= r.end)?;
     let source = source - laid.ranges[block].start;
     laid.blocks[block]
-        .1
+        .block
         .items
         .iter()
         .filter_map(|item| match item {
             Item::Text {
                 font,
-                faux,
-                size,
                 span: Some(span),
                 ..
             } => span
                 .source
                 .filter(|&s| s as usize <= source)
-                .map(|s| (s, (*font, *faux, *size))),
+                .map(|s| (s, *font)),
             _ => None,
         })
         .max_by_key(|(s, _)| *s)
@@ -1227,25 +1315,37 @@ pub(crate) fn font_at(
 /// 整份文字里第 `offset` 个字符所在那一行的上边缘（和滚动位置同一个量法）。
 pub(crate) fn offset_top(app: &App, offset: usize) -> Option<f32> {
     let laid = app.preview.markdown.layout.as_ref()?;
+    if offset == laid.chars && laid.has_trailing_empty_line() {
+        return Some(laid.pad + laid.height);
+    }
     let i = laid
         .starts
         .partition_point(|&s| s <= offset)
         .saturating_sub(1);
-    let (_, block) = laid.blocks.get(i)?;
+    let block = &laid.blocks.get(i)?.block;
     // 要画的项已经释放的块按字符在块中的比例估计，滚动到附近后重新排版。
     if block.is_shed() {
         let part = (offset - laid.starts[i]) as f32 / block.chars.max(1) as f32;
         return Some(laid.pad + laid.tops[i] + block.height * part.min(1.0));
     }
-    laid.spans(i..i + 1)
-        .find(|(_, start, _, _, _, span, _, _)| offset < start + span.advances.len())
-        .map(|(top, _, _, baseline, size, ..)| laid.pad + line_box(top + baseline, size).0)
+    let mut boundary = None;
+    for (top, start, _, baseline, size, span, ..) in laid.spans(i..i + 1) {
+        let end = start + span.advances.len();
+        if offset <= end {
+            let y = laid.pad + line_box(top + baseline, size).0;
+            if offset < end {
+                return Some(y);
+            }
+            boundary = Some(y);
+        }
+    }
+    boundary
 }
 
 /// 整份文字（各块的文字连起来），预览里查找用。
 pub(crate) fn full_text(app: &App) -> Option<String> {
     let laid = app.preview.markdown.layout.as_ref()?;
-    Some(laid.blocks.iter().map(|(_, b)| &*b.text).collect())
+    Some(laid.blocks.iter().map(|entry| &*entry.block.text).collect())
 }
 
 /// 复制按钮的「链接」地址前缀，后面接代码：点击时把代码放进剪贴板。
@@ -1255,6 +1355,10 @@ pub(crate) const COPY: &str = "\u{1}copy:";
 
 /// 图的全屏按钮的「链接」地址：点击后全屏查看 `MarkdownPreview::expand` 中的图。
 pub(crate) const EXPAND: &str = "\u{1}expand";
+
+/// 代码块的「在终端中运行」按钮的「链接」地址：点击后把复制按钮所在代码块的代码送到终端执行
+/// （见 `App::run_in_terminal`）。
+pub(crate) const RUN: &str = "\u{1}run";
 
 /// 勾选框链接的地址前缀，其后为 `[ ]` 在原文中的位置（字节偏移）；点击时切换勾选状态。
 pub(crate) const TASK: &str = "\u{1}task:";
@@ -1278,18 +1382,30 @@ pub(crate) fn anchor_box(app: &App, anchor: &str) -> Option<(f32, f32)> {
     let anchor = crate::app::preview::markdown::percent_decode(anchor).to_lowercase();
     // 脚注末尾的 ↩ 跳回正文里第一次引用该脚注的位置，即链到脚注的编号。
     let reference = anchor.strip_prefix("fnref-").map(|n| format!("#fn-{n}"));
-    laid.blocks
-        .iter()
-        .zip(&laid.tops)
-        .find_map(|((_, block), top)| {
-            let (y, h) = match &reference {
-                Some(url) => block.link_box(url),
-                None => block
-                    .anchors
-                    .iter()
-                    .find(|(slug, _)| *slug == anchor)
-                    .map(|(_, y)| (*y, block.height - y)),
-            }?;
-            Some((top + y, h))
-        })
+    laid.blocks.iter().zip(&laid.tops).find_map(|(entry, top)| {
+        let block = &entry.block;
+        let (y, h) = match &reference {
+            Some(url) => block.link_box(url),
+            None => block
+                .anchors
+                .iter()
+                .find(|(slug, _)| *slug == anchor)
+                .map(|(_, y)| (*y, block.height - y)),
+        }?;
+        Some((top + y, h))
+    })
+}
+
+/// `block` 中次要色 `muted` 的非空文字项（标记）：（序号，文字）。
+fn marks(block: &LaidBlock, muted: Color) -> Vec<(usize, &str)> {
+    let mut marks = Vec::new();
+    for (k, item) in block.items.iter().enumerate() {
+        if let Item::Text { text, color, .. } = item
+            && *color == muted
+            && !text.trim().is_empty()
+        {
+            marks.push((k, &**text));
+        }
+    }
+    marks
 }

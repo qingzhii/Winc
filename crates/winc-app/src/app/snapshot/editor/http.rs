@@ -60,10 +60,11 @@ fn the_gutter_button_sends_the_request_and_shows_the_response() {
     let id = app.editor.active().unwrap().id;
     assert_eq!(app.http_mark(id), Some((3, RunMark::Running)));
     assert!(app.http_sending(3));
+    assert_eq!(app.status_text().as_deref(), Some("正在发送请求…"));
 
     // 测试中没有事件循环：反复取结果，直到响应标签页出现。
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while app.http_running() && std::time::Instant::now() < deadline {
+    while app.http_busy() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
         app.poll_http();
     }
@@ -111,27 +112,4 @@ fn clicking_a_sending_request_again_cancels_it() {
     app.poll_http();
     assert_eq!(app.editor.tab_count(), tabs);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：`.http` 文件的着色和行号栏中的发送按钮（第二个请求的按钮处于悬停状态），浅色、深色
-/// 各一张。运行方式：`cargo test -p winc-app shoot_http_requests -- --ignored`，图片写到
-/// `WINC_SNAPSHOT_DIR`（默认是系统临时目录下的 `winc-snapshots`）。
-#[test]
-#[ignore = "截图"]
-fn shoot_http_requests() {
-    let text = "@host = https://api.example.com\n\n### 列出用户\nGET {{host}}/users?page=1\n\
-                Accept: application/json\n\n### 新建用户\nPOST {{host}}/users\n\
-                Content-Type: application/json\n\n\
-                {\n  \"name\": \"winc\",\n  \"admin\": false\n}\n";
-    for (tag, dark) in [("light", false), ("dark", true)] {
-        let dir = sample_folder(&format!("http-shot-{tag}"));
-        let file = dir.join("api.http");
-        std::fs::write(&file, text).unwrap();
-        let mut app = app_with(&file, dark);
-        paint(&mut app);
-        let &(button, _) = app.hits.http_runs.get(1).unwrap();
-        app.on_mouse_move(button.x + button.w / 2.0, button.y + button.h / 2.0);
-        shoot(&mut app, &format!("http-requests-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

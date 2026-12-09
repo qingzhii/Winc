@@ -29,18 +29,4 @@ impl ActionStrip {
         let x = self.first.x + i as f32 * (self.first.w + Self::GAP);
         Rect::new(x, self.first.y, self.first.w, self.first.h)
     }
-
-    /// 最右边一个按钮的右边缘。
-    pub fn right(&self) -> f32 {
-        self.rect(self.count.saturating_sub(1)).right()
-    }
-
-    /// 整体向右移 `dx`（为负时向左）。
-    pub fn moved(self, dx: f32) -> Self {
-        let f = self.first;
-        ActionStrip {
-            first: Rect::new(f.x + dx, f.y, f.w, f.h),
-            ..self
-        }
-    }
 }

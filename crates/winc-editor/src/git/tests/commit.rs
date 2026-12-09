@@ -30,7 +30,7 @@ fn undoing_the_boundary_commit_of_a_shallow_clone_keeps_the_branch() {
     let dir = winc_config::files::canonicalize(&dir).unwrap();
     let (origin, shallow) = (dir.join("origin"), dir.join("shallow"));
     std::fs::create_dir_all(&origin).unwrap();
-    sh(&origin, &["init", "-q", "-b", "main"]);
+    init_repo(&origin);
     let a = origin.join("a.rs");
     for text in ["one\n", "two\n"] {
         std::fs::write(&a, text).unwrap();
@@ -43,7 +43,7 @@ fn undoing_the_boundary_commit_of_a_shallow_clone_keeps_the_branch() {
 
     assert!(git.undo_commit(&shallow, &head.oid).is_err());
     assert_eq!(git.last_commit(&shallow).unwrap().oid, head.oid);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 提交前检查新增的行：仓库配置的 `diff.*.textconv` 不运行。
@@ -54,7 +54,7 @@ fn added_lines_run_no_textconv_program() {
     };
     let dir = crate::test_util::scratch("git-added-textconv");
     let root = winc_config::files::canonicalize(&dir).unwrap();
-    sh(&root, &["init", "-q", "-b", "main"]);
+    init_repo(&root);
     std::fs::write(root.join(".gitattributes"), "*.t diff=x\n").unwrap();
     let file = root.join("a.t");
     std::fs::write(&file, "one\n").unwrap();
@@ -77,7 +77,7 @@ fn added_lines_run_no_textconv_program() {
     if let Ok(added) = added {
         assert_eq!(added, ["two"]);
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 #[test]

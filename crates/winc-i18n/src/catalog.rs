@@ -29,6 +29,7 @@ catalog![
     "config",
     "format",
     "menu",
+    "lsp",
 ];
 
 /// 返回 `locale` 的各文件名及其内容。

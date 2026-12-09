@@ -16,8 +16,10 @@ pub(crate) enum ScrollTarget {
     Popup,
     /// 对话框打开时只滚动交互式变基的列表，下方的内容不滚动。
     Dialog,
-    /// 设置浮层的分组区；`false` 表示浮层打开而位置不在分组区上，不滚动。
-    Settings(bool),
+    /// 设置浮层的正文。
+    Settings,
+    /// 设置浮层的分类列表。
+    SettingsNav,
     /// 终端查找条；`true` 表示位于输入框上，文字过长时横向滚动输入框。
     TerminalFind(bool),
     /// `⌘P` 面板的列表。
@@ -102,7 +104,15 @@ impl App {
             return ScrollTarget::Popup;
         }
         if self.overlays.form_dialog.is_some() {
-            return ScrollTarget::Dialog;
+            return if self.picker_chooses_form_base() {
+                if l.picker.contains(x, y) {
+                    ScrollTarget::Picker
+                } else {
+                    ScrollTarget::Blocked
+                }
+            } else {
+                ScrollTarget::Dialog
+            };
         }
         let x = if self.in_merge_pane(x, y) {
             l.text.x
@@ -110,7 +120,14 @@ impl App {
             x
         };
         if self.settings.open {
-            return ScrollTarget::Settings(self.settings_layout().body.contains(x, y));
+            let layout = self.settings_layout();
+            return if layout.nav_body.contains(x, y) {
+                ScrollTarget::SettingsNav
+            } else if layout.body.contains(x, y) {
+                ScrollTarget::Settings
+            } else {
+                ScrollTarget::Blocked
+            };
         }
         if !self.overlays.picker.open
             && self
@@ -136,7 +153,7 @@ impl App {
             |app: &App| app.commit_parts().list.contains(x, y) || app.in_commit_overflow(x, y);
         // 分栏时按鼠标所在的那一栏的标签栏算。
         let group = (self.terminal_group_at(x, y))
-            .and_then(|at| self.terminal_group_cards_in(l.terminal).get(at).copied())
+            .and_then(|at| self.terminal_group_cards().get(at).copied())
             .unwrap_or(l.terminal);
         let terminal_header = group.y + crate::app::terminal::header_height(group);
         if self.overlays.picker.open && l.picker.contains(x, y) {
@@ -173,7 +190,7 @@ impl App {
         } else if self
             .terminal_tab_list()
             .is_some_and(|list| list.contains(x, y))
-            || (l.terminal.contains(x, y) && y < terminal_header)
+            || (self.terminal_dock_at(x, y).is_some() && y < terminal_header)
         {
             ScrollTarget::TerminalStrip
         } else if self.terminal_contains(x, y) {
@@ -231,9 +248,7 @@ impl App {
         // 竖直滚动同样用于横向排列的标签栏、标签条和输入框。
         let along = if dx.abs() > dy.abs() { dx } else { dy };
         match target {
-            ScrollTarget::Blocked | ScrollTarget::Settings(false) | ScrollTarget::Nothing => {
-                return;
-            }
+            ScrollTarget::Blocked | ScrollTarget::Nothing => return,
             ScrollTarget::Popup => {
                 // 菜单按鼠标位置选择滚动的层级。
                 let mouse = std::mem::replace(&mut self.pointer.mouse, origin);
@@ -241,7 +256,8 @@ impl App {
                 self.pointer.mouse = mouse;
             }
             ScrollTarget::Dialog => self.rebase_wheel(dy),
-            ScrollTarget::Settings(true) => self.settings_scroll_by(dy),
+            ScrollTarget::Settings => self.settings_scroll_by(dy),
+            ScrollTarget::SettingsNav => self.settings_nav_scroll_by(dy),
             ScrollTarget::TerminalFind(on_field) => {
                 if let Some(find) = self.terminal.find.as_mut().filter(|_| on_field) {
                     find.field.wheel_scroll(-along);

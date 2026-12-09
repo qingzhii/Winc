@@ -183,6 +183,7 @@ impl Cx<'_, '_> {
         out.items.push(Item::Link {
             rect: Rect::new(x, y, width, flow.height),
             url: format!("{DETAILS}{id:x}").into(),
+            text: None,
         });
         if !open {
             return flow;

@@ -2,7 +2,17 @@
 
 use super::*;
 
-use crate::app::scroll::set_scroll_line;
+/// 拖选中的差异：所在的区域、差异，能否继续上下滚动，以及横向滚动的位置（见
+/// [`App::diff_drag_autoscrolling`]）。
+pub(in crate::app) struct DragView<'a> {
+    pub area: Rect,
+    pub view: &'a DiffView,
+    /// 还能向上滚动。
+    pub up: bool,
+    /// 还能向下滚动。
+    pub down: bool,
+    pub scroll_x: f32,
+}
 
 impl App {
     /// 处理差异文字上的右键点击，返回差异标签以及是否为右侧；不在文字上时返回 `None`。
@@ -22,7 +32,7 @@ impl App {
         self.ime.preedit.clear();
         if !self.over_diff_editable(x, y) {
             let view = self.editor.documents[index].diff.as_deref()?;
-            let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+            let parts = self.diff_parts(view);
             let side = match self.diff_unified_side_at(y) {
                 Some(side) => side,
                 None if parts.panes[RIGHT].text.contains(x, y) => RIGHT,
@@ -89,7 +99,7 @@ impl App {
         let doc = self.editor.documents.get(index)?;
         let view = doc.diff.as_deref()?;
         let path = view.new.path.clone()?;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         if y < parts.body.y {
             return None;
         }
@@ -144,7 +154,7 @@ impl App {
         let Some(view) = self.editor.documents[index].diff.as_deref() else {
             return false;
         };
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         let editable = view.new.path.is_some();
         self.focus = Focus::Editor;
         // 点击后光标不再停在跳转到的那一段，因此清除当前段标记。
@@ -171,6 +181,13 @@ impl App {
             None => ((!editable && on_right).then_some(RIGHT), on_right),
         };
         let on_gutter = parts.panes[LEFT].gutter.contains(x, y) || right.gutter.contains(x, y);
+        // `⌘` 单击转到定义，其他平台上为 `Ctrl` 单击（同编辑区）：先放光标，再在该处查找。
+        let jump = if cfg!(target_os = "macos") {
+            self.pointer.modifiers.super_key()
+        } else {
+            self.pointer.modifiers.control_key()
+        } && count == 1
+            && !on_gutter;
         if let Some(side) = read_side {
             let unit = if on_gutter {
                 SelectUnit::Line
@@ -190,8 +207,13 @@ impl App {
                     };
                     let range = unit.extend(&view.side(side).text, origin, pos);
                     view.read_selection = Some(ReadSelection { side, range });
-                    self.pointer.drag = crate::app::Drag::DiffSelectRead { side, unit, origin };
+                    if !jump {
+                        self.pointer.drag = crate::app::Drag::DiffSelectRead { side, unit, origin };
+                    }
                 }
+            }
+            if jump {
+                self.navigate_in_diff(false);
             }
             self.reset_blink();
             self.request_redraw();
@@ -251,6 +273,10 @@ impl App {
             view.editing = true;
         }
         self.ime.preedit.clear();
+        if jump && !add {
+            self.navigate_in_diff(false);
+            return true;
+        }
         if drag {
             self.pointer.drag = crate::app::Drag::DiffSelect { unit, origin, add };
         }
@@ -259,20 +285,81 @@ impl App {
         true
     }
 
-    /// 拖选到差异的上下边缘之外时滚动一行；返回限制在显示行范围内的纵坐标。
-    fn diff_drag_scroll(&mut self, y: f32) -> f32 {
-        let editor = self.layout.editor;
-        let view = self.editor.active().and_then(|d| d.diff.as_deref());
-        let top = editor.y + view.map_or(DIFF_HEADER, diff_top);
-        if let Some(doc) = self.editor.active_mut() {
-            if y < top {
-                set_scroll_line(doc, doc.scroll_line - 1.0);
-            } else if y > editor.bottom() {
-                set_scroll_line(doc, doc.scroll_line + 1.0);
-            }
+    /// 拖选到差异的边缘之外时按经过的时间滚动，并把坐标限制在显示范围内。
+    ///
+    /// `sideways` 为 `false` 时只按上下边缘滚动（例如在行号栏上拖选整行）。
+    fn diff_drag_scroll(&mut self, side: usize, x: f32, y: f32, sideways: bool) -> (f32, f32) {
+        let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) else {
+            return (x, y);
+        };
+        let parts = self.diff_parts(view);
+        let pane = parts.panes[side].text;
+        let bars = DiffHScroll::of(
+            &parts,
+            view,
+            self.metrics.cell,
+            self.editor.active_tab_width(),
+        );
+        let track = bars.tracks[side].or(bars.tracks[RIGHT]).unwrap_or(pane);
+        let rect = Rect::new(track.x, parts.body.y, track.w, parts.body.h);
+        if self.scroll_outside_rect(rect, (sideways && bars.max > 0.0).then_some(x), y) {
+            self.clamp_scroll();
         }
-        self.clamp_scroll();
-        y.clamp(top + 1.0, (editor.bottom() - 1.0).max(top + 1.0))
+        let x = if sideways {
+            x.clamp(pane.x, pane.right())
+        } else {
+            x
+        };
+        let y = y.clamp(
+            parts.body.y + 1.0,
+            (parts.body.bottom() - 1.0).max(parts.body.y + 1.0),
+        );
+        (x, y)
+    }
+
+    /// 差异中拖选或列选择时，鼠标停在边缘之外且该方向仍可滚动时返回 `true`。
+    pub(in crate::app) fn diff_drag_autoscrolling(&self) -> bool {
+        let (side, sideways) = match self.pointer.drag {
+            crate::app::Drag::DiffSelect { unit, .. } => (RIGHT, unit != SelectUnit::Line),
+            crate::app::Drag::DiffColumns { .. } => (RIGHT, true),
+            crate::app::Drag::DiffSelectRead { side, unit, .. } => (side, unit != SelectUnit::Line),
+            _ => return false,
+        };
+        let own = self.editor.active().and_then(|doc| {
+            Some(DragView {
+                area: self.layout.editor,
+                view: doc.diff.as_deref()?,
+                up: doc.scroll_line > 0.0,
+                down: doc.scroll_line < self.max_scroll_line(),
+                scroll_x: doc.scroll_x,
+            })
+        });
+        let Some(DragView {
+            area,
+            view,
+            up,
+            down,
+            scroll_x,
+        }) = own.or_else(|| self.combined_drag_diff_view())
+        else {
+            return false;
+        };
+        let parts = diff_parts(area, view, self.metrics.cell, self.diff.split_share);
+        let bars = DiffHScroll::of(
+            &parts,
+            view,
+            self.metrics.cell,
+            self.editor.active_tab_width(),
+        );
+        let track = bars.tracks[side].or(bars.tracks[RIGHT]);
+        let (x, y) = self.pointer.mouse;
+        (y < parts.body.y && up)
+            || (y > parts.body.bottom() && down)
+            || (sideways
+                && bars.max > 0.0
+                && track.is_some_and(|t| {
+                    (x < t.x && scroll_x > 0.0) || (x > t.right() && scroll_x < bars.max)
+                }))
     }
 
     /// 在右侧拖选：按按下时的单位从 `origin` 扩展到鼠标处；`add` 为 `true` 时只修改主选区。
@@ -284,7 +371,7 @@ impl App {
         origin: (usize, usize),
         add: bool,
     ) {
-        let y = self.diff_drag_scroll(y);
+        let (x, y) = self.diff_drag_scroll(RIGHT, x, y, unit != SelectUnit::Line);
         if let Some((source, pos)) = self.diff_pos_at(x, y, false) {
             let doc = &mut self.editor.documents[source];
             let (anchor, head) = unit.extend(doc.text(), origin, pos);
@@ -317,7 +404,7 @@ impl App {
 
     /// 列选择拖动到 (`x`, `y`)：从 `anchor`（行，显示列）到鼠标处，每行一个选区。
     pub(in crate::app) fn drag_diff_columns(&mut self, x: f32, y: f32, anchor: (usize, usize)) {
-        let y = self.diff_drag_scroll(y);
+        let (x, y) = self.diff_drag_scroll(RIGHT, x, y, true);
         let tab_width = self.editor.active_tab_width();
         if let Some(spot) = self.diff_line_cell_at(x, y, false) {
             self.editor.documents[spot.source].select_columns(
@@ -336,7 +423,7 @@ impl App {
     fn diff_read_pos_at(&self, side: usize, x: f32, y: f32) -> Option<usize> {
         let doc = self.editor.active()?;
         let view = doc.diff.as_deref()?;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         let lh = self.fonts.line_height;
         let below = f64::from((y - parts.body.y) / lh);
         let visible = f64::from(parts.body.h / lh);
@@ -354,7 +441,7 @@ impl App {
     /// 开头算起）。
     pub(super) fn diff_cell_at(&self, view: &DiffView, side: usize, row: usize, x: f32) -> usize {
         let scroll_x = self.editor.active().map_or(0.0, |doc| doc.scroll_x);
-        let pane = diff_parts(self.layout.editor, view, self.metrics.cell).panes[side];
+        let pane = self.diff_parts(view).panes[side];
         let cell = ((x - pane.text.x - DIFF_TEXT_PAD + scroll_x) / self.metrics.cell)
             .round()
             .max(0.0) as usize;
@@ -385,7 +472,7 @@ impl App {
         unit: SelectUnit,
         origin: (usize, usize),
     ) {
-        let y = self.diff_drag_scroll(y);
+        let (x, y) = self.diff_drag_scroll(side, x, y, unit != SelectUnit::Line);
         if let Some(pos) = self.diff_read_pos_at(side, x, y)
             && let Some(view) = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut())
         {
@@ -401,7 +488,7 @@ impl App {
         let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) else {
             return false;
         };
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         parts.panes[LEFT].text.contains(x, y) || parts.panes[RIGHT].text.contains(x, y)
     }
 
@@ -411,9 +498,7 @@ impl App {
             return false;
         };
         view.new.path.is_some()
-            && diff_parts(self.layout.editor, view, self.metrics.cell).panes[RIGHT]
-                .text
-                .contains(x, y)
+            && self.diff_parts(view).panes[RIGHT].text.contains(x, y)
             && self.diff_unified_side_at(y) != Some(LEFT)
     }
 
@@ -421,7 +506,7 @@ impl App {
     fn diff_unified_side_at(&self, y: f32) -> Option<usize> {
         let doc = self.editor.active()?;
         let view = doc.diff.as_deref().filter(|v| v.is_unified())?;
-        let body = diff_parts(self.layout.editor, view, self.metrics.cell).body;
+        let body = self.diff_parts(view).body;
         let index = doc.scroll_line.max(0.0) + f64::from((y - body.y) / self.fonts.line_height);
         view.unified_row(index.floor().max(0.0) as usize)
             .map(|(side, _)| side)

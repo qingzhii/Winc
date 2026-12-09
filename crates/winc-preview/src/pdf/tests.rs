@@ -58,18 +58,6 @@ fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
 }
 
 #[test]
-fn pages_report_their_sizes_and_rotation() {
-    let path = write("sizes.pdf", &sample_pdf(&[(612, 792, 0), (612, 792, 90)]));
-    let doc = Document::open(&path).unwrap();
-    let pages = doc.pages();
-    assert_eq!(pages.len(), 2);
-    assert_eq!((pages[0].width, pages[0].height), (612.0, 792.0));
-    // 旋转 90 度的页面按显示方向报告宽高。
-    assert_eq!((pages[1].width, pages[1].height), (792.0, 612.0));
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
 fn a_page_renders_at_the_requested_size_on_white() {
     let path = write("render.pdf", &sample_pdf(&[(200, 200, 0)]));
     let doc = Document::open(&path).unwrap();
@@ -109,23 +97,6 @@ fn broken_files_report_why() {
     assert!(is_pdf(Path::new("报告.PDF")));
     assert!(!is_pdf(Path::new("报告.pdfx")));
     assert!(supported());
-}
-
-/// 内存中的 PDF 与按路径打开的结果相同，可以渲染；内容无效时说明原因。
-#[test]
-fn a_pdf_in_memory_opens_like_the_file() {
-    let bytes = sample_pdf(&[(612, 792, 0), (200, 200, 90)]);
-    let path = write("memory.pdf", &bytes);
-    let read = read(&path).unwrap();
-    assert_eq!(read, bytes);
-    let doc = Document::from_bytes(&read).unwrap();
-    assert_eq!(doc.pages(), Document::open(&path).unwrap().pages());
-    assert!(doc.render(0, 61, 79).is_ok());
-    assert_eq!(
-        Document::from_bytes(b"not a pdf").err().as_deref(),
-        Some(winc_i18n::t!("preview-pdf-invalid"))
-    );
-    let _ = std::fs::remove_file(&path);
 }
 
 /// 管道和超过大小上限的文件不读入，说明原因。

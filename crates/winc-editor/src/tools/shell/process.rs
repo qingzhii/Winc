@@ -58,7 +58,7 @@ impl std::fmt::Display for RunError {
 
 /// 用于取消一次运行的句柄。
 ///
-/// 取消在程序启动之前也有效：程序启动后立即被终止。
+/// 取消在程序启动之前也有效：已经取消时不再启动程序，启动途中取消的立即被终止。
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>);
 
@@ -158,6 +158,11 @@ pub(crate) fn run_watched(
     cancel: &Cancel,
     watch: Option<Watch>,
 ) -> Result<Output, RunError> {
+    // 已经取消时不启动：启动后再终止的，返回时它在 Windows 上的子进程可能还没退出，
+    // 仍占着工作目录中刚写的文件。
+    if cancel.is_cancelled() {
+        return Err(RunError::Cancelled);
+    }
     if let Some(dir) = command.get_current_dir()
         && winc_backend::is_remote(dir)
     {

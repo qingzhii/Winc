@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod no_folder;
 pub(super) mod outline;
 pub(super) mod panel;
 pub(super) mod search_dialog;

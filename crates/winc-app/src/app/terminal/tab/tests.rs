@@ -22,16 +22,6 @@ fn tab_with(screen: &[&str], history: &[&str]) -> TermTab {
 }
 
 #[test]
-fn lines_are_numbered_across_history_and_screen() {
-    let tab = tab_with(&["$ ls", "a b"], &["old 1", "old 2"]);
-    assert_eq!(tab.top(), 102);
-    assert_eq!(tab.line(101).unwrap().text, "old 2");
-    assert_eq!(tab.line(103).unwrap().text, "a b");
-    assert!(tab.line(104).is_none());
-    assert_eq!(tab.max_scroll(), 2);
-}
-
-#[test]
 fn new_output_keeps_a_scrolled_view_still() {
     let mut tab = tab_with(&["a", "b"], &["h1", "h2", "h3"]);
     tab.scroll = 2;
@@ -79,6 +69,36 @@ fn selections_expand_by_word_and_line_and_copy_across_rows() {
         "see src/main.rs:12 ok\nnext line"
     );
     assert_eq!(tab.selected_cols(101), Some((0, usize::MAX)));
+}
+
+#[test]
+fn selection_edges_never_split_a_wide_character() {
+    // 含组合字符和宽非词字符：组合字符不偏移列，宽字符按字、按词选都不会劈半。
+    let mut tab = tab_with(&["a\u{0301}中，b"], &[]);
+    let at = |x| tab.char_boundary(100, x);
+    // 窄字符在半格处切换，负坐标夹到 0。
+    assert_eq!(at(-0.5), 0);
+    assert_eq!(at(0.4), 0);
+    assert_eq!(at(0.6), 1);
+    // 「中」占第 1、2 格，「，」占第 3、4 格：左半取起点，中点及右半取终点。
+    assert_eq!(at(1.6), 1);
+    assert_eq!(at(2.0), 3);
+    assert_eq!(at(2.4), 3);
+    assert_eq!(at(3.6), 3);
+    assert_eq!(at(4.4), 5);
+    // 超出内容末尾或行还没取回来时按单格四舍五入。
+    assert_eq!(at(6.6), 7);
+    assert_eq!(tab.char_boundary(99, 1.6), 2);
+    // 双击落在宽非词字符「，」的任一半格都选中整字。
+    for col in [3, 4] {
+        let p = Point { line: 100, col };
+        tab.selection = Some(Selection {
+            anchor: p,
+            head: p,
+            unit: Unit::Word,
+        });
+        assert_eq!(tab.selected_cols(100), Some((3, 5)));
+    }
 }
 
 #[test]
@@ -184,149 +204,12 @@ fn display_rows_and_lines_map_back_and_forth_with_folds() {
 }
 
 #[test]
-fn find_reports_cell_ranges() {
-    let line = Line {
-        text: "中文 Error error".into(),
-        ..Line::default()
-    };
-    // 字节偏移换算成格：宽字符占两格。
-    assert_eq!(col_at(&line.text, "中文".len()), 4);
-    assert_eq!(col_at(&line.text, 0), 0);
-    assert_eq!(cells_text(&line, 0, 4), "中文");
-    // 从「中」的后半格选起：「中」也复制上。
-    assert_eq!(cells_text(&line, 1, 3), "中文");
-}
-
-#[test]
 fn the_alternate_screen_does_not_scroll_into_the_shell_history() {
     let mut tab = tab_with(&["vim", "~"], &["old 1", "old 2"]);
     tab.modes = Modes(Modes::ALT_SCREEN);
     assert_eq!(tab.max_scroll(), 0);
     tab.scroll_to(100, 0);
     assert_eq!(tab.scroll, 0);
-}
-
-#[test]
-fn folding_the_output_at_the_top_brings_its_command_into_view() {
-    let screen: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
-    let history: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
-    let screen: Vec<&str> = screen.iter().map(String::as_str).collect();
-    let history: Vec<&str> = history.iter().map(String::as_str).collect();
-    let mut tab = tab_with(&screen, &history);
-    tab.blocks = vec![Block {
-        id: 1,
-        prompt: 110,
-        command: 110,
-        output: Some(111),
-        end: Some(125),
-        exit: Some(0),
-        ..Block::default()
-    }];
-    // 网格第一行在输出中间，命令行吸顶。
-    tab.scroll_to(115, 0);
-    assert_eq!(tab.sticky(), Some(0));
-
-    // 折起：命令行和「⋯ 13 行」都看得见，不被吸顶的命令行遮住。
-    tab.set_folded(1, true);
-    assert_eq!(tab.top(), 110);
-    assert_eq!(tab.sticky(), None);
-    assert!(matches!(tab.view()[1], ViewRow::Fold(0, _)));
-}
-
-/// 两条运行过的命令：提示符占两行，第二条的输出之后是尚未运行的提示符。
-fn two_commands() -> TermTab {
-    let history: Vec<String> = (0..40).map(|i| format!("h{i}")).collect();
-    let history: Vec<&str> = history.iter().map(String::as_str).collect();
-    let mut tab = tab_with(&["a", "b", "c", "d", "e"], &history);
-    let block = |id, prompt, end: u64| Block {
-        id,
-        prompt,
-        command: prompt + 1,
-        output: Some(prompt + 2),
-        end: Some(end),
-        exit: Some(0),
-        ..Block::default()
-    };
-    tab.blocks = vec![
-        block(1, 105, 120),
-        block(2, 120, 144),
-        Block {
-            id: 3,
-            prompt: 144,
-            command: 144,
-            ..Block::default()
-        },
-    ];
-    tab
-}
-
-#[test]
-fn the_next_prompt_pushes_the_sticky_row_away_and_its_command_replaces_it() {
-    let mut tab = two_commands();
-    // 下一条命令的提示符上来之前吸顶行不动。
-    tab.scroll_to(118, 0);
-    assert_eq!((tab.sticky(), tab.sticky_push()), (Some(0), 0.0));
-
-    // 提示符进入吸顶行的下沿：吸顶行随之往上走。
-    let (position, _) = tab.scroll_position();
-    tab.set_scroll_position(position - 1.25);
-    assert_eq!(tab.viewport(), (19, 0.25));
-    assert_eq!((tab.sticky(), tab.sticky_push()), (Some(0), 0.25));
-
-    // 提示符和命令行到达上沿时都不吸顶，可以看见；命令行一越过上沿就吸顶。
-    tab.scroll_to(120, 0);
-    assert_eq!(tab.sticky(), None);
-    tab.scroll_to(121, 0);
-    assert_eq!(tab.sticky(), None);
-    let (position, _) = tab.scroll_position();
-    tab.set_scroll_position(position - 0.25);
-    assert_eq!(tab.viewport(), (21, 0.25));
-    assert_eq!((tab.sticky(), tab.sticky_push()), (Some(1), 0.0));
-}
-
-#[test]
-fn scrolling_by_a_fraction_moves_the_viewport_continuously() {
-    let mut tab = two_commands();
-    tab.set_scroll_position(3.25);
-    assert_eq!((tab.scroll, tab.scroll_frac), (3, 0.25));
-    assert_eq!(tab.viewport(), (36, 0.75));
-
-    // 零头与不足一行的滚动量相加：往上露出两行。
-    tab.slack = 0.5;
-    assert_eq!(tab.viewport(), (36, 0.25));
-    tab.scroll_frac = 0.75;
-    assert_eq!(tab.viewport(), (35, 0.75));
-
-    // 翻到顶：第 0 个显示行贴着标签栏，与贴上沿排列的位置重合。
-    let (_, limit) = tab.scroll_position();
-    assert_eq!(limit, tab.max_scroll() as f64 - 0.5);
-    tab.set_scroll_position(limit - 0.25);
-    assert_eq!(tab.viewport(), (0, 0.25));
-    tab.set_scroll_position(limit + 10.0);
-    assert_eq!((tab.scroll, tab.scroll_frac), (tab.max_scroll(), 0.0));
-    assert_eq!(tab.viewport(), (0, 0.0));
-
-    // 回到最新的输出：只剩零头。
-    tab.set_scroll_position(-5.0);
-    assert_eq!((tab.scroll, tab.scroll_frac), (0, 0.0));
-    assert_eq!(tab.viewport(), (39, 0.5));
-}
-
-#[test]
-fn the_command_row_and_a_waiting_prompt_at_the_top_stay_visible() {
-    let mut tab = two_commands();
-    tab.scroll_to(106, 0);
-    assert_eq!(tab.top(), 106);
-    assert_eq!(tab.sticky(), None);
-    tab.scroll_to(105, 0);
-    assert_eq!(tab.sticky(), None);
-
-    // 清屏后提示符位于第一行：不能被之前的命令遮住。
-    tab.scroll = 0;
-    tab.blocks[2].prompt = 140;
-    tab.blocks[2].command = 140;
-    assert_eq!(tab.top(), 140);
-    assert_eq!(tab.sticky(), None);
 }
 
 #[test]

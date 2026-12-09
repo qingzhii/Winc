@@ -2,11 +2,11 @@
 //! 传回来。
 //!
 //! 服务进程以 [`SEARCH`]、[`FILES`] 或 [`DIRS`] 为参数再次运行自身（见 `search`、`files`、
-//! `dirs`，只在 Unix 主机上有）：条件从标准输入读入，结果逐条写到标准输出，本机随到随读。结果
+//! `dirs`）：条件从标准输入读入，结果逐条写到标准输出，本机随到随读。结果
 //! 按需发送，本机读得慢时远端随之放慢；本机放弃读取时远端的进程被结束，不会留下还在遍历的进程。
 //!
 //! 条件和结果是紧凑的二进制：整数是小端的 `u32`、`u64`，字节串前面是 `u32` 的长度；每条结果前面
-//! 是 `u32` 的长度。路径是远端主机上的绝对路径（原始字节）。
+//! 是 `u32` 的长度。路径是远端主机上的绝对路径，按协议中的写法（见 `winc_backend::host_path`）。
 
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -26,7 +26,6 @@ pub const DIRS: &str = "dirs";
 pub type Command = fn(&[u8], &mut (dyn Write + Send)) -> io::Result<()>;
 
 /// 服务进程以自身运行的各条命令：参数和实现。
-#[cfg(unix)]
 pub const COMMANDS: [(&str, Command); 3] = [(SEARCH, search), (FILES, files), (DIRS, dirs)];
 /// 一条结果的长度上限（字节，256 MiB）：读到更长的长度说明数据已损坏，不再读下去。
 ///
@@ -47,6 +46,57 @@ pub enum Mode {
     Files,
 }
 
+/// 本机为远端的根目录登记的排除的条目（见 [`crate::set_exclude`]），随各个条件交给远端的
+/// 服务进程，它遍历之前先登记同样的规则。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exclusion {
+    /// 根目录在远端主机上的路径。
+    pub root: Vec<u8>,
+    /// 规则的写法；用默认规则时为 `None`。
+    pub patterns: Option<Vec<String>>,
+}
+
+impl Exclusion {
+    /// 返回远端路径 `path`（本机的虚拟路径）所在的根目录登记的规则；`path` 不在远端时为默认。
+    pub fn of(path: &std::path::Path) -> Self {
+        let (root, rules) = crate::rules_for(path);
+        let patterns = rules.patterns().map(<[String]>::to_vec);
+        match winc_backend::locate(&root) {
+            Some(at) => Self {
+                root: at.path,
+                patterns,
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn encode(&self, out: &mut Encoder) {
+        let patterns = self.patterns.as_deref();
+        out.bytes(&self.root)
+            .flag(patterns.is_some())
+            .texts(patterns.unwrap_or_default());
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> io::Result<Self> {
+        let root = input.bytes()?.to_vec();
+        let given = input.flag()?;
+        let patterns = input.texts()?;
+        Ok(Self {
+            root,
+            patterns: given.then_some(patterns),
+        })
+    }
+
+    /// 在服务进程中登记规则。
+    fn apply(&self) -> io::Result<()> {
+        if let Some(patterns) = &self.patterns {
+            let root = winc_backend::host_path::native(&self.root)?;
+            crate::set_exclude(&root, Some(patterns));
+        }
+        Ok(())
+    }
+}
+
 /// 一次远端搜索的条件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -65,6 +115,8 @@ pub struct Request {
     /// 本机有未保存修改的文件：远端不读它们，遍历到时报告 [`Record::Skipped`]，由本机搜索内存中
     /// 的内容。
     pub skip: Vec<Vec<u8>>,
+    /// 排除的条目。
+    pub exclude: Exclusion,
 }
 
 /// 远端写回的一条结果。
@@ -111,6 +163,7 @@ impl Request {
             Mode::Files => out.u8(2),
         };
         out.bytes(&self.root).list(&self.paths).list(&self.skip);
+        self.exclude.encode(&mut out);
         out.0
     }
 
@@ -149,6 +202,7 @@ impl Request {
             root: input.bytes()?.to_vec(),
             paths: input.list()?,
             skip: input.list()?,
+            exclude: Exclusion::decode(&mut input)?,
         };
         input.finish()?;
         Ok(request)
@@ -263,9 +317,10 @@ pub fn read_record(input: &mut impl Read) -> io::Result<Option<Record>> {
 /// # Errors
 ///
 /// 条件不合格式时返回 [`io::ErrorKind::InvalidData`]，其余同 [`serve`]。
-#[cfg(unix)]
 pub fn search(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
-    serve(&Request::decode(input)?, output)
+    let request = Request::decode(input)?;
+    request.exclude.apply()?;
+    serve(&request, output)
 }
 
 /// 列出文件的条件：根目录下变化了的各个路径，见 [`crate::probe`]。
@@ -277,6 +332,8 @@ pub struct Listing {
     pub paths: Vec<String>,
     /// 收录的层数；为 `None` 时不限。
     pub layers: Option<usize>,
+    /// 排除的条目。
+    pub exclude: Exclusion,
 }
 
 impl Listing {
@@ -287,6 +344,7 @@ impl Listing {
             .flag(self.layers.is_some())
             .u64(self.layers.unwrap_or(0) as u64)
             .texts(&self.paths);
+        self.exclude.encode(&mut out);
         out.0
     }
 
@@ -301,11 +359,13 @@ impl Listing {
         let limited = input.flag()?;
         let layers = input.usize()?;
         let paths = input.texts()?;
+        let exclude = Exclusion::decode(&mut input)?;
         input.finish()?;
         Ok(Self {
             root,
             paths,
             layers: limited.then_some(layers),
+            exclude,
         })
     }
 }
@@ -316,16 +376,14 @@ impl Listing {
 /// # Errors
 ///
 /// 条件不合格式时返回 [`io::ErrorKind::InvalidData`]；写入失败时返回对应的 `io::Error`。
-#[cfg(unix)]
 pub fn files(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
     use std::sync::atomic::AtomicBool;
 
     let listing = Listing::decode(input)?;
-    let root = std::path::Path::new(OsStr::from_bytes(&listing.root));
+    listing.exclude.apply()?;
+    let root = winc_backend::host_path::native(&listing.root)?;
     let found = crate::walk::probe(
-        root,
+        &root,
         &listing.paths,
         listing.layers,
         &AtomicBool::new(false),
@@ -378,12 +436,9 @@ pub fn read_probe(input: &mut impl Read) -> io::Result<Option<Probe>> {
 /// # Errors
 ///
 /// 查询或「包含」「排除」有误（本机发出之前已经检查过）、写入失败时返回对应的 `io::Error`。
-#[cfg(unix)]
 pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
     use std::collections::HashMap;
-    use std::ffi::OsStr;
     use std::ops::ControlFlow;
-    use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
 
@@ -391,8 +446,14 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
     use crate::matcher::Matcher;
     use crate::query::Filter;
 
-    let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
-    let paths = || request.paths.iter().map(|p| path(p)).collect();
+    let path = |bytes: &[u8]| winc_backend::host_path::native(bytes);
+    let paths = || {
+        request
+            .paths
+            .iter()
+            .map(|p| path(p))
+            .collect::<io::Result<_>>()
+    };
     if let Some(region) = &request.region {
         crate::text::set_region(region);
     }
@@ -401,16 +462,16 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let scope = match request.mode {
         Mode::Tree { ignored } => Scope::Tree {
-            dirs: paths(),
-            filter: Filter::new(&path(&request.root), &query.include, &query.exclude)
+            dirs: paths()?,
+            filter: Filter::new(&path(&request.root)?, &query.include, &query.exclude)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
             ignored,
         },
-        Mode::Dependencies => Scope::Dependencies(paths()),
-        Mode::Files => Scope::Files(paths()),
+        Mode::Dependencies => Scope::Dependencies(paths()?),
+        Mode::Files => Scope::Files(paths()?),
     };
     let skip: HashMap<PathBuf, usize> = (request.skip.iter().enumerate())
-        .map(|(index, p)| (path(p), index))
+        .filter_map(|(index, p)| Some((path(p).ok()?, index)))
         .collect();
 
     let output = Mutex::new(io::BufWriter::new(output));
@@ -441,7 +502,7 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
             let flow = budget.take(&mut matches);
             if !matches.is_empty() {
                 let record = Record::File {
-                    path: file.as_os_str().as_bytes().to_vec(),
+                    path: winc_backend::host_path::wire(file),
                     matches,
                     lossy,
                 };
@@ -471,6 +532,8 @@ pub struct Descent {
     pub dirs: usize,
     /// 最多看的目录项数。
     pub entries: usize,
+    /// 排除的条目。
+    pub exclude: Exclusion,
 }
 
 impl Descent {
@@ -480,6 +543,7 @@ impl Descent {
         out.bytes(&self.path)
             .u64(self.dirs as u64)
             .u64(self.entries as u64);
+        self.exclude.encode(&mut out);
         out.0
     }
 
@@ -494,6 +558,7 @@ impl Descent {
             path: input.bytes()?.to_vec(),
             dirs: input.usize()?,
             entries: input.usize()?,
+            exclude: Exclusion::decode(&mut input)?,
         };
         input.finish()?;
         Ok(descent)
@@ -506,16 +571,13 @@ impl Descent {
 /// # Errors
 ///
 /// 条件不合格式时返回 [`io::ErrorKind::InvalidData`]；写入失败时返回对应的 `io::Error`。
-#[cfg(unix)]
 pub fn dirs(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
     let descent = Descent::decode(input)?;
-    let path = std::path::Path::new(OsStr::from_bytes(&descent.path));
-    let (found, limited) = crate::walk::descend(path, descent.dirs, descent.entries);
+    descent.exclude.apply()?;
+    let path = winc_backend::host_path::native(&descent.path)?;
+    let (found, limited) = crate::walk::descend(&path, descent.dirs, descent.entries);
     let found: Vec<Vec<u8>> = (found.iter())
-        .map(|dir| dir.as_os_str().as_bytes().to_vec())
+        .map(|dir| winc_backend::host_path::wire(dir))
         .collect();
     let mut out = Encoder::default();
     out.flag(limited).list(&found);

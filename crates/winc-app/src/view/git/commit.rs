@@ -3,15 +3,16 @@
 //! 范围的「提交 ⌄」拆分按钮）；没有更改时空状态下面是下一步，底部是还没推送的上一次提交。
 //!
 //! 每个文件占一行：勾选框、文件图标、文件名（平铺时其后以淡色显示所在目录）、右端着色的
-//! 状态字母；悬停时状态字母替换为「打开文件」「回滚」两个按钮。改动行不显示行数。
+//! 状态字母及其左侧的文本增删行数（`+N −M`）；悬停时增删行数替换为操作按钮。分组标题行常态
+//! 下在文件数徽标左侧汇总该组的 `+A −D`，悬停时替换为整组操作按钮。
 //! 坐标均为逻辑像素。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 
-use winc_editor::git::{Change, Head, Operation, Status};
+use winc_editor::git::{Change, Entry, Head, Operation, Status};
 use winc_i18n::t;
 
 use crate::app::animation::stage;
@@ -49,7 +50,6 @@ pub(in crate::view) use overflow::commit_overflow;
 pub(in crate::view) use overflow::draw_commit_overflow;
 pub(in crate::view) use overflow::draw_commit_overflow_closing;
 pub(in crate::view::git) use overflow::shown_width;
-use overflow::*;
 use row::*;
 use stash::*;
 use worktrees::*;
@@ -68,11 +68,8 @@ const AMEND_CHECK: f32 = 7.0;
 const AMEND_TEXT: f32 = 21.0;
 /// 「修改上次提交」文字右边可点击的宽度（逻辑像素）。
 const AMEND_END: f32 = 6.0;
-/// 没有更改时空状态和下面「推送」「拉取」按钮之间的距离（逻辑像素）：比说明的两行之间宽，
-/// 看得出按钮不是说明的一部分。
-const NEXT_GAP: f32 = 14.0;
-/// 「推送」「拉取」按钮文字两侧的留白（逻辑像素），和三栏合并底部操作栏的按钮一样。
-const NEXT_PAD: f32 = 12.0;
+/// 数量徽标的高度（逻辑像素）：各处的徽标一样高，在所在行中上下居中。
+const COUNT_PILL: f32 = 14.0;
 
 /// 绘制提交视图，返回提交信息里光标的矩形（窗口坐标，逻辑像素），供输入法定位候选框。
 pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Option<Rect> {
@@ -93,10 +90,10 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     let size = app.fonts.ui_small;
     let text = commit_button_text(app);
     app.set_commit_labels(CommitLabels {
-        amend: AMEND_TEXT + frame.measure(FontKind::Ui, size, &amend_text(app)) + AMEND_END,
-        button: frame.measure(FontKind::Ui, size, &text),
-        undo: frame.measure(FontKind::Ui, size, t!("git-commit-undo")),
-        push: frame.measure(FontKind::Ui, size, t!("git-commit-push-button")),
+        amend: AMEND_TEXT + frame.measure(Font::ui(size), &amend_text(app)) + AMEND_END,
+        button: frame.measure(Font::ui(size), &text),
+        undo: frame.measure(Font::ui(size), t!("git-commit-undo")),
+        push: frame.measure(Font::ui(size), t!("git-commit-push-button")),
     });
     let parts = app.commit_parts();
     // 改动变少（提交、外部的 `git` 操作）或列表变高后，滚动位置可能超出内容，所有行都画不出来。
@@ -201,7 +198,7 @@ fn draw_empty(
     parts: &CommitParts,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let list = parts.list;
     let (label, detail, upstream) = next_step(app);
     let bottom = draw_empty_state(
@@ -217,7 +214,7 @@ fn draw_empty(
         let row = Rect::new(list.x, bottom, list.w, 22.0);
         // 两边和上面的说明一样各留 16，放不下时从中间截短，两端的远程名和分支名都留着。
         let shown = fit(frame, upstream, size, (list.w - 32.0).max(0.0), true);
-        let w = frame.measure(FontKind::Ui, size, &shown);
+        let w = frame.measure(Font::ui(size), &shown);
         let x = list.x + ((list.w - w) / 2.0).max(16.0);
         ui_text_small(frame, app, x, row, &shown, p.text_dim, list);
         bottom = row.bottom();
@@ -225,16 +222,9 @@ fn draw_empty(
     let Some(label) = label else {
         return;
     };
-    let w = (frame.measure(FontKind::Ui, app.fonts.ui, &label) + 2.0 * NEXT_PAD).min(list.w);
-    let rect = Rect::new(
-        (list.x + (list.w - w) / 2.0).round(),
-        bottom + NEXT_GAP,
-        w,
-        SETTINGS_CONTROL_H,
-    );
-    if rect.bottom() > list.bottom() {
+    let Some(rect) = empty_action_rect(app, frame, list, bottom, &label) else {
         return;
-    }
+    };
     let enabled = app.git.branch.running.is_none();
     let hovered = app.pointer.hover == Hover::Commit(CommitTarget::NextStep);
     draw_action_button(
@@ -277,12 +267,9 @@ fn draw_no_repository(
     ];
     let enabled = app.git.branch.running.is_none();
     for (target, label, role) in buttons {
-        let w = (frame.measure(FontKind::Ui, app.fonts.ui, label) + 2.0 * NEXT_PAD).min(list.w);
-        let x = (list.x + (list.w - w) / 2.0).round();
-        let rect = Rect::new(x, top + NEXT_GAP, w, SETTINGS_CONTROL_H);
-        if rect.bottom() > list.bottom() {
+        let Some(rect) = empty_action_rect(app, frame, list, top, label) else {
             return;
-        }
+        };
         let hovered = app.pointer.hover == Hover::Commit(target);
         draw_action_button(app, frame, rect, label, role, enabled, hovered);
         if enabled {
@@ -326,7 +313,7 @@ fn next_step(app: &App) -> (Option<String>, Option<String>, Option<&str>) {
 ///
 /// 出错时用警告色，前面一个警告图标，放不下时折成几行。
 fn draw_note(app: &App, frame: &mut Frame<'_>, parts: &CommitParts, text: &str, warn: bool) {
-    let p = app.palette;
+    let p = &*app.palette;
     let list = parts.list;
     let x = list.x + 16.0;
     let room = (list.right() - 16.0 - x - if warn { 18.0 } else { 0.0 }).max(40.0);
@@ -335,7 +322,7 @@ fn draw_note(app: &App, frame: &mut Frame<'_>, parts: &CommitParts, text: &str, 
     let mut lines = vec![String::new()];
     let mut width = 0.0;
     for c in text.chars() {
-        let w = frame.measure(FontKind::Ui, app.fonts.ui_small, c.encode_utf8(&mut [0; 4]));
+        let w = frame.measure(Font::ui(app.fonts.ui_small), c.encode_utf8(&mut [0; 4]));
         if width + w > room && !lines.last().is_some_and(String::is_empty) {
             lines.push(String::new());
             width = 0.0;
@@ -513,11 +500,23 @@ fn draw_shift(
         ..old
     };
     let t = shift.clock.progress();
+    let split: HashSet<&Path> = if app.git.commit.staging() {
+        shift
+            .status
+            .entries
+            .iter()
+            .chain(&status.entries)
+            .filter(|e| CommitGroup::Staged.holds(e, true) && CommitGroup::Changes.holds(e, true))
+            .map(|e| e.path.as_path())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let after: HashMap<RowId<'_>, usize> = (0..rows.len())
-        .map(|j| (row_id(status, &rows[j]), j))
+        .map(|j| (row_id(status, &rows, j, &split), j))
         .collect();
     let before: HashMap<RowId<'_>, usize> = (0..shift.rows.len())
-        .map(|i| (row_id(&shift.status, &shift.rows[i]), i))
+        .map(|i| (row_id(&shift.status, &shift.rows, i, &split), i))
         .collect();
 
     // 两个列表为空时空状态一个淡出、一个淡入，另一边的行同时出现或离开。
@@ -536,7 +535,7 @@ fn draw_shift(
     let mut next_old = 0;
     let mut leave_until = |slots: &mut Vec<(Slot, f32)>, until: usize| {
         while next_old < until.min(shift.rows.len()) {
-            let id = row_id(&shift.status, &shift.rows[next_old]);
+            let id = row_id(&shift.status, &shift.rows, next_old, &split);
             if !after.contains_key(&id) {
                 slots.push((Slot::Old(next_old), 1.0 - t));
             }
@@ -544,7 +543,7 @@ fn draw_shift(
         }
     };
     for j in 0..rows.len() {
-        match before.get(&row_id(status, &rows[j])) {
+        match before.get(&row_id(status, &rows, j, &split)) {
             Some(&i) => {
                 leave_until(&mut slots, i);
                 slots.push((Slot::New(j), 1.0));
@@ -580,26 +579,31 @@ enum Slot {
     New(usize),
 }
 
-/// 改动列表里一行是谁，刷新前后用它对上同一行：组、目录（连同所在的组）、文件。文件换了组
-/// （暂存以后）还算同一行，从原来的位置移过去。
+/// 刷新前后用来匹配改动行。部分暂存的文件按组区分，其余文件可以从一组移到另一组。
 #[derive(PartialEq, Eq, Hash)]
 enum RowId<'a> {
     Group(CommitGroup),
     Dir(CommitGroup, &'a Path),
-    File(&'a Path),
+    File(&'a Path, Option<CommitGroup>),
 }
 
 /// 状态 `status` 下第 `row` 行的 [`RowId`]。
-fn row_id<'a>(status: &'a Status, row: &'a CommitRow) -> RowId<'a> {
-    match row {
+fn row_id<'a>(
+    status: &'a Status,
+    rows: &'a CommitRows,
+    row: usize,
+    split: &HashSet<&Path>,
+) -> RowId<'a> {
+    match &rows[row] {
         CommitRow::Group(group) => RowId::Group(*group),
         CommitRow::Dir { group, dir, .. } => RowId::Dir(*group, dir),
-        CommitRow::File { index, .. } => RowId::File(
-            status
-                .entries
-                .get(*index)
-                .map_or(Path::new(""), |e| &e.path),
-        ),
+        CommitRow::File { index, .. } => {
+            let path = status.entries[*index].path.as_path();
+            RowId::File(
+                path,
+                split.contains(path).then(|| rows.group_of(row)).flatten(),
+            )
+        }
     }
 }
 
@@ -614,7 +618,7 @@ fn draw_sticky(
     cx: &ListContext<'_>,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let list = cx.list;
     let sticky = app.commit_sticky(cx.rows);
     let mut pinned = Vec::new();
@@ -628,20 +632,22 @@ fn draw_sticky(
         .intersect(list);
         let mut row_hits = Vec::new();
         frame.within(slot, |frame| {
-            frame.rect_clipped(s.rect, p.sidebar_bg, 0.0, list);
+            frame.surface_clipped(s.rect, 0.0, p.sidebar_bg, list);
             // 多仓库时固定的行也在当前仓库一节里：遮住卡片以后补上卡片的底色。
             if app.commit_base_level() > 0 {
                 let band = Rect::new(list.x + 8.0, s.rect.y, list.w - 16.0, COMMIT_ROW);
-                frame.rect_clipped(band, others::current_fill(app), 0.0, list);
+                frame.rect_clipped(band, 0.0, others::current_fill(app), list);
             }
-            if app.pointer.hover == Hover::Commit(CommitTarget::Sticky(s.row, s.level)) {
+            if matches!(cx.rows[s.row], CommitRow::Group(_))
+                && app.pointer.hover == Hover::Commit(CommitTarget::Sticky(s.row, s.level))
+            {
                 let band = Rect::new(
                     list.x + 8.0,
                     s.rect.y + 1.0,
                     list.w - 16.0,
                     COMMIT_ROW - 2.0,
                 );
-                frame.rect_clipped(band, p.hover, RADIUS_ROW, list);
+                frame.rect_clipped(band, RADIUS_ROW, p.hover, list);
             }
             draw_row(app, frame, cx, s.row, s.rect.y, &mut row_hits);
         });
@@ -660,7 +666,7 @@ fn draw_sticky(
     }
     if let Some(bottom) = sticky.iter().map(|s| s.rect.bottom()).reduce(f32::max) {
         let line = Rect::new(list.x, bottom - 1.0, list.w, 1.0);
-        frame.rect_clipped(line, p.separator, 0.0, list);
+        frame.rect_clipped(line, 0.0, p.separator, list);
         // 固定的各行下面被遮住的行点不到。
         let covered = Rect::new(list.x, list.y, list.w, bottom - list.y);
         hits.retain(|(rect, _)| !covered.contains(rect.x + 1.0, rect.y + rect.h / 2.0));
@@ -692,7 +698,7 @@ pub(in crate::view) fn draw_count_pill(
     count: &str,
     clip: Rect,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     // 数字右边和悬停按钮的右边缘对齐（`draw_count_pill_in` 留 4）。没有底色：行右端还有状态
     // 字母和悬停按钮，数字只用淡色。
     let row = Rect::new(row.x, row.y, row.w + 4.0 - END_PAD, row.h);
@@ -710,9 +716,13 @@ pub(in crate::view) fn draw_count_pill_in(
     clip: Rect,
 ) {
     let size = app.fonts.ui_small;
-    let w = frame.measure(FontKind::Ui, size, count) + 12.0;
-    let pill = Rect::new(row.right() - 4.0 - w, row.y + 5.0, w, row.h - 10.0);
-    frame.rect_clipped(pill, fill, pill.h / 2.0, clip);
+    let w = frame.measure(Font::ui(size), count) + 12.0;
+    // 只对行内的偏移取整：行高为奇数时（如分支选择器中让出分隔线的分组标题行）不落在半个
+    // 像素上，滚动时也与行一起移动。
+    let h = COUNT_PILL.min(row.h);
+    let top = row.y + ((row.h - h) / 2.0).round();
+    let pill = Rect::new(row.right() - 4.0 - w, top, w, h);
+    frame.rect_clipped(pill, pill.h / 2.0, fill, clip);
     caps_label(frame, app, size, (pill.x + 6.0, pill), count, ink, clip);
 }
 
@@ -744,6 +754,117 @@ const END_CENTER: f32 = 12.0;
 /// 行右端靠右排的东西（数量徽标、储藏的时间）离行底色右边的距离（逻辑像素）：和悬停按钮的右边缘
 /// 对齐。
 const END_PAD: f32 = END_CENTER - ACTION / 2.0;
+
+/// `+N −M` 增删两段之间的空隙（逻辑像素）。
+const STAT_PAIR_GAP: f32 = 4.0;
+/// 行尾 `+N −M` 左侧与文件名、组标题之间的空隙（逻辑像素）。
+const STAT_NAME_GAP: f32 = 8.0;
+/// 为文件名或组标题保留的最小宽度（逻辑像素）：剩余空间不足时隐藏 `+N −M`。
+const STAT_NAME_MIN: f32 = 60.0;
+/// `+N −M` 的颜色浓度：增删的颜色调淡后仍能一眼分辨，又不压过文件名和状态字母。
+const STAT_INK: f32 = 0.6;
+
+/// 返回文件 `entry` 在当前视图模式与分组下应显示的文本增删行数。
+///
+/// 暂存区视图下「暂存的更改」取暂存区相对 `HEAD`、「更改」取工作区相对暂存区；勾选式视图取
+/// 工作区相对 `HEAD` 的净变更。未跟踪文件的每一行都记为新增；冲突、二进制与无文本行变更返回
+/// `None`。
+pub(super) fn file_line_stats(
+    status: &Status,
+    entry: &Entry,
+    staging: bool,
+    staged_group: bool,
+) -> Option<(usize, usize)> {
+    match (staging, staged_group) {
+        (true, true) => status.line_counts.staged_of(entry),
+        (true, false) => status.line_counts.unstaged_of(entry),
+        (false, _) => status.line_counts.whole_of(entry),
+    }
+}
+
+/// 汇总一组文件的文本增删行数；全部无文本行变更时返回 `None`。
+pub(super) fn group_line_stats<'a>(
+    status: &Status,
+    entries: impl IntoIterator<Item = &'a Entry>,
+    staging: bool,
+    staged_group: bool,
+) -> Option<(usize, usize)> {
+    let (mut added, mut removed) = (0usize, 0usize);
+    for entry in entries {
+        if let Some((a, r)) = file_line_stats(status, entry, staging, staged_group) {
+            added += a;
+            removed += r;
+        }
+    }
+    (added > 0 || removed > 0).then_some((added, removed))
+}
+
+/// 返回行尾 `+N −M` 的右边缘横坐标（逻辑像素），与 [`actions_home`] 中悬停按钮的右边缘对齐。
+pub(super) fn stat_right(band: Rect, tail: f32) -> f32 {
+    end_slot(band).x.min(band.right() - END_PAD - tail) - ActionStrip::GAP
+}
+
+/// 行尾 `+N −M` 的排版结果，供名称截断与绘制共用。为 0 的一边不写。
+pub(super) struct LineStatLayout {
+    /// 各段：（文字，左边缘，是否为删除）。
+    parts: Vec<(String, f32, bool)>,
+    /// 第一段的左边缘。
+    left: f32,
+}
+
+impl LineStatLayout {
+    /// 计算 `stats` 靠 `right` 右对齐时的位置；关闭了 `git.lineCounts`、没有文本变更，或留给
+    /// `text_x` 起的名称的宽度不足 `min_room` 时返回 `None`。
+    pub(super) fn place(
+        app: &App,
+        frame: &mut Frame<'_>,
+        stats: Option<(usize, usize)>,
+        (text_x, min_room, right): (f32, f32, f32),
+    ) -> Option<Self> {
+        let (added, removed) = stats.filter(|_| app.git_line_counts_shown())?;
+        let font = Font::ui(app.fonts.ui_small);
+        let mut parts = Vec::new();
+        let mut x = right;
+        for (sign, count, deleted) in [("−", removed, true), ("+", added, false)] {
+            if count == 0 {
+                continue;
+            }
+            let text = format!("{sign}{count}");
+            if !parts.is_empty() {
+                x -= STAT_PAIR_GAP;
+            }
+            x -= frame.measure(font, &text);
+            parts.push((text, x, deleted));
+        }
+        if parts.is_empty() || x - STAT_NAME_GAP - text_x < min_room {
+            return None;
+        }
+        parts.reverse();
+        Some(Self { parts, left: x })
+    }
+
+    /// 左侧名称允许绘制到的最右横坐标（逻辑像素）。
+    pub(super) fn text_end(&self) -> f32 {
+        self.left - STAT_NAME_GAP
+    }
+
+    /// 在行 `band` 中绘制 `+N −M`；`opacity` 用于名称收回时的淡入。
+    pub(super) fn draw(
+        &self,
+        app: &App,
+        frame: &mut Frame<'_>,
+        band: Rect,
+        opacity: f32,
+        clip: Rect,
+    ) {
+        let p = &*app.palette;
+        for (text, x, deleted) in &self.parts {
+            let ink = if *deleted { p.git_deleted } else { p.git_added };
+            let ink = ink.alpha(ink.a * STAT_INK * opacity);
+            ui_text_small(frame, app, *x, band, text, ink, clip);
+        }
+    }
+}
 
 /// 改动列表里一行的各列（逻辑像素）：箭头的中心离底色左边 `ARROW`，每深一层往右缩进
 /// `INDENT`（与文件视图的树共用 `theme::TREE_INDENT`，16），图标和名字之间隔 `LABEL_GAP`。
@@ -798,7 +919,7 @@ fn draw_card(
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) -> Option<Rect> {
     let card = parts.card?;
-    let p = app.palette;
+    let p = &*app.palette;
     let panel = app.layout.sidebar;
     let focused = app.focus == Focus::CommitMessage;
     field_box(app, frame, card, p.sidebar_bg, focused, false);
@@ -876,11 +997,11 @@ fn draw_card(
     } else {
         (p.accent.alpha(0.12), p.accent.alpha(0.6), p.hover)
     };
-    frame.rounded(whole, fill, RADIUS_ROW);
+    frame.rounded(whole, RADIUS_ROW, fill);
     let open = app.overlays.menu_button == Some(crate::app::MenuButton::CommitButton);
     let hover = |target: CommitTarget| !busy && app.pointer.hover == Hover::Commit(target);
     if hover(CommitTarget::Commit) && ready {
-        frame.rect_clipped(main, shade, RADIUS_ROW, whole);
+        frame.rect_clipped(main, RADIUS_ROW, shade, whole);
     }
     hits.push((main, CommitTarget::Commit));
     let menu_lit = hover(CommitTarget::CommitMenu) || open;
@@ -898,16 +1019,16 @@ fn draw_card(
         icons::chevron(frame, center(menu), 6.0, Direction::Down, arrow, menu);
     } else {
         if menu_lit {
-            frame.rect_clipped(menu, shade, RADIUS_ROW, whole);
+            frame.rect_clipped(menu, RADIUS_ROW, shade, whole);
         }
         let divider = Rect::new(menu.x, menu.y + 6.0, 1.0, menu.h - 12.0);
-        frame.rect_clipped(divider, ink.alpha(ink.a * 0.3), 0.0, whole);
+        frame.rect_clipped(divider, 0.0, ink.alpha(ink.a * 0.3), whole);
         icons::chevron(frame, center(menu), 6.0, Direction::Down, ink, whole);
     }
     hits.push((menu, CommitTarget::CommitMenu));
     let size = app.fonts.ui_small;
     let text = commit_button_text(app);
-    let text_w = frame.measure(FontKind::Ui, size, &text);
+    let text_w = frame.measure(Font::ui(size), &text);
     let x = (main.x + (main.w - text_w) / 2.0).round();
     let clip = panel.intersect(main);
     ui_text_small(frame, app, x, main, &text, ink, clip);
@@ -926,7 +1047,7 @@ fn draw_card(
             Some(_) => menu.right() - 4.0,
             None => parts.generate.unwrap_or(menu).x - 8.0,
         };
-        let hint_w = frame.measure(FontKind::Ui, size, &hint);
+        let hint_w = frame.measure(Font::ui(size), &hint);
         if right - left >= hint_w {
             let room = Rect::new(left, row.y, right - left, row.h);
             let clip = panel.intersect(card).intersect(room);
@@ -940,13 +1061,13 @@ fn draw_card(
 /// 画与提交按钮并排的「提交并推送…」：次要按钮，淡底色、正文色的字；`ready` 为假（这时无法
 /// 提交）时字变淡，悬停不变色。
 fn draw_push_button(app: &App, frame: &mut Frame<'_>, rect: Rect, ready: bool, clip: Rect) {
-    let p = app.palette;
-    frame.rect_clipped(rect, p.hover, RADIUS_ROW, clip);
+    let p = &*app.palette;
+    frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
     if ready && app.pointer.hover == Hover::Commit(CommitTarget::CommitPush) {
-        frame.rect_clipped(rect, p.hover, RADIUS_ROW, clip);
+        frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
     }
     let text = t!("git-commit-push-button");
-    let width = frame.measure(FontKind::Ui, app.fonts.ui_small, text);
+    let width = frame.measure(Font::ui(app.fonts.ui_small), text);
     let x = (rect.x + (rect.w - width) / 2.0).round();
     let ink = if ready { p.text } else { p.text_dim };
     ui_text_small(frame, app, x, rect, text, ink, clip.intersect(rect));
@@ -955,7 +1076,7 @@ fn draw_push_button(app: &App, frame: &mut Frame<'_>, rect: Rect, ready: bool, c
 /// 绘制「生成提交信息」：无底色的图标按钮，悬停时铺底色；生成期间图标换为转动的圆弧，按钮保持
 /// 按下时的底色。
 fn draw_generate_button(app: &App, frame: &mut Frame<'_>, rect: Rect, clip: Rect) {
-    let p = app.palette;
+    let p = &*app.palette;
     let running = app.git.commit.generating.running();
     let hovered = app.pointer.hover == Hover::Commit(CommitTarget::Generate);
     draw_button(frame, p, rect, clip, hovered, running);
@@ -1056,15 +1177,20 @@ fn file_column(app: &App, depth: usize) -> usize {
 }
 
 /// 返回第 `row` 行名字的排法（组标题行返回 `None`）；列位置与 [`draw_row`] 使用同一组常量。
-fn row_text(app: &App, status: &Status, root: &Path, row: &CommitRow) -> Option<RowText> {
-    let p = app.palette;
+fn row_text(
+    app: &App,
+    status: &Status,
+    root: &Path,
+    (rows, row): (&CommitRows, usize),
+) -> Option<RowText> {
+    let p = &*app.palette;
     // 箭头、勾选框、图标、图标那一列宽、间隔（见 `draw_row` 和 `ARROW` 那一组常量）。
     let base = app.commit_base_level();
     let offset = |level: usize| {
         let indent = (level + base) as f32 * INDENT;
         ARROW + indent + check_gap(app) + ICON + icons::FOLDER_WIDTH + LABEL_GAP
     };
-    match row {
+    match rows.get(row)? {
         CommitRow::Group(_) => None,
         CommitRow::Dir { label, depth, .. } => Some(RowText {
             offset: offset(depth + 1),
@@ -1088,7 +1214,7 @@ fn row_text(app: &App, status: &Status, root: &Path, row: &CommitRow) -> Option<
                 .filter(|p| app.git.commit.flat() && !p.as_os_str().is_empty())
                 .map(|p| p.to_string_lossy().into_owned());
             let change = entry.shown();
-            let selected = app.commit_is_selected(&entry.path);
+            let selected = app.commit_file_row_selected(rows, row, *index, entry);
             Some(RowText {
                 offset: offset(file_column(app, *depth)),
                 name,

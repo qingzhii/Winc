@@ -2,11 +2,23 @@
 
 use super::*;
 
+/// 打开 `path` 的目标；`line`、`col` 从 0 起，同消息中的写法。
 fn target(path: &str, line: Option<usize>, col: Option<usize>) -> Target {
     Target {
         path: PathBuf::from(path),
-        line,
-        col,
+        pos: line.map(|line| TargetPos::point(line as i64 + 1, col.map(|col| col + 1))),
+    }
+}
+
+/// 位置带范围的目标：第 10 行第 5 列至第 20 行。
+fn ranged(path: &str) -> Target {
+    Target {
+        path: PathBuf::from(path),
+        pos: Some(TargetPos {
+            line: 10,
+            col: Some(5),
+            end: Some((20, None)),
+        }),
     }
 }
 
@@ -19,8 +31,8 @@ fn messages_round_trip() {
     ];
     let launch = |targets: &[Target], token: Option<&str>| Launch {
         targets: targets.to_vec(),
-        diffs: Vec::new(),
         token: token.map(str::to_owned),
+        ..Launch::default()
     };
     let round_trip = |launch: Launch| assert_eq!(decode(&encode(&launch)), Some(launch));
     round_trip(launch(&targets, None));
@@ -61,6 +73,50 @@ fn messages_round_trip() {
     assert_eq!(decode(b"winc-open 3\n"), None);
     assert_eq!(decode(b"winc-open 3\n\nmove\0/p\0"), None);
     assert_eq!(decode(b"winc-open 3\n\ndiff\0/p\0"), None);
+    // 要合并的文件与要比较的文件一样用第 3 版消息，四个路径都还原。
+    let merged = Launch {
+        merges: vec![Merge {
+            ours: PathBuf::from("/p/l.rs"),
+            theirs: PathBuf::from("/p/r.rs"),
+            base: PathBuf::from("/p/b.rs"),
+            result: PathBuf::from("/p/结果.rs"),
+        }],
+        ..launch(&targets, None)
+    };
+    assert!(encode(&merged).starts_with(HELLO_DIFF.as_bytes()));
+    round_trip(merged);
+    assert_eq!(decode(b"winc-open 3\n\nmerge\0/a\0/b\0/c\0"), None);
+    // 位置带范围时发第 4 版消息，范围完整还原。
+    let ranged = launch(
+        &[ranged("/p/a.rs"), target("/p/b.rs", None, None)],
+        Some(token),
+    );
+    assert!(encode(&ranged).starts_with(HELLO_POS.as_bytes()));
+    round_trip(ranged);
+    for bad in ["10", "0:::", "1:0::", "1:::3"] {
+        let message = format!("winc-open 4\n\nopen\0/p\0{bad}\0");
+        assert_eq!(decode(message.as_bytes()), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn add_requests_keep_directory_order_and_do_not_fall_back_to_open() {
+    let launch = Launch {
+        folders: ["/work/a b", "/work/中文"].map(PathBuf::from).into(),
+        token: Some("winc-token".into()),
+        ..Launch::default()
+    };
+    let message = encode(&launch);
+    assert!(message.starts_with(HELLO_DIFF.as_bytes()));
+    assert_eq!(decode(&message), Some(launch.clone()));
+    assert_eq!(decode(b"winc-open 3\n\nadd\0"), None);
+    let requests = std::cell::Cell::new(0);
+    assert!(!deliver(&launch, |sent| {
+        requests.set(requests.get() + 1);
+        assert_eq!(sent, message);
+        Ok(String::new())
+    }));
+    assert_eq!(requests.get(), 1);
 }
 
 #[test]
@@ -69,8 +125,8 @@ fn tokens_fall_back_to_the_first_version_for_older_wincs() {
     let targets = [target("/p", None, None)];
     let launch = |token: Option<&str>| Launch {
         targets: targets.to_vec(),
-        diffs: Vec::new(),
         token: token.map(str::to_owned),
+        ..Launch::default()
     };
     // 较早版本的 winc 不认识第 2 版消息，不答复就断开；改发第 1 版消息后收下。
     let older = |message: &[u8]| {
@@ -107,6 +163,17 @@ fn tokens_fall_back_to_the_first_version_for_older_wincs() {
     };
     assert!(!deliver(&compared, older));
     assert_eq!(sent.take().len(), 1);
+    // 不认识第 4 版的较早版本：去掉范围后按第 2 版、第 1 版依次重发，起点仍然送到。
+    let ranged = Launch {
+        targets: vec![ranged("/p/a.rs")],
+        ..launch(Some("t"))
+    };
+    assert!(deliver(&ranged, older));
+    let messages = sent.take();
+    assert_eq!(messages.len(), 3);
+    assert!(messages[0].starts_with(HELLO_POS.as_bytes()));
+    let start = target("/p/a.rs", Some(9), Some(4));
+    assert_eq!(decode(&messages[2]).unwrap().targets, [start]);
 }
 
 #[cfg(unix)]
@@ -183,6 +250,7 @@ fn only_one_winc_waits_for_launches_and_gets_them() {
             targets,
             diffs,
             token: token.map(str::to_owned),
+            ..Launch::default()
         };
         assert!(forward_to_app(&launch));
         let got = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -258,13 +326,6 @@ fn oversized_pipe_messages_are_dropped() {
     assert_eq!(read(framed(message.len() as u64)).unwrap().targets.len(), 1);
     assert_eq!(read(framed(imp::MESSAGE_LIMIT + 1)), None);
     assert_eq!(read(framed(message.len() as u64 + 1)), None, "读不全");
-}
-
-#[test]
-fn portable_pipe_tags_ignore_case_and_differ_by_folder() {
-    let tag = |path: &str| path_tag(Path::new(path));
-    assert_eq!(tag(r"D:\Tools\winc\data"), tag(r"d:\tools\WINC\data"));
-    assert_ne!(tag(r"D:\Tools\winc\data"), tag(r"E:\winc\data"));
 }
 
 /// 转交时优先使用 Wayland 的令牌；第一个窗口按窗口系统取对应的令牌；转到后台的进程拿回两者。

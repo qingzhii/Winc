@@ -1,6 +1,7 @@
 //! 提交视图顶部的绘制：位置与分支、同步状态、横幅和撤销条。
 
 use super::*;
+use crate::view::git::track::{self, Count};
 
 /// 绘制第二行右端的三个按钮（左边是共用的项目和分支）：「日志」「刷新」「⋯」。
 ///
@@ -14,7 +15,7 @@ pub(super) fn draw_header(
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
     let header = parts.header;
-    let p = app.palette;
+    let p = &*app.palette;
     for (rect, target) in parts.tools {
         let open = target == CommitTarget::More
             && app.overlays.menu_button == Some(crate::app::MenuButton::CommitMore);
@@ -32,6 +33,7 @@ pub(super) fn draw_header(
                 icons::refresh_turned(frame, c, icons::spin_turn(), color, header);
             }
             CommitTarget::Refresh => icons::refresh(frame, c, color, header),
+            CommitTarget::CollapseAll => icons::collapse_all(frame, c, color, header),
             _ => icons::more(frame, c, color, header),
         }
         hits.push((rect, target));
@@ -71,10 +73,10 @@ pub(super) fn context_widths(app: &App, frame: &mut Frame<'_>, row: Rect) -> (f3
     }
     let size = app.fonts.ui_small;
     let right = row.right() - if sync > 0.0 { sync + BUTTON_GAP } else { 0.0 };
-    let head = frame.measure(FontKind::Ui, size, &head_label(app));
+    let head = frame.measure(Font::ui(size), &head_label(app));
     let branch = LOCATION_LEAD.1 + head + CONTEXT_PICK_TAIL;
     let button = |text: f32| LOCATION_PICK_LEAD.1 + text + CONTEXT_PICK_PAD;
-    let full = button(frame.measure(FontKind::Ui, size, &app.git_current_repository_name()));
+    let full = button(frame.measure(Font::ui(size), &app.git_current_repository_name()));
     let kept = full
         .min((right - row.x) * LOCATION_SHARE)
         .max(button(LOCATION_MIN_TEXT));
@@ -102,7 +104,7 @@ pub(super) fn draw_context_pick(
     clip: Rect,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) -> f32 {
-    let p = app.palette;
+    let p = &*app.palette;
     let size = app.fonts.ui_small;
     let tail = if chevron {
         CONTEXT_PICK_TAIL
@@ -112,7 +114,7 @@ pub(super) fn draw_context_pick(
     let room = (right - row.x - room_left - tail).max(0.0);
     let full: f32 = names
         .iter()
-        .map(|(text, _)| frame.measure(FontKind::Ui, size, text))
+        .map(|(text, _)| frame.measure(Font::ui(size), text))
         .sum();
     let pick = Rect::new(row.x, row.y, room_left + full.min(room) + tail, row.h);
     let hovered = app.pointer.hover == Hover::Commit(target);
@@ -171,7 +173,7 @@ pub(super) fn draw_branch_row(
     if app.git.root.is_none() {
         return;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     let mut right = row.right();
     if sync_shown(app) {
         right = draw_sync(app, frame, row, sync, clip, hits) - BUTTON_GAP;
@@ -197,7 +199,7 @@ pub(super) fn draw_branch_row(
         );
         // 分隔符和分支按钮跟着过渡中的宽度走，名字比它短时也不提前靠拢。
         let end = (row.x + location).min(right);
-        let slash = frame.measure(FontKind::Ui, size, "/");
+        let slash = frame.measure(Font::ui(size), "/");
         let at = end + (PATH_SEPARATOR - slash) / 2.0;
         label(frame, app, size, (at, row), "/", p.text_dim, clip);
         let left = end + PATH_SEPARATOR;
@@ -234,47 +236,48 @@ fn sync_shown(app: &App) -> bool {
     app.git.status.is_some() && (active || app.git_sync_state() != SyncState::NoRemote)
 }
 
-/// 同步控件上写的文字：和上游差多少个提交，后面是点击会做的事（推送、拉取、同步、发布分支）；
-/// 没有事可做时为空。
+/// 同步控件上写的：和上游差的提交数，以及点击会做的事（推送、拉取、同步、发布分支）；没有事可
+/// 做时都为空。
 ///
 /// 没有待提交的更改时列表区的空状态已经显示同样的事并有一个按钮：这里只写提交数，不再写一遍。
-fn sync_counts(app: &App) -> String {
+fn sync_caption(app: &App) -> (Vec<Count>, Option<&'static str>) {
     let clean = (app.git.status.as_ref()).is_some_and(|s| s.entries.is_empty())
         && app.commit_other_rows().is_empty();
-    if clean {
-        return match app.git_sync_state() {
-            SyncState::Push(ahead) => format!("↑{ahead}"),
-            SyncState::Pull(behind) => format!("↓{behind}"),
-            SyncState::Both { ahead, behind } => format!("↓{behind} ↑{ahead}"),
-            _ => String::new(),
-        };
-    }
-    match app.git_sync_state() {
-        SyncState::Push(ahead) => format!("↑{ahead} {}", t!("git-commit-next-push")),
-        SyncState::Pull(behind) => format!("↓{behind} {}", t!("git-commit-next-pull")),
+    let (counts, next) = match app.git_sync_state() {
+        SyncState::Push(ahead) => (track::counts(ahead, 0), t!("git-commit-next-push")),
+        SyncState::Pull(behind) => (track::counts(0, behind), t!("git-commit-next-pull")),
         SyncState::Both { ahead, behind } => {
-            format!("↓{behind} ↑{ahead} {}", t!("git-commit-next-both"))
+            (track::counts(ahead, behind), t!("git-commit-next-both"))
         }
-        SyncState::Publish => t!("git-commit-next-publish").to_owned(),
-        SyncState::InSync | SyncState::NoRemote | SyncState::Hidden => String::new(),
-    }
+        SyncState::Publish => (Vec::new(), t!("git-commit-next-publish")),
+        SyncState::InSync | SyncState::NoRemote | SyncState::Hidden => return (Vec::new(), None),
+    };
+    (counts, (!clean).then_some(next))
 }
 
 /// 同步控件的宽度（逻辑像素）；没有同步控件时为 `None`。
 fn sync_width(app: &App, frame: &mut Frame<'_>) -> Option<f32> {
-    let counts = sync_counts(app);
-    let text = if counts.is_empty() {
-        0.0
-    } else {
-        SYNC_TEXT_LEFT + frame.measure(FontKind::Ui, app.fonts.ui_small, &counts)
-    };
+    let (counts, next) = sync_caption(app);
+    let size = app.fonts.ui_small;
+    let font = Font::ui(size);
+    let mut text = 0.0;
+    if !counts.is_empty() || next.is_some() {
+        text = SYNC_TEXT_LEFT + track::width(frame, size, &counts);
+    }
+    if let Some(next) = next {
+        if !counts.is_empty() {
+            text += frame.measure(font, " ");
+        }
+        text += frame.measure(font, next);
+    }
     sync_shown(app).then_some(text + BUTTON_SMALL)
 }
 
 /// 绘制 `row` 右端宽 `width` 的同步控件，返回它的左边缘。
 ///
-/// 图标在行的最右端，左边写和上游差多少个提交和要做的事。有事可做时用强调色，其余时候用
-/// 淡色；运行时图标在原位旋转，成功后过渡到对勾，再过渡到当前状态的图标。要做什么写在提示里。
+/// 图标在行的最右端，左边写和上游差多少个提交（落后蓝色、领先绿色）和要做的事。有事可做时
+/// 要做的事和图标用强调色，其余时候用淡色；运行时整个控件用淡色，图标在原位旋转，成功后过渡
+/// 到对勾，再过渡到当前状态的图标。要做什么写在提示里。
 pub(super) fn draw_sync(
     app: &App,
     frame: &mut Frame<'_>,
@@ -283,9 +286,9 @@ pub(super) fn draw_sync(
     clip: Rect,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) -> f32 {
-    let p = app.palette;
+    let p = &*app.palette;
     let state = app.git_sync_state();
-    let counts = sync_counts(app);
+    let (counts, next) = sync_caption(app);
     let button = Rect::new(row.right() - width, row.y, width, row.h);
     let running = app.git.branch.running.is_some();
     let hovered = !running && app.pointer.hover == Hover::Commit(CommitTarget::Sync);
@@ -294,18 +297,26 @@ pub(super) fn draw_sync(
     // 前半段换下的是刚停下的旋转图标，它继续转；后半段换上的是当前状态的图标。
     let leaving = running || done.is_some_and(|clock| clock.linear() < 0.5);
     let check = if running { 0.0 } else { app.sync_check() };
+    let busy = !counts.is_empty() || state == SyncState::Publish;
     let ink = if leaving {
         p.text_muted
-    } else if !counts.is_empty() || state == SyncState::Publish {
+    } else if busy {
         p.accent
     } else if hovered {
         p.text
     } else {
         p.text_muted
     };
-    if !counts.is_empty() {
-        let x = button.x + SYNC_TEXT_LEFT;
-        ui_text_small(frame, app, x, button, &counts, ink, clip);
+    let at = (button.x + SYNC_TEXT_LEFT, button);
+    let mut x = track::draw(frame, app, at, &counts, clip, |side| match leaving {
+        true => ink,
+        false => track::ink(p, side),
+    });
+    if let Some(next) = next {
+        if !counts.is_empty() {
+            x += frame.measure(Font::ui(app.fonts.ui_small), " ");
+        }
+        ui_text_small(frame, app, x, button, next, ink, clip);
     }
     let icon = (
         button.right() - BUTTON_SMALL / 2.0,
@@ -349,7 +360,7 @@ pub(super) fn draw_banner(
     let Some(operation) = status.operation else {
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(rect);
     let unresolved = status.unresolved.len();
     let conflicted = status
@@ -361,7 +372,7 @@ pub(super) fn draw_banner(
     } else {
         p.accent
     };
-    frame.rounded(rect, tint.alpha(0.12), RADIUS_ROW);
+    frame.rounded(rect, RADIUS_ROW, tint.alpha(0.12));
     // 变基时写明进度：正在处理第几个提交，共几个。
     let op = match status.progress {
         Some((at, total)) => format!("{} {at}/{total}", operation.label()),
@@ -383,7 +394,7 @@ pub(super) fn draw_banner(
     ui_text_small(frame, app, x, rect, &text, p.text, clip.intersect(room));
     let hovered = app.pointer.hover == Hover::Commit(CommitTarget::Abort);
     draw_button(frame, p, abort, clip, hovered, false);
-    let w = frame.measure(FontKind::Ui, size, t!("git-operation-abort"));
+    let w = frame.measure(Font::ui(size), t!("git-operation-abort"));
     let color = if hovered { p.text } else { p.text_muted };
     let text_x = (abort.x + (abort.w - w) / 2.0).round();
     ui_text_small(
@@ -420,10 +431,10 @@ pub(super) fn draw_undo(
     } else {
         &mut leaving
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(bar);
     if parts.card.is_none() {
-        frame.rect_clipped(Rect::new(bar.x, bar.y, bar.w, 1.0), p.separator, 0.0, clip);
+        frame.rect_clipped(Rect::new(bar.x, bar.y, bar.w, 1.0), 0.0, p.separator, clip);
     }
     let left = parts.branch.x;
     let row = Rect::new(left, more.y, more.right() - left, more.h);
@@ -432,7 +443,7 @@ pub(super) fn draw_undo(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let time = display_local(&last.local, last.time, now);
-    let time_w = frame.measure(FontKind::Ui, size, &time);
+    let time_w = frame.measure(Font::ui(size), &time);
     let time_x = (undo.x - 6.0 - time_w).max(row.x);
     ui_text_small(frame, app, time_x, row, &time, p.text_dim, clip);
     let room = Rect::new(row.x, row.y, (time_x - 8.0 - row.x).max(0.0), row.h);
@@ -462,7 +473,7 @@ pub(super) fn draw_undo(
     let hovered = app.pointer.hover == Hover::Commit(CommitTarget::Undo);
     draw_button(frame, p, undo, clip, hovered, false);
     let text = t!("git-commit-undo");
-    let w = frame.measure(FontKind::Ui, size, text);
+    let w = frame.measure(Font::ui(size), text);
     let x = (undo.x + (undo.w - w) / 2.0).round();
     let ink = if hovered { p.accent } else { p.text_muted };
     ui_text_small(frame, app, x, undo, text, ink, clip);

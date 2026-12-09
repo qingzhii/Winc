@@ -13,10 +13,12 @@ cmd-settings = Settings
 cmd-export-settings = Export Settings…
 cmd-import-settings = Import Settings…
 cmd-release-notes = Release Notes
+cmd-recent-notices = Recent Notices
 cmd-keyboard-shortcuts = Keyboard Shortcuts
 cmd-record-keys = Record Keys
 cmd-new-file = New File
 cmd-new-window = New Window
+cmd-reload-from-disk = Reload All from Disk
 cmd-open-file = Open…
 cmd-open-folder = Open Folder…
 cmd-add-folder = Add Folder to Project…
@@ -25,9 +27,12 @@ cmd-open-project = Open Project…
 cmd-remote-connect = Remote: Connect to SSH Host…
 cmd-remote-disconnect = Remote: Disconnect
 cmd-open-recent = Open Recent…
+cmd-open-recent-file = Open Recent File…
 cmd-open-wsl-folder = Open WSL Folder
 cmd-save = Save
+cmd-save-without-formatting = Save Without Formatting
 cmd-save-as = Save As…
+cmd-save-all = Save All
 cmd-close-tab = Close Tab
 cmd-close-other-tabs = Close Other Tabs
 cmd-close-all-tabs = Close All Tabs
@@ -36,11 +41,14 @@ cmd-split-right = Split Right
 cmd-split-down = Split Down
 cmd-move-to-split-right = Move to New Split Right
 cmd-move-to-split-down = Move to New Split Below
+cmd-move-to-new-window = Move to New Window
 cmd-unsplit = Join All Splits
 cmd-next-pane = Next Split
 cmd-previous-pane = Previous Split
+cmd-toggle-expanded-pane = Toggle Expanded Split
 cmd-split-terminal = Split Terminal
 cmd-move-terminal-to-group = Terminal: Move to New Group
+cmd-move-terminal-to-other-dock = Terminal: Move to Other Panel
 cmd-move-terminal-to-editor = Terminal: Move to Editor Area
 cmd-new-editor-terminal = Terminal: New in Editor Area
 cmd-move-terminal-to-panel = Terminal: Move to Panel
@@ -63,6 +71,7 @@ cmd-close-folder = Close Folder
 cmd-close-window = Close Window
 cmd-copy-path = Copy Path
 cmd-copy-relative-path = Copy Relative Path
+cmd-copy-file-name = Copy File Name
 cmd-copy-reference = Copy Code Reference
 cmd-copy-absolute-reference = Copy Code Reference (Absolute Path)
 cmd-copy-active-path = Copy Path of Current File
@@ -71,6 +80,7 @@ cmd-reveal-active-file-in-finder = Reveal Current File in Finder
 cmd-reveal-active-file-in-folder = Show Current File in Folder
 cmd-reveal-active-file-in-tree = Reveal Current File in File Tree
 cmd-open-in-terminal = Open in External Terminal
+cmd-restart = Restart
 cmd-quit = Quit
 cmd-undo = Undo
 cmd-redo = Redo
@@ -94,12 +104,14 @@ cmd-markdown-paragraph = Markdown: Paragraph
 cmd-markdown-quote = Markdown: Toggle Quote
 cmd-markdown-ordered-list = Markdown: Toggle Ordered List
 cmd-markdown-bullet-list = Markdown: Toggle Bulleted List
+cmd-markdown-toggle-task = Markdown: Toggle Task Checkbox
 cmd-markdown-code-block = Markdown: Code Block
 cmd-markdown-math-block = Markdown: Math Block
 cmd-markdown-table = Markdown: Insert Table
 cmd-markdown-link = Markdown: Insert Link
 cmd-markdown-image = Markdown: Insert Image
 cmd-markdown-focus-mode = Markdown: Toggle Focus Mode
+cmd-latex-focus-mode = LaTeX: Toggle Focus Mode
 cmd-markdown-typewriter-mode = Markdown: Toggle Typewriter Mode
 cmd-markdown-paste-plain = Markdown: Paste as Plain Text
 cmd-delete-line = Delete Line
@@ -118,6 +130,8 @@ cmd-delete-all-right = Delete to Line End
 cmd-cut-to-line-end = Cut to Line End
 cmd-transpose-letters = Transpose Characters
 cmd-insert-line-break = Insert Line Break After Cursor
+cmd-insert-line-below = Insert Line Below
+cmd-insert-line-above = Insert Line Above
 cmd-scroll-to-center = Scroll Cursor Line to Center
 cmd-indent-lines = Indent Line
 cmd-outdent-lines = Outdent Line
@@ -218,6 +232,10 @@ cmd-reset-font-size = Reset Font Size
 cmd-zoom-in = Zoom In
 cmd-zoom-out = Zoom Out
 cmd-reset-zoom = Reset Zoom
+cmd-toggle-full-screen = Toggle Full Screen
+cmd-toggle-always-on-top = Toggle Always on Top
+window-always-on-top-on = The window now stays on top
+window-always-on-top-off = The window no longer stays on top
 cmd-theme-auto = Theme: Match System
 cmd-theme-light = Theme: Light
 cmd-theme-dark = Theme: Dark
@@ -228,8 +246,19 @@ cmd-toggle-minimap = Toggle Minimap
 cmd-toggle-line-numbers = Show or Hide Line Numbers
 cmd-toggle-status-bar = Show or Hide Status Bar
 cmd-toggle-whitespace = Toggle Render Whitespace
+cmd-lsp-start = Start Language Server
+cmd-lsp-stop = Stop Language Server
+cmd-lsp-restart = Restart Language Server
+cmd-lsp-next-problem = Next Problem
+cmd-lsp-previous-problem = Previous Problem
+cmd-lsp-hover = Show Language Server Info
+cmd-lsp-complete = Trigger Language Server Completion
+cmd-lsp-code-actions = Show Code Actions
+cmd-lsp-rename = Rename Symbol
 cmd-next-difference = Next Change
 cmd-previous-difference = Previous Change
+cmd-diff-copy-to-left = Copy to Left
+cmd-diff-copy-to-right = Copy to Right
 cmd-next-diff-file = Next File
 cmd-previous-diff-file = Previous File
 cmd-toggle-diff-layout = Toggle Inline Diff
@@ -268,14 +297,18 @@ cmd-git-stage-all = Git: Stage All Changes
 cmd-git-unstage-all = Git: Unstage All Changes
 cmd-git-stage-file = Git: Stage Current File
 cmd-git-file-history = Git: Show History of Current File
+cmd-git-compare-with-branch = Git: Compare with Branch…
 cmd-git-selection-history = Git: Show History for Selection
 cmd-git-blame = Git: Blame
 cmd-show-commit = Git: Commit…
 cmd-git-revert-change = Git: Roll Back Change at Cursor
 cmd-toggle-terminal = Focus or Hide Terminal
 cmd-toggle-terminal-panel = Terminal: Show or Hide Panel
+cmd-toggle-other-terminal-panel = Terminal: Toggle Other Panel
 cmd-enable-terminal = Terminal: Enable Built-in Terminal
 cmd-run-configuration = Run Current Configuration
+cmd-run-current-file = Run Current File
+cmd-select-python-interpreter = Select Python Interpreter
 cmd-stop-configuration = Stop Current Configuration
 cmd-edit-run-configurations = Edit Run Configurations
 cmd-send-http-request = Send Request
@@ -319,11 +352,16 @@ cmd-send-to-terminal = Terminal: Run Selected Code
 cmd-toggle-read-only-all = Toggle Read-Only for All Files
 cmd-toggle-read-only = Toggle Read-Only
 cmd-toggle-preview = Toggle Preview
+cmd-show-preview-source = Show Source Only
+cmd-show-preview-split = Show Source and Preview
+cmd-show-preview-only = Show Preview Only
 
 ## Command feedback
 
 cmd-no-selected-file = No file selected
 cmd-no-file-for-tab = The current tab has no file
+cmd-no-local-file-to-reveal = No local file to show in the file manager
+cmd-reveal-select-one-file = Select one item to show in the file manager
 cmd-no-selection = Nothing selected
 cmd-chord-unassigned = { $keys } isn’t assigned to any command
 cmd-chord-pending = { $key } was pressed. Press the second key…
@@ -336,13 +374,18 @@ cmd-cli-usage =
 
       winc                  Restore the last opened folder
       winc .                Open the current folder
-      winc file:line[:col]  Open a file and go to that line
+      winc file:line[:col]  Open a file and go to that line; a range also works (file:10-20)
       winc new-file         Open a file that doesn’t exist yet; it’s created on save
       winc ssh://host/folder [ssh://host/file:line[:col]]
                             Open a folder on a remote host and files in it (needs the Remote module)
       winc -                Read standard input (e.g. cargo build 2>&1 | winc -)
+      -g, --goto file:line[:col]
+                            Same as file:line[:col], for tools that call the editor this way
       -d, --diff file1 file2
                             Compare two files side by side; repeatable (e.g. git difftool: winc -w -d "$LOCAL" "$REMOTE")
+      -m, --merge current incoming base result
+                            Three-way merge, resolving conflicts in the result file (e.g. git mergetool: winc -w -m "$LOCAL" "$REMOTE" "$BASE" "$MERGED")
+      -a, --add             Add folders to the current window’s project (e.g. winc -a .)
       -w, --wait            Exit after all of the files’ tabs are closed (e.g. git config core.editor "winc -w")
       -n, --new-instance    Start a separate process instead of handing off to the running Winc
       -h, --help            Show this help
@@ -353,9 +396,14 @@ cmd-cli-bad-ssh = Can’t open “{ $link }”: expected ssh://[user@]host[:port
 cmd-cli-ssh-mixed = ssh:// arguments must all name the same host and can’t be mixed with local paths
 cmd-cli-ssh-one-off = --wait and - can’t be used with ssh:// arguments
 cmd-cli-ssh-folders = Only one ssh:// argument can be a folder; the others must be files in it
+cmd-cli-add-needs-folder = --add requires a folder
+cmd-cli-add-conflicting-option = --wait, --diff, --merge and - can’t be used with --add
+cmd-cli-add-not-folder = “{ $path }” isn’t an existing local folder; --add adds folders only
 cmd-cli-wait-needs-file = --wait requires a file
 cmd-cli-diff-needs-files = --diff requires two files
 cmd-cli-diff-not-file = “{ $path }” doesn’t exist or isn’t a file; --diff compares existing files only
+cmd-cli-merge-needs-files = --merge requires four files: current, incoming, base and result
+cmd-cli-merge-not-file = “{ $path }” doesn’t exist or isn’t a file; --merge merges existing files only
 cmd-cli-wsl-needs-name = --wsl requires a distribution name
 cmd-cli-wait-needs-openable-file = --wait requires at least one file that can be opened
 cmd-cli-wait-folder = “{ $path }” is a folder; --wait can only open files
@@ -382,3 +430,5 @@ cmd-group-edit = Edit
 cmd-group-find = Find
 cmd-group-tree = File Tree
 cmd-group-view = View
+
+cmd-clear-recent = Clear Recent

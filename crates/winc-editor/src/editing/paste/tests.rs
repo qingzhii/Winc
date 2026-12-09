@@ -310,3 +310,12 @@ fn link_targets_need_brackets_only_when_ambiguous() {
     assert_eq!(escape_link_path("a <b>.png"), r"<a \<b\>.png>");
     assert_eq!(escape_brackets("a[1]"), r"a\[1\]");
 }
+
+#[test]
+fn link_segments_escape_what_would_end_the_address() {
+    assert_eq!(link_segment("guide.md"), "guide.md");
+    assert_eq!(link_segment("中文 文档"), "中文%20文档");
+    assert_eq!(link_segment("a(1)#2?.md"), "a%281%29%232%3F.md");
+    assert_eq!(link_segment("50%<b>"), "50%25%3Cb%3E");
+    assert_eq!(link_segment("a\\b\u{3000}"), "a%5Cb%E3%80%80");
+}

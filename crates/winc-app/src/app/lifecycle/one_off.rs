@@ -27,8 +27,10 @@ const STDIN_LIMIT: usize = 256 << 20;
 /// 临时打开模式的状态。
 #[derive(Default)]
 pub struct OneOff {
-    /// `--wait` 等待的标签；标签全部关闭后退出。
+    /// `--wait` 等待的标签；标签全部关闭、且 `pending` 为 0 后退出。
     pub waiting: Option<HashSet<DocumentId>>,
+    /// `--wait` 仍在后台比较的命令行 `--diff` 的对数：各对打开标签或读取失败之前继续等待。
+    pending: usize,
     /// 等待的标签已全部关闭、退出尚未开始：处理完当前事件后退出（见 [`App::finish_waiting`]）。
     waited: bool,
     /// 正在后台读取的标准输入：标签对应的文档，以及接收各段内容的通道。
@@ -46,6 +48,9 @@ enum Piece {
 
 impl App {
     /// 在启动时初始化临时打开模式：为 `--wait` 记录要等待的标签，为 `-` 开始读取标准输入。
+    ///
+    /// 在 [`App::open_diffs`] 之前调用：`--diff` 的各对在后台比较，标签打开后再加入等待
+    /// （见 [`App::diff_resolved`]）。
     pub(crate) fn start_one_off(&mut self, args: &Args) {
         if args.stdin {
             let index = self.editor.show_output(stdin_title(), "");
@@ -55,7 +60,32 @@ impl App {
         if args.wait {
             let ids = self.editor.documents.iter().map(|d| d.id).collect();
             self.one_off.waiting = Some(ids);
+            self.one_off.pending = args.diffs.len();
         }
+    }
+
+    /// 命令行上的一对 `--diff` 比较完毕：`opened` 为打开的标签，读取失败时为 `None`。
+    ///
+    /// `--wait` 等待该标签；各对均有结果后若没有可等的标签，在终端说明原因并以失败状态退出。
+    /// 临时打开的进程不接收之后启动的 winc 交来的文件，命令行上的比较均来自启动参数。
+    pub(in crate::app) fn diff_resolved(&mut self, opened: Option<DocumentId>) {
+        if self.one_off.pending == 0 {
+            return;
+        }
+        self.one_off.pending -= 1;
+        let Some(waiting) = &mut self.one_off.waiting else {
+            return;
+        };
+        waiting.extend(opened);
+        if self.one_off.pending == 0 && waiting.is_empty() {
+            let reason = winc_i18n::t!("cmd-cli-wait-needs-openable-file");
+            eprintln!("winc: {reason}");
+            self.link.shared.fail_on_exit();
+            self.one_off.waiting = None;
+            self.one_off.waited = true;
+            return;
+        }
+        self.check_waiting();
     }
 
     /// 在后台线程中读取标准输入，分段通过返回的通道送回；每送出一段，唤醒界面线程。
@@ -181,11 +211,15 @@ impl App {
         saved
     }
 
-    /// 标签关闭后检查 `--wait` 等待的标签；全部关闭时记下，处理完当前事件后退出。
+    /// 标签关闭后检查 `--wait` 等待的标签；全部关闭且 `--diff` 均有结果时记下，处理完当前事件
+    /// 后退出。
     pub(super) fn check_waiting(&mut self) {
         let Some(waiting) = &self.one_off.waiting else {
             return;
         };
+        if self.one_off.pending > 0 {
+            return;
+        }
         if waiting.iter().all(|id| self.editor.index_of(*id).is_none()) {
             self.one_off.waiting = None;
             self.one_off.waited = true;

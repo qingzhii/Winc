@@ -1,22 +1,16 @@
-//! 一行在行号栏里的部分：行号、Git 改动标记、逐行追溯、书签、`.http` 文件发送请求的按钮和
-//! 折叠箭头。
+//! 一行在行号栏里的部分：行号、Git 改动标记、逐行追溯、书签和问题圆点、`.http` 文件发送请求的
+//! 按钮和折叠箭头。
 
 use winc_i18n::t;
 
 use super::*;
-
-/// LaTeX 编译出错的行在行号栏里画的红点的直径（逻辑像素）。
-const PROBLEM_DOT: f32 = 6.0;
 
 impl Screen<'_> {
     /// 行号；有光标的行颜色深一些。
     ///
     /// `number` 是复用的缓冲区。
     pub(super) fn draw_number(&self, frame: &mut Frame<'_>, row: &Row<'_>, number: &mut String) {
-        if self.app.config.line_numbers == Some(false) {
-            return;
-        }
-        let (p, gutter, line) = (self.app.palette, self.gutter, row.line);
+        let (p, gutter, line) = (&*self.app.palette, self.gutter, row.line);
         number.clear();
         // 相对行号：当前行显示行号，其余各行显示与当前行的距离。
         let shown = match self.relative {
@@ -32,10 +26,8 @@ impl Screen<'_> {
                 p.gutter_text
             };
         frame.text(
-            FontKind::Mono,
-            self.app.fonts.code,
-            number_x,
-            row.gutter_baseline,
+            Font::mono(self.app.fonts.code),
+            (number_x, row.gutter_baseline),
             number,
             number_color,
             gutter,
@@ -47,9 +39,19 @@ impl Screen<'_> {
     ///
     /// 颜色取差异视图的柔和色；卡片打开着的那一处、鼠标指着的那一处绘制宽一些。
     pub(super) fn draw_change_marks(&self, frame: &mut Frame<'_>, row: &Row<'_>) {
-        let (app, p, gutter, lh) = (self.app, self.app.palette, self.gutter, self.lh);
+        let (app, p, gutter, lh) = (self.app, &*self.app.palette, self.gutter, self.lh);
         let (line, y, hunks) = (row.line, row.y, self.hunks);
-        let mark_x = mark_x(gutter);
+        let line_numbers = app.line_numbers_shown();
+        let mark_x = mark_x(gutter, line_numbers);
+        // 隐藏行号时允许高亮的删除三角伸入左侧文字留白，裁切边界止于文字起点。
+        let clip = if line_numbers {
+            gutter
+        } else {
+            Rect {
+                w: gutter.w + app.text_pad(),
+                ..gutter
+            }
+        };
         // 改动按位置排好，二分找到第一处可能落在这一行的，不用每行从头数。
         let skip = hunks.partition_point(|h| h.new.start + h.new.len().max(1) <= line);
         for (i, h) in hunks
@@ -62,7 +64,7 @@ impl Screen<'_> {
             let lit = app.pointer.hover == Hover::ChangeMark(i) || self.open == Some(i);
             if h.new.is_empty() {
                 if h.new.start == line {
-                    draw_deleted_mark(frame, (mark_x, y), shade.mark, lit, gutter);
+                    draw_deleted_mark(frame, (mark_x, y), shade.mark, lit, clip);
                 }
             } else if h.new.contains(&line) {
                 let height = lh * row.breaks.rows() as f32;
@@ -71,7 +73,7 @@ impl Screen<'_> {
                 let bottom = if line + 1 == h.new.end { 1.0 } else { 0.0 };
                 let w = if lit { MARK_W + 1.0 } else { MARK_W };
                 let bar = Rect::new(mark_x, y + top, w, height - top - bottom);
-                frame.rect_clipped(bar, shade.mark, 0.0, gutter);
+                frame.rect_clipped(bar, 0.0, shade.mark, clip);
             }
         }
         // 删掉的是文件末尾的几行：三角绘制在最后一行的底下。
@@ -82,7 +84,7 @@ impl Screen<'_> {
         {
             let lit = app.pointer.hover == Hover::ChangeMark(i) || self.open == Some(i);
             let mark = diff::hunk_shade(p, h).mark;
-            draw_deleted_mark(frame, (mark_x, y + lh), mark, lit, gutter);
+            draw_deleted_mark(frame, (mark_x, y + lh), mark, lit, clip);
         }
     }
 
@@ -109,18 +111,61 @@ impl Screen<'_> {
 
     /// 书签绘制在行号左侧的空白处（开着逐行追溯时在那一栏右边），没有书签时画 LaTeX 的错误红点。
     pub(super) fn draw_bookmark(&self, frame: &mut Frame<'_>, row: &Row<'_>) {
-        let gutter = self.gutter;
-        let center = (
-            gutter.x + self.blame_w + GUTTER_PADDING / 2.0 + 1.0,
-            row.gutter_y + self.lh / 2.0,
-        );
         if self.doc.bookmarks().contains(row.line) {
-            icons::bookmark(frame, center, self.app.palette.accent, gutter);
+            let center = self.bookmark_center(row);
+            icons::bookmark(frame, center, self.app.palette.accent, self.gutter);
         } else if self.problems.binary_search(&row.line).is_ok() {
-            let r = PROBLEM_DOT / 2.0;
-            let dot = Rect::new(center.0 - r, center.1 - r, PROBLEM_DOT, PROBLEM_DOT);
-            frame.rect_clipped(dot, self.app.palette.error, r, gutter);
+            self.draw_problem_dot(frame, row, self.app.palette.error);
         }
+    }
+
+    /// 在书签栏位置显示可执行操作，并返回灯泡的命中框。
+    ///
+    /// 灯泡占用问题圆点的位置：该行有诊断时按其中最严重的一条着色，与圆点的颜色相同，没有诊断时
+    /// 用强调色。
+    pub(super) fn draw_quick_fix(&self, frame: &mut Frame<'_>, row: &Row<'_>) -> Rect {
+        let at = self.bookmark_center(row);
+        let line = row.line..row.line + 1;
+        let worst = (self.doc.lsp_diagnostics(line))
+            .map(|(_, diagnostic)| diagnostic.severity)
+            .max_by_key(|&severity| severity_rank(severity));
+        let p = &*self.app.palette;
+        let color = worst.map_or(p.accent, |severity| severity_color(p, severity));
+        icons::quick_fix(frame, at, color, self.gutter);
+        Rect::new(
+            at.0 - GUTTER_PADDING / 2.0,
+            row.gutter_y,
+            GUTTER_PADDING,
+            self.lh,
+        )
+    }
+
+    /// 返回本行书签的中心：行号左侧的空白处，开着逐行追溯时在那一栏右边。
+    fn bookmark_center(&self, row: &Row<'_>) -> (f32, f32) {
+        (
+            self.gutter.x + self.blame_w + GUTTER_PADDING / 2.0 + 1.0,
+            row.gutter_y + self.lh / 2.0,
+        )
+    }
+
+    /// 在书签的位置绘制颜色为 `color`、直径为 [`PROBLEM_DOT`] 的问题圆点，返回圆点所在的一格
+    /// （宽 [`GUTTER_PADDING`]、高一行），供悬停时显示说明。
+    pub(super) fn draw_problem_dot(
+        &self,
+        frame: &mut Frame<'_>,
+        row: &Row<'_>,
+        color: Color,
+    ) -> Rect {
+        let center = self.bookmark_center(row);
+        let r = PROBLEM_DOT / 2.0;
+        let dot = Rect::new(center.0 - r, center.1 - r, PROBLEM_DOT, PROBLEM_DOT);
+        frame.rect_clipped(dot, r, color, self.gutter);
+        Rect::new(
+            self.gutter.x + self.blame_w,
+            row.gutter_y,
+            GUTTER_PADDING,
+            self.lh,
+        )
     }
 
     /// `.http` 文件中请求行的发送按钮，位于书签的位置（该行有书签时不画），位置记入 `hits`。
@@ -136,7 +181,7 @@ impl Screen<'_> {
         if requests.binary_search(&row.line).is_err() || self.doc.bookmarks().contains(row.line) {
             return;
         }
-        let (app, p, gutter) = (self.app, self.app.palette, self.gutter);
+        let (app, p, gutter) = (self.app, &*self.app.palette, self.gutter);
         let button = Rect::new(
             gutter.x + self.blame_w,
             row.gutter_y,
@@ -144,7 +189,7 @@ impl Screen<'_> {
             self.lh,
         );
         if app.pointer.hover == Hover::HttpRun(row.line) {
-            frame.rect_clipped(button.inset(1.0, 1.0), p.hover, RADIUS_ROW, gutter);
+            frame.rect_clipped(button.inset(1.0, 1.0), RADIUS_ROW, p.hover, gutter);
         }
         let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         let mark = (self.http_mark)
@@ -156,7 +201,7 @@ impl Screen<'_> {
             }
             Some(RunMark::Running) => {
                 let stop = Rect::new(center.0 - 3.5, center.1 - 3.5, 7.0, 7.0);
-                frame.rect_clipped(stop, p.git_added, 1.0, gutter);
+                frame.rect_clipped(stop, 1.0, p.git_added, gutter);
             }
             Some(RunMark::Done { ok, shown }) => {
                 frame.with_opacity(1.0 - shown, |frame| {
@@ -217,7 +262,7 @@ pub(in crate::view) fn draw_blame_cell(
     column: Rect,
     (bar_y, bar_h, label): (f32, f32, Option<(f32, Option<usize>)>),
 ) {
-    let (p, lh, x, w) = (app.palette, app.fonts.line_height, column.x, column.w);
+    let (p, lh, x, w) = (&*app.palette, app.fonts.line_height, column.x, column.w);
     let Some(&index) = blame.lines.get(line) else {
         return;
     };
@@ -232,7 +277,7 @@ pub(in crate::view) fn draw_blame_cell(
     // 鼠标指着的那一次提交：它的每一行都铺一层底色。
     if hover == Some(index) {
         let band = Rect::new(x, bar_y, w, bar_h);
-        frame.rect_clipped(band, p.hover, 0.0, column);
+        frame.rect_clipped(band, 0.0, p.hover, column);
     }
     let bar_color = if commit.uncommitted {
         p.diff_modified.mark
@@ -241,8 +286,8 @@ pub(in crate::view) fn draw_blame_cell(
     };
     frame.rect_clipped(
         Rect::new(x + 6.0, bar_y, 3.0, bar_h),
-        bar_color,
         0.0,
+        bar_color,
         column,
     );
     let Some((label_y, _above)) = label else {
@@ -263,7 +308,7 @@ pub(in crate::view) fn draw_blame_cell(
     } else {
         crate::app::git::blame::blame_time(commit, now)
     };
-    let when_w = frame.measure(FontKind::Ui, app.fonts.ui_small, &when);
+    let when_w = frame.measure(Font::ui(app.fonts.ui_small), &when);
     let when_x = x + w - 10.0 - when_w;
     let who_clip = Rect::new(clip.x, clip.y, (when_x - 8.0 - clip.x).max(0.0), lh);
     ui_text_small(

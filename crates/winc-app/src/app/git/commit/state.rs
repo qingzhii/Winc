@@ -352,7 +352,7 @@ impl CommitState {
             if files.is_empty() {
                 continue;
             }
-            out.rows.push(CommitRow::Group(group));
+            out.push_group(group);
             let start = out.members.len();
             if self.collapsed[group.index()] {
                 out.members.extend(files.iter().map(|&(index, _)| index));
@@ -360,7 +360,7 @@ impl CommitState {
                 // 平铺：每个文件一行，按选定的方式排。
                 let mut files = files;
                 self.sort_files(status, &mut files);
-                out.push_files(&files, 0);
+                out.push_files(&files, group, 0);
             } else {
                 self.push_level(status, group, Path::new(""), files, 0, &mut out);
             }
@@ -419,7 +419,7 @@ impl CommitState {
             out.dirs[group.index()].insert(full, start..out.members.len());
         }
         self.sort_files(status, &mut files);
-        out.push_files(&files, depth);
+        out.push_files(&files, group, depth);
     }
 }
 

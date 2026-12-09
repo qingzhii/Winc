@@ -4,10 +4,9 @@
 //! 文件的排法和详情一栏相同（[`log_file_rows`]），收起的目录各记各的。侧栏的提交视图始终是
 //! 工作区的改动。
 
-use super::details::{RowsKey, RowsShape, log_file_rows};
+use super::details::{RowsKey, RowsShape, dirs_open, log_file_rows, tree_dirs};
 use super::*;
 use crate::app::diff::DIFF_FILES_MIN;
-use crate::app::diff_parts;
 
 /// 差异标签对应的文件列表：所属的提交或比较，以及当前打开的文件。
 pub(crate) struct LogDiffTree {
@@ -68,6 +67,30 @@ impl App {
         });
     }
 
+    /// 日志详情 `view` 列出的文件中，差异标签正在显示的一个（文件列表中的下标）；差异标签已经
+    /// 关闭，或显示的不是这次提交（比较）的文件时为 `None`。
+    ///
+    /// 在差异标签中换看别的文件（文件栏、上一个或下一个文件）时随之改变。
+    pub(crate) fn log_details_shown_file(
+        &self,
+        view: &winc_editor::git::log::LogView,
+    ) -> Option<usize> {
+        let tree = self.git.log.tree.as_ref()?;
+        self.editor.document(self.git.log.preview?)?;
+        let source = &tree.source;
+        let (old, new) = match &view.compare {
+            Some(compare) => (Some(compare.from.as_str()), compare.to.as_str()),
+            None => {
+                let details = view.details.as_ref()?;
+                (details.base.as_deref(), details.oid.as_str())
+            }
+        };
+        let same = view.root.as_deref() == Some(source.root.as_path())
+            && source.old.as_deref() == old
+            && source.new == new;
+        same.then_some(tree.selected)
+    }
+
     /// 返回按文件栏的顺序（收起的目录也算），与当前文件相邻的文件：（下标，在这个顺序中的
     /// 位置）；`forward` 为 `true` 时取下一个，没有时返回 `None`。
     pub(super) fn log_diff_neighbor(&self, forward: bool) -> Option<(usize, usize)> {
@@ -125,6 +148,25 @@ impl App {
         self.git.log.files.folds.toggle(&id, dir);
         let after = self.log_files_rows();
         self.git.log.panel_fold = self.file_fold(row, before, after);
+        self.request_redraw();
+    }
+
+    /// 收起文件栏里当前文件组的全部目录；已经全部收起时全部展开。不播放收起、展开的动画。
+    pub(in crate::app) fn fold_all_log_files(&mut self) {
+        let Some(open) = dirs_open(&self.log_files_rows()) else {
+            return;
+        };
+        let Some(tree) = &self.git.log.tree else {
+            return;
+        };
+        let source = &tree.source;
+        let id = source.id();
+        let dirs = match open {
+            true => tree_dirs(Some(&source.root), &source.files, self.diff_files_shape()),
+            false => HashSet::new(),
+        };
+        self.git.log.files.folds.set_all(&id, dirs);
+        self.git.log.panel_fold = None;
         self.request_redraw();
     }
 
@@ -197,8 +239,7 @@ impl App {
             return;
         };
         let view = self.editor.active().and_then(|d| d.diff.as_deref());
-        let Some(area) = view.map(|v| diff_parts(self.layout.editor, v, self.metrics.cell).files)
-        else {
+        let Some(area) = view.map(|v| self.diff_parts(v).files) else {
             return;
         };
         let rows = self.log_files_rows();
@@ -219,11 +260,7 @@ impl App {
     /// 文件栏现在画出来的宽度（逻辑像素）；收起时为 0。
     pub(in crate::app) fn log_files_width(&self) -> f32 {
         let view = self.editor.active().and_then(|d| d.diff.as_deref());
-        view.map_or(0.0, |view| {
-            crate::app::diff_parts(self.layout.editor, view, self.metrics.cell)
-                .files
-                .w
-        })
+        view.map_or(0.0, |view| self.diff_parts(view).files.w)
     }
 
     /// 展开或收起文件栏：从左边滑进、滑出，与日志的分支面板相同。
@@ -266,7 +303,7 @@ impl App {
     pub(in crate::app) fn in_log_files(&self, x: f32, y: f32) -> bool {
         let view = self.editor.active().and_then(|d| d.diff.as_deref());
         view.filter(|v| v.panel > 0.0).is_some_and(|view| {
-            let parts = crate::app::diff_parts(self.layout.editor, view, self.metrics.cell);
+            let parts = self.diff_parts(view);
             parts.files.contains(x, y)
         })
     }

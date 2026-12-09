@@ -3,7 +3,8 @@
 //! 从日志里提交的右键菜单发起，范围是该提交到 `HEAD`。列表按执行顺序排列，最早的提交在最上面，
 //! 因此「压缩」「修正」并入的是上一行。提交信息只在「改写」时可以编辑。
 //!
-//! 编辑提交说明用同一个对话框：只有信息框，改写范围内的第一个提交，其余保留。
+//! 编辑提交说明用同一个对话框：只有信息框，改写范围内的第一个提交，其余保留。压缩日志里选中的
+//! 一段提交也是：第一个改写为编辑后的说明，其后选中的提交修正到它，再往后的保留。
 
 use winc_editor::git::{RebaseAction, RebaseCommit, RebasePlan, RebaseStep};
 use winc_i18n::t;
@@ -40,8 +41,19 @@ pub(crate) struct RebaseForm {
     pub scroll: f32,
     /// 范围内已推送的提交数。
     pub pushed: usize,
-    /// 是编辑提交说明：只改写第一行的信息。
-    pub reword: bool,
+    /// 对话框的用途。
+    pub mode: RebaseMode,
+}
+
+/// 交互式变基对话框的用途。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebaseMode {
+    /// 交互式变基：逐个选择处理方式。
+    Rebase,
+    /// 编辑提交说明：只改写第一个提交的信息。
+    Reword,
+    /// 压缩开头的这么多个提交，说明是编辑后的信息。
+    Squash(usize),
 }
 
 // 浮点滚动位置不会是 NaN，整体比较是安全的。
@@ -99,7 +111,7 @@ impl RebaseForm {
             selected: 0,
             scroll: 0.0,
             pushed: plan.pushed,
-            reword: false,
+            mode: RebaseMode::Rebase,
         }
     }
 
@@ -134,7 +146,10 @@ impl RebaseForm {
 
     /// 与打开对话框时相比是否有更改；`editing` 见 [`RebaseForm::problem`]。
     pub(super) fn changed(&self, editing: &str) -> bool {
-        if self.reword {
+        if let RebaseMode::Squash(_) = self.mode {
+            return true;
+        }
+        if self.mode == RebaseMode::Reword {
             let original = self.rows.first().map(|row| row.commit.message.as_str());
             return original.is_some_and(|m| m.trim() != editing.trim());
         }
@@ -152,6 +167,11 @@ impl RebaseForm {
                 message: row.message.clone(),
             })
             .collect()
+    }
+
+    /// 对话框是否只有信息框（编辑提交说明、压缩提交），没有提交列表。
+    pub(crate) fn message_only(&self) -> bool {
+        self.mode != RebaseMode::Rebase
     }
 
     /// 选中的行是否在改写信息。
@@ -176,12 +196,41 @@ impl App {
             return;
         }
         let mut form = RebaseForm::new(plan);
-        form.reword = true;
+        form.mode = RebaseMode::Reword;
         let mut field = TextField::multiline();
         if let Some(row) = form.rows.first_mut() {
             row.action = RebaseAction::Reword;
             row.message = Some(row.commit.message.clone());
             field.set_text(&row.commit.message);
+            field.set_caret(field.text().len(), false);
+        }
+        let kind = FormKind::Rebase(Box::new(form));
+        self.show_form_dialog(kind, field, DialogPart::Branch);
+    }
+
+    /// 打开压缩提交的对话框：`plan` 开头的 `count` 个提交压缩成一个，信息框里是它们的说明，
+    /// 从早到晚以空行隔开。
+    pub(super) fn open_squash_dialog(&mut self, plan: RebasePlan, count: usize) {
+        if self.overlays.form_dialog.is_some() {
+            return;
+        }
+        let mut form = RebaseForm::new(plan);
+        form.mode = RebaseMode::Squash(count);
+        let messages: Vec<&str> = (form.rows.iter().take(count))
+            .map(|row| row.commit.message.trim())
+            .collect();
+        let message = messages.join("\n\n");
+        for (i, row) in form.rows.iter_mut().take(count).enumerate() {
+            row.action = if i == 0 {
+                RebaseAction::Reword
+            } else {
+                RebaseAction::Fixup
+            };
+        }
+        let mut field = TextField::multiline();
+        if let Some(row) = form.rows.first_mut() {
+            row.message = Some(message.clone());
+            field.set_text(&message);
             field.set_caret(field.text().len(), false);
         }
         let kind = FormKind::Rebase(Box::new(form));
@@ -329,7 +378,7 @@ impl App {
         x: f32,
         y: f32,
     ) -> Option<DialogPart> {
-        if form.reword {
+        if form.message_only() {
             return None;
         }
         if layout.values.first().is_some_and(|r| r.contains(x, y)) {
@@ -389,10 +438,11 @@ impl App {
         FormPlan {
             enabled: problem.is_none() && form.changed(editing),
             problem: problem.map(str::to_owned),
-            confirm: if form.reword {
-                t!("git-reword-button")
-            } else {
-                t!("git-rebase-button")
+            problem_in: None,
+            confirm: match form.mode {
+                RebaseMode::Rebase => t!("git-rebase-button"),
+                RebaseMode::Reword => t!("git-reword-button"),
+                RebaseMode::Squash(_) => t!("git-squash-button"),
             },
             base: String::new(),
             base_enabled: false,
@@ -405,19 +455,19 @@ impl App {
     /// 变基可能停在冲突处等待处理，因此先关闭对话框，结果由状态栏和提示说明。
     pub(super) fn submit_rebase(&mut self) {
         self.store_rebase_message();
-        let Some((base, steps, reword)) =
-            self.with_rebase(|form, _| (form.base.clone(), form.steps(), form.reword))
+        let Some((base, steps, mode)) =
+            self.with_rebase(|form, _| (form.base.clone(), form.steps(), form.mode))
         else {
             return;
         };
         self.close_form_dialog();
-        let what = if reword {
-            t!("git-op-reword")
-        } else {
-            t!("git-op-rebase")
+        let what = match mode {
+            RebaseMode::Rebase => t!("git-op-rebase"),
+            RebaseMode::Reword => t!("git-op-reword"),
+            RebaseMode::Squash(_) => t!("git-op-squash"),
         };
         if let [step] = steps.as_slice()
-            && reword
+            && mode == RebaseMode::Reword
         {
             let (oid, message) = (step.oid.clone(), step.message.clone().unwrap_or_default());
             self.git_operate(what.into(), move |git, root| {

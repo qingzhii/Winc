@@ -8,6 +8,8 @@ pub(super) mod motion;
 pub(super) mod status_bar;
 pub(super) mod words;
 
+pub(crate) use status_bar::install_extension_languages;
+
 /// 状态栏的界面状态：临时消息及其期限、可点击的区域、内容切换的过渡。
 #[derive(Default)]
 pub struct StatusState {

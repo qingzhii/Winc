@@ -6,6 +6,7 @@
 //! 用户操作与后台结果之间转发。[`prompt::prompt`] 在后台整理文件树中选中的文件。
 
 pub(crate) mod copying;
+mod listing;
 pub(crate) mod picker;
 pub(crate) mod project_search;
 pub(crate) mod prompt;

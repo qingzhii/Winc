@@ -51,6 +51,36 @@ impl App {
         Some((doc.id, selection))
     }
 
+    /// 继续在可编辑差异右侧的工作区文档中查找。
+    pub(in crate::app) fn advance_editable_diff_find(&mut self) -> bool {
+        let path = self
+            .editor
+            .active()
+            .and_then(|doc| doc.diff.as_deref())
+            .and_then(|view| view.new.path.as_deref());
+        let Some(path) = path else {
+            return false;
+        };
+        let Some(source) = self
+            .editor
+            .documents
+            .iter()
+            .find(|doc| doc.path.as_deref() == Some(path))
+        else {
+            return false;
+        };
+        self.bars.search.update(source);
+        let id = source.id;
+        match self.bars.find.pending_jump {
+            Some((pending, _, _)) if pending == id => {
+                self.in_diff_search(|app| app.advance_find_jump(id));
+            }
+            Some(_) => self.bars.find.pending_jump = None,
+            None => {}
+        }
+        true
+    }
+
     /// 选中第 `side` 侧位置 `start..end`（字符偏移）的匹配并滚动到可见位置；匹配位于折叠的
     /// 未改动段内时先展开该段。
     pub(in crate::app) fn reveal_diff_match(&mut self, side: usize, start: usize, end: usize) {
@@ -78,7 +108,8 @@ impl App {
         let text = &view.side(side).text;
         let (line, col) = text.pos_to_line_col(start);
         let last_line = text.line_of(end.saturating_sub(1).max(start));
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let share = self.diff.split_share;
+        let parts = diff_parts(self.layout.editor, view, self.metrics.cell, share);
         let pane = parts.panes[side].text;
         let cells = |col: usize| winc_core::text::col_to_cell(text.line(line), col, tab_width);
         let x = cells(col) as f32 * self.metrics.cell;

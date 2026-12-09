@@ -15,7 +15,33 @@ const SCAN_SKIPPED: [&str; 4] = ["node_modules", "target", "vendor", "__pycache_
 /// [`find_repositories`] 最多查看的目录项数（个，取自调参）：放着大量文件的目录不拖慢打开。
 const SCAN_ENTRIES: usize = 4096;
 
-/// 从 `dir` 往上找仓库的根目录：第一个含有 `.git`（目录，或工作树和子模块里的文件）的目录。
+/// 判断 `candidates` 中的各目录是不是仓库的根目录，结果与 `candidates` 一一对应。
+///
+/// `.git` 是文件（工作树和子模块）即算；是目录时其中须有 `HEAD` 文件，只有 `info/exclude`
+/// 这类残缺的 `.git` 目录不算，`git` 同样跳过它们继续往上找。只查文件信息，远端的目录一次往返。
+pub fn are_repositories<P: AsRef<Path>>(candidates: &[P]) -> Vec<bool> {
+    // 每个目录查 `.git/HEAD` 与 `.git` 两项，任一项是文件即为仓库。
+    let markers: Vec<PathBuf> = candidates
+        .iter()
+        .flat_map(|dir| {
+            let dot = dir.as_ref().join(".git");
+            [dot.join("HEAD"), dot]
+        })
+        .collect();
+    let found = winc_backend::fs::metadata_many(&markers);
+    (found.as_chunks::<2>().0.iter())
+        .map(|pair| pair.iter().any(|m| m.as_ref().is_ok_and(|m| m.is_file())))
+        .collect()
+}
+
+/// 判断 `dir` 是不是仓库的根目录，规则见 [`are_repositories`]。
+///
+/// 本机的目录查两次文件信息，可以在界面线程上调用；远端的目录需要一次往返。
+pub fn is_repository(dir: &Path) -> bool {
+    are_repositories(&[dir]) == [true]
+}
+
+/// 从 `dir` 往上找仓库的根目录：第一个是仓库根目录的目录（见 [`are_repositories`]）。
 ///
 /// 只查文件系统，不运行 `git`。
 pub fn find_root(dir: &Path) -> Option<PathBuf> {
@@ -26,10 +52,9 @@ pub fn find_root(dir: &Path) -> Option<PathBuf> {
         .take_while(|d| !remote || winc_backend::is_remote(d))
         .collect();
     // 各级的 `.git` 一次查完：远端的目录只需一次往返。
-    let markers: Vec<PathBuf> = ancestors.iter().map(|d| d.join(".git")).collect();
-    let found = winc_backend::fs::metadata_many(&markers);
+    let found = are_repositories(&ancestors);
     (ancestors.into_iter().zip(found))
-        .find(|(_, metadata)| metadata.is_ok())
+        .find(|(_, is_repo)| *is_repo)
         .map(|(dir, _)| dir.to_path_buf())
 }
 
@@ -47,10 +72,9 @@ pub fn find_repositories(dir: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.kind.is_dir() || entry.kind.is_symlink())
         .map(|entry| entry.path())
         .collect();
-    let markers: Vec<PathBuf> = candidates.iter().map(|path| path.join(".git")).collect();
-    let found = winc_backend::fs::metadata_many(&markers);
+    let found = are_repositories(&candidates);
     let mut children: Vec<PathBuf> = (candidates.into_iter().zip(found))
-        .filter(|(_, metadata)| metadata.is_ok())
+        .filter(|(_, is_repo)| *is_repo)
         .map(|(path, _)| path)
         .collect();
     children.sort_by_cached_key(|path| {
@@ -89,10 +113,9 @@ pub fn scan_repositories(dir: &Path, depth: usize, cancel: &Cancel) -> Vec<PathB
                 }
             }
             // 这一个目录下各项的 `.git` 一次查完。
-            let markers: Vec<PathBuf> = candidates.iter().map(|path| path.join(".git")).collect();
-            let repositories = winc_backend::fs::metadata_many(&markers);
-            for (path, repository) in candidates.into_iter().zip(repositories) {
-                if repository.is_ok() {
+            let repositories = are_repositories(&candidates);
+            for (path, is_repo) in candidates.into_iter().zip(repositories) {
+                if is_repo {
                     found.push(path.clone());
                 }
                 next.push(path);
@@ -116,10 +139,10 @@ pub fn nested_repositories(entries: &mut Vec<Entry>) -> Vec<PathBuf> {
     if dirs.is_empty() {
         return Vec::new();
     }
-    let markers: Vec<PathBuf> = dirs.iter().map(|&i| entries[i].path.join(".git")).collect();
-    let found = winc_backend::fs::metadata_many(&markers);
+    let candidates: Vec<&Path> = dirs.iter().map(|&i| entries[i].path.as_path()).collect();
+    let found = are_repositories(&candidates);
     let nested: Vec<usize> = (dirs.into_iter().zip(found))
-        .filter(|(_, metadata)| metadata.is_ok())
+        .filter(|(_, is_repo)| *is_repo)
         .map(|(i, _)| i)
         .collect();
     let roots = nested.iter().map(|&i| entries[i].path.clone()).collect();

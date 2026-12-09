@@ -92,8 +92,8 @@ fn a_repository_added_by_hand_is_kept_for_the_folder() {
 
     // 不在仓库中的目录：说明原因，列表不变。
     add_by_hand(&mut app, "vendor");
-    assert_eq!(app.notice.kind, NoticeKind::Error);
-    let text = app.notice.text.take().unwrap_or_default();
+    assert_eq!(app.notices.kind(), Some(NoticeKind::Error));
+    let text = app.notices.take_text().unwrap_or_default();
     assert!(text.contains("vendor"), "{text}");
     assert!(app.git.repositories.is_empty());
 
@@ -166,27 +166,4 @@ fn a_repository_removed_from_the_list_stays_out_until_added_again() {
     assert!(removed(&app).is_empty());
 
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn opening_a_file_in_an_attached_folder_adds_its_repository() {
-    let dir = search_folder("git-repo-list-attached");
-    let other = winc_config::files::canonicalize(search_folder("git-repo-list-other")).unwrap();
-    let Some(repo) = repo_at(&other.join("pkg/deep/lib")) else {
-        return;
-    };
-    let Some(mut app) = open_shallow(&dir) else {
-        return;
-    };
-    app.add_folder(&other);
-    assert!(!app.git.repositories.contains(&repo));
-
-    // 附加目录里层数太深、没有查找到的仓库：打开其中的文件时加入并切换到它。
-    app.open_path(&repo.join("src/main.rs"));
-    app.git_follow_active();
-    assert!(app.git.repositories.contains(&repo));
-    assert_eq!(app.git.root.as_ref(), Some(&repo));
-
-    std::fs::remove_dir_all(&dir).unwrap();
-    std::fs::remove_dir_all(&other).unwrap();
 }

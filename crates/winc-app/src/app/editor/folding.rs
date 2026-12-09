@@ -199,9 +199,11 @@ impl App {
 
     /// 返回折叠箭头区域中窗口坐标 (`x`, `y`)（逻辑像素）处的行号（从 0 起）。
     ///
-    /// 只有该行是块的首行或已折叠时才返回行号，其他位置返回 `None`。箭头区域之外不处理，
-    /// 点击行号本身仍是选中整行。
+    /// 显示行号且该行是块的首行或已折叠时返回行号，其他情况返回 `None`。
     pub(in crate::app) fn fold_at(&mut self, x: f32, y: f32) -> Option<usize> {
+        if !self.line_numbers_shown() {
+            return None;
+        }
         let gutter = self.layout.gutter;
         if !gutter.contains(x, y) || y < self.layout.text.y || x < fold_column(gutter).x {
             return None;

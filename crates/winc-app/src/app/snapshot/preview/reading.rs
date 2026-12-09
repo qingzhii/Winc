@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// docx 打开后显示阅读视图：只读、铺满编辑区，标题出现在标题指示条中，包中的图片从内存读取；
-/// 右键菜单没有「在源代码中显示」。文件损坏时显示原因和重试、用默认应用打开的按钮。
+/// docx 打开后显示阅读视图：只读、铺满编辑区，标题出现在标题指示条中（设置中可关掉），包中的
+/// 图片从内存读取；右键菜单没有「在源代码中显示」。文件损坏时显示原因和重试、用默认应用打开的
+/// 按钮。
 #[test]
 fn docx_files_open_as_a_reading_view() {
     let dir = sample_folder("md-docx");
@@ -27,6 +28,10 @@ fn docx_files_open_as_a_reading_view() {
     ));
     let laid = app.preview.markdown.layout.as_ref().unwrap();
     assert!(laid.chars() > 0);
+    // 设置中关掉标题目录后不再显示。
+    app.config.markdown_outline = Some(false);
+    paint(&mut app);
+    assert!(app.hits.markdown_toc.is_empty());
 
     let area = app.preview.markdown.area;
     right_click(&mut app, (area.x + area.w / 2.0, area.y + 60.0));
@@ -122,13 +127,13 @@ fn the_first_launch_after_an_update_offers_the_release_notes() {
         app.note_version();
         assert_eq!(app.state.version.as_deref(), Some(current));
         // 更新提示在绘制之前、右上角没有别的提示时才显示。
-        assert!(app.notice.text.is_none());
+        assert!(app.notices.is_empty());
         app.show_update_notice();
         app
     };
     // 第一次运行：状态为空，不提示，开始页显示「首次设置」并记入状态。
     let first = launch(false, None);
-    assert!(first.notice.action.is_none() && first.state.setup_pending);
+    assert!(first.notices.action().cloned().is_none() && first.state.setup_pending);
     // 上次没有完成首次设置：继续显示。
     let mut again = blank_app(false);
     again.state.version = Some(current.to_owned());
@@ -137,56 +142,36 @@ fn the_first_launch_after_an_update_offers_the_release_notes() {
     assert!(again.state.setup_pending && again.setup_shown());
     // 版本没有变化。
     let same = launch(true, Some(current));
-    assert!(same.notice.text.is_none() && !same.state.setup_pending);
+    assert!(same.notices.is_empty() && !same.state.setup_pending);
     // 比当前版本新（换回了旧版本）。
-    assert!(launch(true, Some("9999.0.0")).notice.text.is_none());
+    assert!(launch(true, Some("9999.0.0")).notices.is_empty());
     // 从旧版本更新而来：提示更新日志，不显示「首次设置」。
     let app = launch(true, Some("0.0.1"));
     assert!(!app.state.setup_pending);
-    assert!(app.notice.text.as_deref().unwrap().contains(current));
+    assert!(app.notices.text().unwrap().contains(current));
     assert!(matches!(
-        &app.notice.action,
+        &app.notices.action().cloned(),
         Some(NoticeAction::ReleaseNotes(Some(previous))) if previous == "0.0.1"
     ));
     // 上次运行的版本不记录版本号。
     assert!(matches!(
-        launch(true, None).notice.action,
+        launch(true, None).notices.action().cloned(),
         Some(NoticeAction::ReleaseNotes(None))
     ));
 
-    // 启动时右上角已有别的提示（例如正在连接远端主机）：更新提示等它收起后再显示。
+    // 启动时右上角已有别的提示（例如正在连接远端主机）：更新提示与该提示同时显示，排在上方。
     let mut app = blank_app(false);
     app.state.recent = vec![PathBuf::from("/项目")];
     app.state.version = Some("0.0.1".into());
     app.note_version();
-    app.notify_pinned("正在连接", NoticeAction::CancelConnect);
+    let connect = crate::app::NoticeKey::Connect;
+    app.pin_notice(connect, "正在连接", NoticeAction::CancelConnect);
     app.show_update_notice();
-    assert_eq!(app.notice.text.as_deref(), Some("正在连接"));
-    app.dismiss_notice();
-    app.notice.leaving = None;
-    app.show_update_notice();
+    assert!(app.notices.shows(connect));
     assert!(matches!(
-        &app.notice.action,
+        &app.notices.action().cloned(),
         Some(NoticeAction::ReleaseNotes(Some(previous))) if previous == "0.0.1"
     ));
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_release_notes() {
-    let notes = "## 0.2.0 · 2026-02-01\n\n### ✨ 新功能\n\n\
-- 新增「更新日志」，可在命令面板中打开（[#157](https://github.com/DEEIX-AI/Winc/issues/157)）\n\
-- 输入 `- [ ` 创建任务项\n\n### 🐛 修复\n\n- 修复预览含中文的 SVG 后内存占用偏高\n\n\
-## 0.1.0 · 2026-01-01\n\n- 第一个版本\n";
-    for dark in [false, true] {
-        let mut app = blank_app(dark);
-        let scope = crate::release_notes::Scope::All;
-        app.open_release_notes(scope.clone());
-        app.show_release_notes(crate::release_notes::select(notes, &scope, "0.2.0", ""));
-        settle(&mut app);
-        let theme = if dark { "dark" } else { "light" };
-        shoot(&mut app, &format!("release-notes-{theme}"));
-    }
 }
 
 #[test]

@@ -10,13 +10,22 @@ on:
         description: arm64 or x64
         required: true
         type: string
+      runner:
+        description: The runner label, chosen by the release workflow
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
+    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
+    # and after a maintainer approves the run. No deployment is recorded.
+    environment:
+      name: release
+      deployment: false
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
@@ -51,14 +60,21 @@ jobs:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
         run: |
           node release/common/config.mjs --output "$RUNNER_TEMP/build-config.json"
+      # The packages do not carry the remote servers. The build records their sizes and SHA-256
+      # (WINC_REMOTE_SERVERS), and the app downloads the one an SSH host needs; the remote-servers
+      # and windows-servers jobs build them once, and the server-assets job publishes them.
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
         run: |
           cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
           cargo xtask icons "target/$TARGET/release/bundle/icons"
-      # The remote server runs on Linux hosts whatever system this package is for. It is static and
-      # has no C code, so the linker bundled with Rust builds every architecture on any runner.
-      - name: Compile remote server
-        run: cargo xtask server
       - name: Bundle app
         # The external provider receives an ad-hoc app; local Apple signing is
         # completed here before either final container is assembled.

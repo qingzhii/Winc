@@ -7,11 +7,9 @@ fn log_commit_menu_checks_out_branches_picks_reverts_and_resets() {
     use crate::app::git::log::LogTarget;
     use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
 
-    let Some((mut app, root)) = git_app("git-log-ops", false) else {
+    let Some((mut app, root)) = history_app("git-log-ops", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     show_all_log(&mut app);
     paint(&mut app);
     let row_of = |app: &App, subject: &str| {
@@ -135,11 +133,9 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
     use crate::app::input::context_menu::MenuCommand;
     use winc_editor::git::Change;
 
-    let Some((mut app, root)) = git_app("git-compare", false) else {
+    let Some((mut app, root)) = history_app("git-compare", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     app.run_action(Action::GitShowLog);
     paint(&mut app);
     let row_of = |app: &App, subject: &str| {
@@ -195,7 +191,7 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
     app.log_key(&Key::Named(NamedKey::Escape));
     assert!(compare(&app).is_none());
 
-    // 分支菜单「与当前分支比较」：从 `main` 到 `feature/login`。
+    // 分支菜单「与当前分支比较」：打开分支比较，另一方是 `feature/login`。
     let feature = app
         .git
         .branches
@@ -206,8 +202,7 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
         MenuCommand::GitBranch(crate::app::git::branch::BranchOp::Compare, feature);
     choose_in_branch_menu(&mut app, compare_feature);
     let c = compare(&app).expect("在比较分支");
-    assert_eq!((c.from.as_str(), c.to.as_str()), ("main", "feature/login"));
-    assert!(!c.files.unwrap().is_empty());
+    assert_eq!(c.branches.unwrap().label, "feature/login");
 
     // 储藏：修改一个文件、新增一个文件后储藏（附说明），工作区恢复干净；菜单中列出该储藏。
     std::fs::write(root.join("src/main.rs"), "fn main() { changed(); }\n").unwrap();
@@ -250,36 +245,6 @@ fn log_compares_two_commits_or_a_branch_and_the_branch_menu_stashes() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn the_log_opens_from_the_commit_view_button_and_the_branch_menu_starts_with_fetch() {
-    use crate::app::git::branch::branch_menu;
-    use crate::app::input::context_menu::{MenuCommand, MenuEntry};
-
-    let Some((mut app, root)) = git_app("git-log-entry", false) else {
-        return;
-    };
-    // 提交视图标题行最左边的工具按钮是「Git 日志」，悬停提示带 ⌘9。
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    let (rect, target) = app.commit_parts().tools[0];
-    assert_eq!(target, CommitTarget::Log);
-    click(&mut app, (rect.x + 4.0, rect.y + 4.0));
-    assert!(app.log_active());
-
-    // 「⋯」不重复列出日志入口和同步，最上方是储藏；获取在分支选择器里，悬停提示写明作用。
-    let menu = branch_menu(&[], None, false, false);
-    assert_eq!(
-        menu.first(),
-        Some(&MenuEntry::Item(MenuCommand::GitStash, true))
-    );
-    let label = app.menu_label(MenuCommand::GitFetch);
-    assert_eq!(
-        label.subtitle.as_deref(),
-        Some("下载远程更新，不修改本地分支")
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// 日志里 `→` 转到父提交（合并提交是第一个父提交），`←` 转到子提交，先取同一条线上的；第一个
 /// 提交没有父提交。菜单里两项显示这两个键；`Tab` 进入文件列表，那里 `←` 是返回。
 #[test]
@@ -287,11 +252,9 @@ fn arrows_walk_to_parent_and_child_commits() {
     use crate::app::input::context_menu::{MenuCommand, MenuTarget};
     use crate::keymap::{self, Context};
 
-    let Some((mut app, root)) = git_app("git-log-relatives", false) else {
+    let Some((mut app, root)) = history_app("git-log-relatives", 10, false) else {
         return;
     };
-    history_repo(&root, 10);
-    app.git_refresh();
     show_all_log(&mut app);
     paint(&mut app);
     let row_of = |app: &App, subject: &str| {

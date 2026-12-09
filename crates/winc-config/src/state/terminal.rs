@@ -13,6 +13,8 @@ pub struct TerminalGroup {
     pub share: f32,
     /// 这一栏在编辑器中的位置；没有时停靠在终端面板里。
     pub editor: Option<TerminalEditor>,
+    /// 该栏是否停靠在保存时默认位置的另一侧（默认位置见 `TerminalSession::right`）。
+    pub other_dock: bool,
 }
 
 /// 一个终端标签在现场的编辑器窗格和混合标签顺序中的位置。
@@ -48,7 +50,7 @@ fn read_editor(json: &Json) -> Option<TerminalEditor> {
 
 /// 读出终端面板 `t` 中的各栏；共有 `tabs` 个标签。
 ///
-/// 只有一栏且不在编辑器中、各栏的 shell 数加起来与标签数对不上时返回空的。
+/// 只有默认面板的一栏，或各栏的 shell 总数与标签数不符时返回空列表。
 pub(super) fn read_terminal_groups(t: &BTreeMap<String, Json>, tabs: usize) -> Vec<TerminalGroup> {
     let groups: Vec<TerminalGroup> = (t.get("groups").and_then(Json::as_array))
         .into_iter()
@@ -59,24 +61,27 @@ pub(super) fn read_terminal_groups(t: &BTreeMap<String, Json>, tabs: usize) -> V
             let share = (g.get("share").and_then(Json::as_number))
                 .filter(|n| n.is_finite() && *n > 0.0)
                 .unwrap_or(1.0);
+            let editor = g.get("editor").and_then(read_editor);
             Some(TerminalGroup {
                 tabs: count as usize,
                 share: share as f32,
-                editor: g.get("editor").and_then(read_editor),
+                editor,
+                other_dock: editor.is_none()
+                    && g.get("otherDock").and_then(Json::as_bool).unwrap_or(false),
             })
         })
         .collect();
     let counted = groups.iter().map(|g| g.tabs).sum::<usize>() == tabs;
-    if counted && (groups.len() > 1 || groups.iter().any(|g| g.editor.is_some())) {
+    if counted && (groups.len() > 1 || groups.iter().any(|g| g.editor.is_some() || g.other_dock)) {
         groups
     } else {
         Vec::new()
     }
 }
 
-/// 写进状态文件的各栏；只有一个面板栏时为 `None`，不写。
+/// 写进状态文件的各栏，只有默认面板的一栏时省略。
 pub(super) fn terminal_groups_json(groups: &[TerminalGroup]) -> Option<Json> {
-    (groups.len() > 1 || groups.iter().any(|g| g.editor.is_some())).then(|| {
+    (groups.len() > 1 || groups.iter().any(|g| g.editor.is_some() || g.other_dock)).then(|| {
         let groups = groups.iter().map(|g| {
             let mut fields = vec![
                 ("tabs", Json::Number(g.tabs as f64)),
@@ -91,6 +96,8 @@ pub(super) fn terminal_groups_json(groups: &[TerminalGroup]) -> Option<Json> {
                         ("active", Json::Bool(editor.active)),
                     ]),
                 ));
+            } else if g.other_dock {
+                fields.push(("otherDock", Json::Bool(true)));
             }
             Json::object(fields)
         });

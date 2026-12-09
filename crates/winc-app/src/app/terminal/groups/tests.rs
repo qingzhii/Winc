@@ -29,31 +29,16 @@ fn panel() -> TerminalPanel {
 }
 
 #[test]
-fn groups_share_the_panel_by_their_shares_between_dividers() {
-    let card = Rect::new(10.0, 20.0, 401.0, 100.0);
-    let cards = group_cards(card, &[1.0, 1.0], false);
-    assert_eq!(cards[0], Rect::new(10.0, 20.0, 200.0, 100.0));
-    // 最后一栏铺到面板边上，不留舍入的零头。
-    assert_eq!(cards[1].x, 10.0 + 200.0 + DIVIDER);
-    assert_eq!(cards[1].right(), card.right());
-
-    let cards = group_cards(card, &[3.0, 1.0], true);
-    assert_eq!(cards[0].h, ((100.0 - DIVIDER) * 0.75_f32).floor());
-    assert_eq!(cards[1].bottom(), card.bottom());
-    assert_eq!(cards[0].w, card.w);
-}
-
-#[test]
 fn a_new_group_goes_next_to_the_focused_one_and_all_share_equally() {
     let mut t = panel();
-    t.insert_group(1);
+    t.insert_group(1, Dock::Primary);
     assert_eq!(t.group_count(), 2);
     assert_eq!(t.group_at, 0);
     t.groups[0].share = 3.0;
     // 在正在用的一栏前面加：正在用的一栏后移一位，份额重新平分。
-    t.insert_group(0);
+    t.insert_group(0, Dock::Primary);
     assert_eq!(t.group_at, 1);
-    assert_eq!(t.panel_shares(), [1.0, 1.0, 1.0]);
+    assert_eq!(t.dock_shares(Dock::Primary), [1.0, 1.0, 1.0]);
     assert_eq!(ids(&t), [vec![], vec![1, 2], vec![]]);
 }
 
@@ -61,7 +46,7 @@ fn a_new_group_goes_next_to_the_focused_one_and_all_share_equally() {
 fn swapping_groups_keeps_each_groups_tabs_and_active_tab() {
     let mut t = panel();
     t.active = 1;
-    t.insert_group(1);
+    t.insert_group(1, Dock::Primary);
     t.place_tab(1, tab(3), None);
     t.place_tab(1, tab(4), None);
     assert_eq!(ids(&t), [vec![1, 2], vec![3, 4]]);
@@ -81,9 +66,9 @@ fn swapping_groups_keeps_each_groups_tabs_and_active_tab() {
 #[test]
 fn an_emptied_focused_group_hands_focus_to_its_neighbour() {
     let mut t = panel();
-    t.insert_group(1);
+    t.insert_group(1, Dock::Primary);
     t.place_tab(1, tab(3), None);
-    t.insert_group(2);
+    t.insert_group(2, Dock::Primary);
     t.place_tab(2, tab(4), None);
     t.swap_group(1);
     t.tabs.clear();
@@ -103,7 +88,7 @@ fn an_emptied_focused_group_hands_focus_to_its_neighbour() {
 #[test]
 fn empty_groups_stay_while_tabs_are_waiting_to_be_created() {
     let mut t = panel();
-    t.insert_group(1);
+    t.insert_group(1, Dock::Primary);
     t.swap_group(1);
     t.want.push(Vec::new());
     assert!(!t.drop_empty_groups());
@@ -111,19 +96,4 @@ fn empty_groups_stay_while_tabs_are_waiting_to_be_created() {
     t.want.clear();
     assert!(t.drop_empty_groups());
     assert_eq!(t.group_count(), 1);
-}
-
-#[test]
-fn tabs_are_counted_across_groups_in_order() {
-    let mut t = panel();
-    t.place_tab(2, tab(3), None);
-    assert_eq!(t.group_count(), 3);
-    assert_eq!(ids(&t), [vec![1, 2], vec![], vec![3]]);
-    t.focus_shell(2);
-    assert_eq!(t.group_at, 2);
-    assert_eq!(t.tab().map(|tab| tab.id), Some(3));
-    t.focus_shell(1);
-    assert_eq!((t.group_at, t.active), (0, 1));
-    let all: Vec<u16> = t.all_tabs().map(|tab| tab.id).collect();
-    assert_eq!(all, [1, 2, 3]);
 }

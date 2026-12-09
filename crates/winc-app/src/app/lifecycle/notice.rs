@@ -1,12 +1,26 @@
 //! 提示条：编辑区右上角的提示、状态栏的临时消息，以及提示条上的按钮。
+//!
+//! 右上角的提示按栈排列（见 [`stack`]）：多条提示同时显示，各自到期；正在进行的事情以来源
+//! （[`NoticeKey`]）显示常驻的提示，由来源更新和撤下。显示过的提示可在快速打开面板中查看（见
+//! `history`）。
+
+use std::borrow::Cow;
 
 use winc_i18n::t;
 
 use super::*;
 
+mod history;
+pub(in crate::app) mod stack;
+
+use stack::Posted;
+pub use stack::{Logged, Notice, NoticeKey, Notices};
+
 /// 点击提示条按钮后执行的操作。
 #[derive(Debug, Clone, PartialEq)]
 pub enum NoticeAction {
+    /// 启用提示中列出的服务器。
+    EnableLsp(crate::app::lsp::ServerKey),
     /// 「查看输出」：在只读标签中打开格式化工具的完整输出。
     ShowOutput(String),
     /// 「安装方法」：在只读标签中打开各个格式化工具的安装说明。
@@ -55,18 +69,6 @@ pub enum NoticeKind {
     Error,
 }
 
-/// 到期后正在淡出的提示条。
-pub struct NoticeGhost {
-    /// 提示的种类。
-    pub kind: NoticeKind,
-    /// 提示的消息。
-    pub message: String,
-    /// 按钮上的文字；没有按钮时为 `None`。
-    pub label: Option<&'static str>,
-    /// 淡出的动画时钟。
-    pub clock: Clock,
-}
-
 impl NoticeAction {
     /// 是否这条提示说明的事情正在进行：提示条上显示转动的图标，而不是提醒图标。
     pub fn in_progress(&self) -> bool {
@@ -76,6 +78,7 @@ impl NoticeAction {
     /// 按钮上显示的文字。
     pub fn label(&self) -> &'static str {
         match self {
+            NoticeAction::EnableLsp(_) => t!("lsp-enable"),
             NoticeAction::ShowOutput(_) | NoticeAction::GitOutput | NoticeAction::SvnOutput => {
                 t!("workspace-notice-show-output")
             }
@@ -98,8 +101,20 @@ impl NoticeAction {
     }
 }
 
-/// 状态栏消息（由 [`App::flash`] 设置）显示的时间（4 秒）。
+/// 状态栏消息（由 [`App::flash`] 设置）至少显示的时间（4 秒）。
 pub(in crate::app) const FLASH_DURATION: Duration = Duration::from_secs(4);
+
+/// 状态栏消息最长显示的时间（10 秒）：再长的消息也不长时间占用状态栏。
+const FLASH_LONGEST: Duration = Duration::from_secs(10);
+
+/// 状态栏消息中每个非 ASCII 字符（汉字）所需的阅读时间（200 毫秒）。
+///
+/// 按常见的中文阅读速度（每秒约 5 字）估算；ASCII 字符按英文的阅读速度（每秒约 15 个字母）
+/// 估算，见 [`FLASH_PER_ASCII`]。
+const FLASH_PER_CHAR: Duration = Duration::from_millis(200);
+
+/// 状态栏消息中每个 ASCII 字符所需的阅读时间（70 毫秒，每秒约 15 个字母）。
+const FLASH_PER_ASCII: Duration = Duration::from_millis(70);
 
 /// 编辑区右上角提示条显示的时间（5 秒）。
 const NOTICE_DURATION: Duration = Duration::from_secs(5);
@@ -108,28 +123,60 @@ const NOTICE_DURATION: Duration = Duration::from_secs(5);
 const NOTICE_ACTION_DURATION: Duration = Duration::from_secs(10);
 
 impl App {
-    /// 在状态栏显示一条临时消息，显示时间为 [`FLASH_DURATION`]，用于操作结果和一般提示。
+    /// 在状态栏显示一条临时消息，用于操作结果和一般提示；显示时间见 [`flash_duration`]。
     ///
     /// 隐藏状态栏时改用右上角的提示（[`App::notify`]），否则这条消息看不到。
     pub(crate) fn flash(&mut self, message: impl Into<String>) {
         if !self.status_bar_shown() {
-            self.notify(NoticeKind::Info, message);
+            self.post_notice(Posted {
+                key: Some(NoticeKey::Flash),
+                kind: NoticeKind::Info,
+                text: message.into(),
+                detail: None,
+                action: None,
+                life: Some(NOTICE_DURATION),
+            });
             return;
         }
-        self.status.message = Some(message.into());
-        self.status.until = Some(Instant::now() + FLASH_DURATION);
+        let message = message.into();
+        self.status.until = Some(Instant::now() + flash_duration(&message));
+        self.status.message = Some(message);
         self.request_redraw();
+    }
+
+    /// 返回状态栏左侧显示的消息：等待两段组合键的第二段时显示其提示，其次是临时消息，最后是
+    /// 正在进行的事情（格式化、发送请求）。
+    ///
+    /// 组合键和正在进行的事情由各自的状态决定，结束时消息随之消失，不会被临时消息覆盖后丢失。
+    pub(crate) fn status_text(&self) -> Option<Cow<'_, str>> {
+        if let Some(hint) = self.chord_hint() {
+            return Some(Cow::Owned(hint));
+        }
+        // 就地重命名期间显示确认与取消的按键，确认之后显示正在等待服务器应答。
+        if let Some(committed) = self.lsp_rename_state() {
+            return Some(Cow::Borrowed(match committed {
+                true => t!("lsp-renaming"),
+                false => t!("lsp-rename-hint"),
+            }));
+        }
+        if let Some(message) = &self.status.message {
+            return Some(Cow::Borrowed(message));
+        }
+        let format = self.format_in_progress().map(|task| match task {
+            winc_editor::format::Task::Format => t!("workspace-status-formatting"),
+            winc_editor::format::Task::Fix => t!("workspace-status-fixing"),
+        });
+        let busy = format.or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
+        busy.map(Cow::Borrowed)
     }
 
     /// 清除 [`App::flash`] 显示的消息：状态已经变化，消息不再成立时调用。
     ///
-    /// 隐藏状态栏时消息显示在提示条上，清除提示条。
+    /// 隐藏状态栏时消息显示在提示条上，收起这一条提示。
     pub(crate) fn clear_flash(&mut self) {
         self.status.message = None;
         self.status.until = None;
-        if !self.status_bar_shown() {
-            self.clear_notice();
-        }
+        self.dismiss_notice(NoticeKey::Flash);
         self.request_redraw();
     }
 
@@ -137,18 +184,15 @@ impl App {
     /// 冲突、未保存等需要用户注意的情况。
     ///
     /// 出错消息统一写成「无法……：原因」。
-    pub(in crate::app) fn notify(&mut self, kind: NoticeKind, message: impl Into<String>) {
-        // 换一条消息时重新播放入场动画；同一条消息再来一次只延长显示时间，不重新播放。
-        let message = message.into();
-        if self.notice.text.as_deref() != Some(message.as_str()) || self.notice.kind != kind {
-            self.notice.entering = self.clock(POPUP_IN);
-        }
-        self.notice.kind = kind;
-        self.notice.text = Some(message);
-        self.notice.until = Some(Instant::now() + NOTICE_DURATION);
-        self.notice.action = None;
-        self.notice.leaving = None;
-        self.request_redraw();
+    pub(crate) fn notify(&mut self, kind: NoticeKind, message: impl Into<String>) {
+        self.post_notice(Posted {
+            key: None,
+            kind,
+            text: message.into(),
+            detail: None,
+            action: None,
+            life: Some(NOTICE_DURATION),
+        });
     }
 
     /// 返回 `shown`，即系统的提示框或面板是否弹出了。
@@ -169,44 +213,113 @@ impl App {
         message: impl Into<String>,
         action: NoticeAction,
     ) {
-        self.notify(kind, message);
-        self.notice.until = Some(Instant::now() + NOTICE_ACTION_DURATION);
-        self.notice.action = Some(action);
+        self.post_notice(Posted {
+            key: None,
+            kind,
+            text: message.into(),
+            detail: None,
+            action: Some(action),
+            life: Some(NOTICE_ACTION_DURATION),
+        });
     }
 
-    /// 显示带一个按钮的提示并一直保留：用于正在进行、不知道何时结束的事情，结束时由调用方
-    /// 用 [`App::dismiss_notice`] 收起。被别的提示替换后不再恢复。
-    pub(in crate::app) fn notify_pinned(
+    /// 显示带一个按钮的提示，消息下方以次要文字显示一行说明 `detail`，例如操作的风险；显示时间
+    /// 为 [`NOTICE_ACTION_DURATION`]。
+    pub(in crate::app) fn notify_detailed(
         &mut self,
+        kind: NoticeKind,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        action: NoticeAction,
+    ) {
+        self.post_notice(Posted {
+            key: None,
+            kind,
+            text: message.into(),
+            detail: Some(detail.into()),
+            action: Some(action),
+            life: Some(NOTICE_ACTION_DURATION),
+        });
+    }
+
+    /// 显示来源为 `key`、带一个按钮的常驻提示：用于正在进行、不知道何时结束的事情。
+    ///
+    /// 该来源已有提示时原地替换文字和按钮；结束时由来源用 [`App::dismiss_notice`] 收起。
+    pub(in crate::app) fn pin_notice(
+        &mut self,
+        key: NoticeKey,
         message: impl Into<String>,
         action: NoticeAction,
     ) {
-        self.notify_with(NoticeKind::Info, message, action);
-        self.notice.until = None;
+        self.post_notice(Posted {
+            key: Some(key),
+            kind: NoticeKind::Info,
+            text: message.into(),
+            detail: None,
+            action: Some(action),
+            life: None,
+        });
     }
 
-    /// 收起当前的提示。
-    pub(in crate::app) fn dismiss_notice(&mut self) {
-        self.clear_notice();
+    /// 收起来源为 `key` 的提示；没有该来源的提示时不做任何事。
+    pub(in crate::app) fn dismiss_notice(&mut self, key: NoticeKey) {
+        let clock = self.clock(POPUP_OUT);
+        if self.notices.dismiss(key, clock) {
+            self.request_redraw();
+        }
+    }
+
+    /// 收起编号为 `id` 的提示（点击提示条上的关闭按钮）。
+    pub(in crate::app) fn close_notice(&mut self, id: u64) {
+        let clock = self.clock(POPUP_OUT);
+        if self.notices.close(id, clock) {
+            self.request_redraw();
+        }
+    }
+
+    /// 显示提示 `posted`，返回提示的编号。
+    fn post_notice(&mut self, posted: Posted) -> u64 {
+        let enter = self.clock(POPUP_IN);
+        let leave = self.clock(POPUP_OUT);
+        let id = self.notices.post(posted, Instant::now(), enter, leave);
         self.request_redraw();
+        id
     }
 
-    /// 收起提示条，返回它的文字和按钮操作；清除提示的各处都经过这里，避免漏掉某个字段。
-    pub(super) fn clear_notice(&mut self) -> (Option<String>, Option<NoticeAction>) {
-        self.notice.until = None;
-        self.hits.notice_button = None;
-        self.hits.notice_card = None;
-        self.notice.entering = None;
-        (self.notice.text.take(), self.notice.action.take())
+    /// 执行最新一条提示上按钮对应的操作（测试中代替点击）。
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_top_notice_action(&mut self) {
+        if let Some(id) = self.notices.top().map(|notice| notice.id) {
+            self.run_notice_action(id);
+        }
     }
 
-    /// 执行提示条上按钮对应的操作，并收起提示。
-    pub(in crate::app) fn run_notice_action(&mut self) {
-        let Some(action) = self.notice.action.take() else {
-            return;
-        };
-        self.clear_notice();
+    /// 处理提示的到期：指针停在提示上时推迟到期，到期的提示原地淡出；返回下一次到期的时刻。
+    pub(in crate::app) fn notice_tick(&mut self, now: Instant) -> Option<Instant> {
+        if matches!(
+            self.pointer.hover,
+            Hover::Notice(_) | Hover::NoticeButton(_) | Hover::NoticeClose(_)
+        ) {
+            self.notices.hold(now);
+        }
+        let clock = self.clock(POPUP_OUT);
+        if self.notices.expire(now, clock) {
+            self.request_redraw();
+        }
+        self.notices.next_due()
+    }
+
+    /// 执行编号为 `id` 的提示上按钮对应的操作，并收起该提示。
+    pub(in crate::app) fn run_notice_action(&mut self, id: u64) {
+        if let Some(action) = self.notices.take_action(id) {
+            self.perform_notice_action(action);
+        }
+    }
+
+    /// 执行提示上的按钮 `action` 对应的操作。
+    fn perform_notice_action(&mut self, action: NoticeAction) {
         match action {
+            NoticeAction::EnableLsp(key) => self.enable_lsp(key),
             NoticeAction::ShowOutput(text) => {
                 self.editor
                     .show_output(t!("workspace-format-output-title"), &text);
@@ -240,18 +353,30 @@ impl App {
     }
 }
 
-/// 右上角提示条的状态：文字、按钮、显示期限以及出现和消失的过渡。
-#[derive(Default)]
-pub struct Notice {
-    /// 编辑区右上角需要用户注意的提示。
-    pub(crate) text: Option<String>,
-    /// 提示的种类。
-    pub(crate) kind: NoticeKind,
-    pub(in crate::app) until: Option<Instant>,
-    /// 提示条上的按钮。
-    pub(crate) action: Option<NoticeAction>,
-    /// 提示条出现的动画；结束后为 `None`。
-    pub(crate) entering: Option<crate::app::animation::Clock>,
-    /// 到期后正在淡出的提示条：消息、按钮文字和消失的动画。
-    pub(crate) leaving: Option<NoticeGhost>,
+/// 返回状态栏消息 `message` 显示的时间：按阅读所需的时间计，不短于 [`FLASH_DURATION`]，
+/// 不长于 [`FLASH_LONGEST`]。
+fn flash_duration(message: &str) -> Duration {
+    let reading: Duration = (message.chars())
+        .map(|c| {
+            if c.is_ascii() {
+                FLASH_PER_ASCII
+            } else {
+                FLASH_PER_CHAR
+            }
+        })
+        .sum();
+    reading.clamp(FLASH_DURATION, FLASH_LONGEST)
+}
+
+/// 一条提示在本帧的位置，绘制时记录。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoticeHit {
+    /// 提示的编号。
+    pub(crate) id: u64,
+    /// 提示条的矩形。
+    pub(crate) card: Rect,
+    /// 按钮的矩形；没有按钮时为 `None`。
+    pub(crate) button: Option<Rect>,
+    /// 关闭按钮的矩形；正在进行的事情的提示没有关闭按钮，为 `None`。
+    pub(crate) close: Option<Rect>,
 }

@@ -2,26 +2,6 @@
 
 use super::*;
 
-/// 测试用：按弹出目录菜单时的做法画好图标，取出 `names`（名字，是否目录）各项的图标。
-pub(in crate::app) fn menu_icons_for(app: &mut App, names: &[(&str, bool)]) -> Vec<Option<Image>> {
-    let icons = app.folder_icons();
-    FOLDER_ICONS.set(icons);
-    let out = names.iter().map(|&(n, d)| folder_icon(n, d)).collect();
-    FOLDER_ICONS.set(None);
-    out
-}
-
-#[test]
-fn a_crumb_lists_itself_and_the_file_lists_its_folder() {
-    let file = Path::new("/p/src/main.rs");
-    assert_eq!(crumb_folder(Path::new("/p"), file), Some(Path::new("/p")));
-    assert_eq!(
-        crumb_folder(Path::new("/p/src"), file),
-        Some(Path::new("/p/src"))
-    );
-    assert_eq!(crumb_folder(file, file), Some(Path::new("/p/src")));
-}
-
 #[test]
 fn huge_folders_are_cut_short_with_a_note() {
     let dir = std::env::temp_dir().join(format!("winc-folder-menu-{}", std::process::id()));

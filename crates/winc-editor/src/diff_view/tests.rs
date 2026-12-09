@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod wrap;
+
 fn view(old: &str, new: &str) -> DiffView {
     let language = winc_syntax::detect("a.rs");
     DiffView::new(
@@ -55,50 +57,6 @@ fn a_long_deletion_in_the_middle_is_scrolled_through_line_by_line() {
     assert_eq!(v.pos_of(LEFT, 55.0), 55.0);
     // 屏幕第四行位于删除的段内，当前改动为该段。
     assert_eq!(v.current_hunk(40.0), Some(0));
-}
-
-#[test]
-fn a_long_deletion_at_the_end_can_still_be_scrolled_through() {
-    // 删除了 HEAD 末尾的 80 行：右侧只有 20 行，滚动范围按左侧计算，左侧可以滚动到末尾。
-    let mut v = view(&numbered(100), &numbered(20));
-    v.set_collapse(false, 0);
-    assert_eq!(v.row_count(), 20);
-    assert_eq!(v.scroll_rows(), 100);
-    // 可见 30 行、滚动到底（末尾保留四成屏高）：左侧同样停在末尾，最后一行位于六成屏高处。
-    let left = v.left_scroll(100.0 - 0.6 * 30.0, 30.0);
-    assert!((left - 82.0).abs() < 0.01, "{left}");
-    // 滚动一行时左侧同样移动一行，不按比例压缩为一次跳过。
-    let a = v.left_scroll(40.0, 30.0);
-    let b = v.left_scroll(41.0, 30.0);
-    assert!((b - a - 1.0).abs() < 0.01, "{a} {b}");
-
-    // 末尾新增的行位于右侧，本身即可滚动到达，滚动范围不额外增加。
-    let v = view(&numbered(20), &numbered(100));
-    assert_eq!(v.scroll_rows(), v.row_count());
-}
-
-#[test]
-#[allow(clippy::single_range_in_vec_init)]
-fn each_side_lists_its_own_lines_without_padding() {
-    let v = view("a\nb\nc\n", "a\nB\nX\nc\n");
-    assert_eq!(
-        v.rows[LEFT],
-        [line(0, None), line(1, Some(0)), line(2, None)]
-    );
-    assert_eq!(
-        v.rows[RIGHT],
-        [
-            line(0, None),
-            line(1, Some(0)),
-            line(2, Some(0)),
-            line(3, None)
-        ]
-    );
-    assert_eq!(v.hunk_rows, [vec![1..2], vec![1..3]]);
-    assert_eq!(v.stats(), (2, 1));
-    // 纯删除：右侧是插入位置上的空区间。
-    let v = view("a\nb\nc\n", "a\nc\n");
-    assert_eq!(v.hunk_rows, [vec![1..2], vec![1..1]]);
 }
 
 #[test]
@@ -201,30 +159,6 @@ fn left_side_follows_the_right_around_hunks() {
 }
 
 #[test]
-fn pinned_lines_stay_visible_with_only_their_context() {
-    let old = numbered(80);
-    let mut v = view(&old, &old.replace("line 40\n", "forty\n"));
-    // 还原后整个文件没有改动，不折叠；之后修改相距较远的两处，使两处之间的未改动内容很长。
-    v.set_new_text(Rope::from_str(
-        &old.replace("line 5\n", "five\n")
-            .replace("line 75\n", "seventy-five\n"),
-    ));
-    v.pin_new(40..41);
-    let row = v.row_of_new(40);
-    assert_eq!(v.line_at(RIGHT, row), Some(40));
-    // 固定显示的行上下各显示 `CONTEXT` 行，更外侧仍然折叠。
-    assert!(matches!(
-        v.rows[RIGHT][row - CONTEXT - 1],
-        SideRow::Fold { .. }
-    ));
-    assert!(matches!(
-        v.rows[RIGHT][row + CONTEXT + 1],
-        SideRow::Fold { .. }
-    ));
-    assert_eq!(v.line_at(LEFT, v.row_of(LEFT, 40)), Some(40));
-}
-
-#[test]
 fn pinned_lines_follow_edits_above_them() {
     let old = numbered(80);
     let changed = old
@@ -244,32 +178,11 @@ fn pinned_lines_follow_edits_above_them() {
 }
 
 #[test]
-fn both_sides_start_at_the_top_when_the_file_starts_with_a_change() {
-    // 开头的改动左侧 1 行、右侧 5 行：右侧位于开头时左侧同样位于开头。
-    let old = numbered(60);
-    let new = format!("a\nb\nc\nd\n{}", old.replacen("line 0\n", "zero\n", 1));
-    let v = view(&old, &new);
-    assert_eq!(v.left_scroll(0.0, 20.0), 0.0);
-}
-
-#[test]
 fn identical_texts_have_no_hunks_and_no_folds() {
     let text = numbered(50);
     let v = view(&text, &text);
     assert!(v.is_identical());
     assert_eq!(v.row_count(), 50);
-}
-
-#[test]
-#[allow(clippy::single_range_in_vec_init)]
-fn inline_marks_split_per_line() {
-    let v = view("let a = 1;\nlet b = 2;\n", "let a = 10;\nlet c = 2;\n");
-    let marks = v.inline[0].as_ref().unwrap();
-    assert_eq!(marks.old, [vec![8..9], vec![4..5]]);
-    assert_eq!(marks.new, [vec![8..10], vec![4..5]]);
-    // 纯新增没有逐词标记。
-    let v = view("a\n", "a\nb\n");
-    assert_eq!(v.inline, [None]);
 }
 
 #[test]
@@ -379,102 +292,6 @@ mod measure {
 }
 
 #[test]
-fn wrapping_gives_each_part_of_a_long_line_its_own_row() {
-    let long = "word ".repeat(10);
-    let text = format!("short\n{long}\nend\n");
-    let mut view = view(&text, &format!("{text}added\n"));
-    assert_eq!(view.rows[LEFT].len(), 3);
-    assert!(view.set_wrap(Some((20, 4))));
-    assert!(view.is_wrapping());
-    assert!(!view.set_wrap(Some((20, 4))));
-
-    // 未改动的行两侧断行结果相同，行数相等。
-    let parts = view.breaks(LEFT, 1).rows();
-    assert!(parts > 1);
-    assert_eq!(view.rows[LEFT].len(), 2 + parts);
-    assert_eq!(view.rows[RIGHT].len(), 3 + parts);
-    assert_eq!(
-        view.rows[LEFT][2],
-        SideRow::Line {
-            line: 1,
-            hunk: None,
-            part: 1
-        }
-    );
-
-    // 改动的显示行和滚动位置随断行增加的段数相应后移。
-    assert_eq!(view.hunk_rows[RIGHT][0], 2 + parts..3 + parts);
-    assert_eq!(view.row_at(RIGHT, (2 + parts) as f64), (2 + parts) as f64);
-
-    // 按行号查找得到第一段，按字符查找得到该字符所在的段。
-    assert_eq!(view.row_of(LEFT, 1), 1);
-    let second = view.breaks(LEFT, 1).start_of(1);
-    assert_eq!(view.row_of_col(LEFT, 1, second), 2);
-    assert_eq!(view.row_of_col(LEFT, 1, 0), 1);
-
-    assert!(view.set_wrap(None));
-    assert_eq!(view.rows[LEFT].len(), 3);
-}
-
-#[test]
-fn a_cell_in_a_wrapped_row_maps_to_the_whole_line() {
-    let long = format!("    {}", "word ".repeat(10));
-    let mut view = view(&format!("{long}\n"), &format!("{long}\nmore\n"));
-    view.set_wrap(Some((20, 4)));
-    let breaks = view.breaks(LEFT, 0);
-    assert_eq!(breaks.indent, 4);
-    let start = breaks.start_of(1);
-
-    // 第一段的显示列不变；第二段先减去缩进，再加上该段开头的显示列。
-    assert_eq!(view.cell_in_row(LEFT, 0, 3), 3);
-    assert_eq!(view.cell_in_row(LEFT, 1, 4), start);
-    assert_eq!(view.cell_in_row(LEFT, 1, 6), start + 2);
-    assert_eq!(view.cell_in_row(LEFT, 1, 0), start);
-    // 超出该段时不进入下一段。
-    let next = breaks.start_of(2);
-    assert!(view.cell_in_row(LEFT, 1, 1000) < next);
-
-    // 不换行时显示列保持不变。
-    view.set_wrap(None);
-    assert_eq!(view.cell_in_row(LEFT, 0, 7), 7);
-}
-
-#[test]
-fn the_top_row_maps_back_to_its_scroll_position() {
-    // 一段删除使两侧行数不等：位于开头半屏内、删除处、删除之后时都能正确反算。
-    let old = numbered(100);
-    let new: String = old
-        .lines()
-        .enumerate()
-        .filter(|(i, _)| !(30..80).contains(i))
-        .map(|(_, l)| format!("{l}\n"))
-        .collect();
-    let mut v = view(&old, &new);
-    v.set_collapse(false, 0);
-    for row in [0.0, 5.0, 19.5, 20.0, 30.0, 40.25] {
-        let pos = v.pos_of_top(RIGHT, row, 20.0);
-        assert!(
-            (v.side_scroll(RIGHT, pos, 20.0) - row).abs() < 0.01,
-            "{row}"
-        );
-    }
-}
-
-#[test]
-fn folded_rows_are_not_wrapped_and_a_rebuilt_view_keeps_wrapping() {
-    let long = "word ".repeat(10);
-    let lines: String = (0..40).map(|i| format!("{long}{i}\n")).collect();
-    let mut first = view(&lines, &format!("{lines}added\n"));
-    first.set_wrap(Some((20, 4)));
-    assert!(matches!(first.rows[LEFT][0], SideRow::Fold { .. }));
-
-    let mut next = view(&lines, &format!("{lines}other\n"));
-    next.inherit(&first);
-    assert!(next.is_wrapping());
-    assert_eq!(next.rows[LEFT].len(), first.rows[LEFT].len());
-}
-
-#[test]
 fn the_unified_layout_lists_old_rows_before_new_rows() {
     let old = "same\nold 1\nold 2\nsame\ngone\nsame\n";
     let new = "same\nnew 1\nsame\nsame\nadded\n";
@@ -513,70 +330,4 @@ fn the_unified_layout_lists_old_rows_before_new_rows() {
     v.set_unified(false);
     assert_eq!(v.scroll_rows(), side_by_side.scroll_rows());
     assert_eq!(v.rows, side_by_side.rows);
-}
-
-#[test]
-fn a_unified_view_stays_unified_after_comparing_again() {
-    let mut a = view("one\ntwo\n", "one\nTWO\n");
-    a.set_unified(true);
-    let mut b = view("one\ntwo\n", "one\ntwo!\n");
-    b.inherit(&a);
-    assert!(b.is_unified());
-    assert_eq!(b.scroll_rows(), 3);
-}
-
-#[test]
-fn marks_covering_every_visible_character_cover_the_line() {
-    let chars: Vec<char> = "  let a = 1;  ".chars().collect();
-    // 缩进和行尾空白无需标记，行中间的空格可以分属不同的标记区间。
-    assert!(marks_cover_line(&chars, std::slice::from_ref(&(2..12))));
-    assert!(marks_cover_line(&chars, &[2..5, 6..7, 8..9, 10..12]));
-    assert!(!marks_cover_line(&chars, std::slice::from_ref(&(10..11))));
-    assert!(!marks_cover_line(&chars, &[]));
-    assert!(!marks_cover_line(
-        &[' ', ' '],
-        std::slice::from_ref(&(0..2))
-    ));
-}
-
-#[test]
-fn fold_rows_pair_the_same_gap_on_both_sides() {
-    let old: String = (0..40).map(|i| format!("line {i}\n")).collect();
-    let new = old.replace("line 20\n", "line 20\nextra\nmore\n");
-    let view = view(&old, &new);
-    assert_eq!(view.fold_rows.len(), 2);
-    let (left, right) = view.fold_rows[1];
-    assert!(matches!(view.rows[LEFT][left], SideRow::Fold { .. }));
-    assert!(matches!(view.rows[RIGHT][right], SideRow::Fold { .. }));
-    // 第二段折叠行在新增的两行之后：右侧比左侧靠后两行。
-    assert_eq!(right, left + 2);
-}
-
-/// 换成另一个文件的差异时，追溯的开关作为一个整体沿用：新建文件只有右侧开着，换到改动的
-/// 文件后两侧都开；新的一侧不能追溯时不开。
-#[test]
-fn blame_is_kept_as_one_switch() {
-    let language = winc_syntax::detect("a.rs");
-    let source = |rev: &str| BlameSource {
-        root: "/repo".into(),
-        path: "a.rs".into(),
-        rev: Some(rev.to_owned()),
-    };
-    let side = |text: &str, rev: &str| DiffSide::new(rev, text, None, language);
-    let mut added = DiffView::new(
-        side("", "a").with_missing(true).with_blame(source("a")),
-        side("x\n", "b").with_blame(source("b")),
-    );
-    added.blamed = [false, true];
-    let mut changed = DiffView::new(
-        side("x\n", "a").with_blame(source("a")),
-        side("y\n", "b").with_blame(source("b")),
-    );
-    changed.keep_blame(&added);
-    assert_eq!(changed.blamed, [true, true]);
-    added.keep_blame(&changed);
-    assert_eq!(added.blamed, [false, true]);
-    changed.blamed = [false, false];
-    added.keep_blame(&changed);
-    assert_eq!(added.blamed, [false, false]);
 }

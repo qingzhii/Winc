@@ -4,7 +4,7 @@ Name:           winc
 Version:        %{winc_version}
 Release:        1
 Summary:        A lighter, faster desktop code editor
-License:        Apache-2.0
+License:        GPL-3.0-or-later
 URL:            https://winc.si
 ExclusiveArch:  x86_64 aarch64
 
@@ -23,15 +23,12 @@ Requires:       libxkbcommon-x11.so.0()(64bit)
 Requires:       libwayland-client.so.0()(64bit)
 Recommends:     (dejavu-sans-fonts or dejavu-fonts)
 
-# Ship the release binaries as built: no stripping and no debug package. The remote servers are
-# static programs for two architectures, uploaded to other hosts and never run here.
+# Ship the release binaries as built: no stripping and no debug package.
 %global debug_package %{nil}
 # There is no %changelog to take a build date from; the release notes live on winc.si.
 %global source_date_epoch_from_changelog 0
 %global __os_install_post %{nil}
 %global _build_id_links none
-%global __requires_exclude_from ^%{_prefix}/lib/winc/.*$
-%global __provides_exclude_from ^%{_prefix}/lib/winc/.*$
 
 %description
 A native Rust editor with its own rendering engine, Git integration and terminal.
@@ -39,7 +36,6 @@ A native Rust editor with its own rendering engine, Git integration and terminal
 %install
 src=%{winc_files}
 install -Dm755 "$src/winc" "$src/winc-pty" -t %{buildroot}%{_bindir}
-install -Dm755 "$src"/winc-server-Linux-* -t %{buildroot}%{_prefix}/lib/winc
 install -Dm644 "$src/winc.desktop" "$src/winc-url-handler.desktop" \
   -t %{buildroot}%{_datadir}/applications
 install -Dm644 "$src/winc.png" %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/winc.png
@@ -54,7 +50,6 @@ install -Dm644 "$src/LICENSE" "$src/NOTICE" -t %{buildroot}%{_datadir}/licenses/
 %files
 %{_bindir}/winc
 %{_bindir}/winc-pty
-%{_prefix}/lib/winc
 %{_datadir}/applications/winc.desktop
 %{_datadir}/applications/winc-url-handler.desktop
 %{_datadir}/icons/hicolor/256x256/apps/winc.png

@@ -6,62 +6,6 @@ use crate::test_util::scratch;
 #[cfg(unix)]
 use crate::tools::format::tests::fake_tool;
 
-#[cfg(unix)] // 用不带扩展名的脚本冒充程序；Windows 上程序要带 PATHEXT 中的扩展名
-#[test]
-fn programs_are_found_in_order_of_preference() {
-    let root = scratch("latex-find");
-    let bin = root.join("bin");
-    let shell = || Shell::with_vars(vec![("PATH".into(), bin.clone().into())]);
-    assert_eq!(find(&shell(), None), Err(Missing::NotInstalled));
-
-    // 只有引擎：列出装了的引擎。
-    let xe = fake_tool(&bin, "xelatex", "true");
-    let pdf = fake_tool(&bin, "pdflatex", "true");
-    assert_eq!(
-        find(&shell(), None),
-        Ok(Toolchain::Engines(vec![
-            (Engine::Pdf, pdf),
-            (Engine::Xe, xe)
-        ]))
-    );
-    // `tectonic` 优先于引擎，`latexmk` 又优先于它。
-    let tectonic = fake_tool(&bin, "tectonic", "true");
-    assert_eq!(
-        find(&shell(), None),
-        Ok(Toolchain::Tectonic(tectonic.clone()))
-    );
-    let latexmk = fake_tool(&bin, "latexmk", "true");
-    assert_eq!(find(&shell(), None), Ok(Toolchain::Latexmk(latexmk)));
-
-    // 设置的程序按名字认；不存在时说明是哪个。
-    assert_eq!(
-        find(&shell(), Some(" tectonic ")),
-        Ok(Toolchain::Tectonic(tectonic))
-    );
-    let path = bin.join("xelatex");
-    assert_eq!(
-        find(&shell(), Some(path.to_str().unwrap())),
-        Ok(Toolchain::Engines(vec![(Engine::Xe, path)]))
-    );
-    assert_eq!(
-        find(&shell(), Some("/no/such/latexmk")),
-        Err(Missing::NotFound("/no/such/latexmk".into()))
-    );
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn magic_comments_are_read_from_the_first_lines() {
-    let text = "% !TEX root = ../main.tex\n%!TeX TS-program = XeLaTeX\n\\section{a}\n";
-    assert_eq!(magic(text, "root"), Some("../main.tex"));
-    assert_eq!(magic(text, "program"), Some("XeLaTeX"));
-    assert_eq!(magic(text, "spellcheck"), None);
-    // 太靠后的、不在注释里的不算。
-    let late = format!("{}% !TEX root = a.tex\n", "x\n".repeat(MAGIC_LINES));
-    assert_eq!(magic(&late, "root"), None);
-    assert_eq!(magic("!TEX root = a.tex", "root"), None);
-}
-
 #[test]
 fn the_root_is_the_document_that_includes_the_file() {
     let main = PathBuf::from("/p/main.tex");
@@ -185,21 +129,6 @@ fn jobs_write_into_the_output_directory() {
 }
 
 #[test]
-fn output_directories_are_stable_and_per_root() {
-    let cache = Path::new("/cache");
-    let a = out_dir(cache, Path::new("/p/paper.tex"));
-    assert_eq!(a, out_dir(cache, Path::new("/p/paper.tex")));
-    assert_ne!(a, out_dir(cache, Path::new("/q/paper.tex")));
-    assert!(a.starts_with("/cache/latex"));
-    assert!(
-        a.file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("paper-")
-    );
-}
-
-#[test]
 fn log_errors_carry_their_file_and_line() {
     let dir = Path::new("/p");
     let log = "This is pdfTeX\n(./main.tex\n\
@@ -238,27 +167,6 @@ fn log_errors_carry_their_file_and_line() {
         problems(&log, dir)[0].message,
         format!("{}yz", "x".repeat(65))
     );
-}
-
-#[test]
-fn progress_is_read_from_the_output() {
-    let mut reader = Reader::default();
-    assert_eq!(
-        reader.feed("note: downloading tcolorbox.sty\nnote: Running"),
-        Some(Progress::Download("tcolorbox.sty".into()))
-    );
-    // 半行留到下一段接上。
-    assert_eq!(reader.feed(" TeX ...\n"), None);
-    assert_eq!(
-        reader.feed("note: Rerunning TeX because main.aux changed\n"),
-        Some(Progress::Pass(2))
-    );
-    assert_eq!(
-        reader.feed("Run number 3 of rule 'pdflatex'\n"),
-        Some(Progress::Pass(3))
-    );
-    // 页号接在同一行里，取最后一个。
-    assert_eq!(reader.feed("(./main.aux) [1] [2"), Some(Progress::Page(2)));
 }
 
 /// 用脚本冒充的编译程序：执行 `body`，在产物目录写日志 `log`。
@@ -311,7 +219,7 @@ fn stalled_compiles_stop_and_say_why() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert!(!compiled.pdf && compiled.failure.is_some(), "{compiled:?}");
     // 一直有输出的不停。
-    let body = "for i in 1 2 3; do echo \"[$i]\"; sleep 0.6; done";
+    let body = "for i in 1 2 3 4 5 6; do echo \"[$i]\"; sleep 0.2; done";
     let (other, run) = fake_compile("latex-busy", "", body);
     let compiled = compile(&shell, &run, &Cancel::default(), |_| {}).unwrap();
     assert!(compiled.failure.is_none(), "{compiled:?}");

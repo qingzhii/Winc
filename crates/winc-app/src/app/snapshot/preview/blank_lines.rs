@@ -31,74 +31,6 @@ fn press(app: &mut App, key: NamedKey, cmd: bool) {
 }
 
 #[test]
-fn extra_blank_lines_show_and_hold_the_caret() {
-    let (mut app, dir) = live_doc("md-blank-lines", "甲\n\n乙\n\n\n\n丙\n");
-    let laid = app.preview.markdown.layout.as_ref().unwrap();
-    assert_eq!(laid.blocks.len(), 5);
-    // 「乙」与「丙」之间多出两个空行，比「甲」「乙」之间多两行的高度。
-    let (one, three) = (laid.tops[1] - laid.tops[0], laid.tops[4] - laid.tops[1]);
-    assert!(three - one > laid.key.base * 2.0, "{one} {three}");
-
-    put_caret(&mut app, "乙", true);
-    let mut ys = vec![caret_screen_y(&app)];
-    for expected in ["乙\n\n|\n\n丙", "乙\n\n\n|\n丙", "乙\n\n\n\n|丙"] {
-        press(&mut app, NamedKey::ArrowRight, false);
-        assert!(with_caret(&app).contains(expected), "{}", with_caret(&app));
-        ys.push(caret_screen_y(&app));
-    }
-    assert!(
-        ys.is_sorted() && ys.windows(2).all(|w| w[1] > w[0]),
-        "{ys:?}"
-    );
-    press(&mut app, NamedKey::ArrowLeft, false);
-    assert!(
-        with_caret(&app).contains("乙\n\n\n|\n丙"),
-        "{}",
-        with_caret(&app)
-    );
-    press(&mut app, NamedKey::ArrowUp, false);
-    assert!(
-        with_caret(&app).contains("乙\n\n|\n\n丙"),
-        "{}",
-        with_caret(&app)
-    );
-
-    // 退格逐行去掉空行：第一个空行上时光标回到上一段的末尾。
-    put_caret(&mut app, "丙", false);
-    press(&mut app, NamedKey::Backspace, false);
-    assert!(
-        with_caret(&app).contains("乙\n\n\n|丙"),
-        "{}",
-        with_caret(&app)
-    );
-    press(&mut app, NamedKey::ArrowLeft, false);
-    press(&mut app, NamedKey::Backspace, false);
-    assert!(
-        with_caret(&app).contains("乙|\n\n丙"),
-        "{}",
-        with_caret(&app)
-    );
-    // 段落末尾回车：新的空行上有光标，其后不多出空行。
-    press(&mut app, NamedKey::Enter, false);
-    assert!(
-        with_caret(&app).contains("乙\n\n|\n丙"),
-        "{}",
-        with_caret(&app)
-    );
-    assert_eq!(
-        app.preview.markdown.layout.as_ref().unwrap().blocks.len(),
-        4
-    );
-    press(&mut app, NamedKey::Delete, false);
-    assert!(
-        with_caret(&app).contains("乙\n\n|丙"),
-        "{}",
-        with_caret(&app)
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn enter_at_the_start_of_a_heading_keeps_it() {
     let (mut app, dir) = live_doc("md-heading-enter", "段落\n\n## 标题\n");
     put_caret(&mut app, "标题", false);
@@ -130,27 +62,5 @@ fn command_enter_toggles_task_items() {
     // 不是任务项时不处理。
     put_caret(&mut app, "丙", true);
     assert!(!app.markdown_key(&Key::Named(NamedKey::Enter), true));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 光标停在空行上、在空行上输入第一个字时，各块的位置和高度不变。
-#[test]
-fn the_empty_line_keeps_its_height_under_the_caret() {
-    let (mut app, dir) = live_doc("md-blank-height", "前文\n\n\n- 一\n");
-    let shape = |app: &App| {
-        let laid = app.preview.markdown.layout.as_ref().unwrap();
-        let heights: Vec<f32> = laid.blocks.iter().map(|b| b.1.height).collect();
-        (laid.tops.clone(), heights)
-    };
-    let away = shape(&app);
-    assert_eq!(away.0.len(), 3);
-    let at = doc_text(&app).find("\n- ").unwrap();
-    let doc = app.editor.active_mut().unwrap();
-    doc.selection = winc_core::Selection::point(doc.text().rope().unwrap().byte_to_char(at));
-    settle(&mut app);
-    assert_eq!(shape(&app), away);
-    app.run(Command::Insert("新".into()));
-    settle(&mut app);
-    assert_eq!(shape(&app), away);
     let _ = std::fs::remove_dir_all(&dir);
 }

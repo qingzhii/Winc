@@ -7,6 +7,46 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use winc_core::edit::Change;
+
+use super::Document;
+
+impl Document {
+    /// 返回从版本 `revision` 至今的改动合并成的一处字节改动，范围覆盖其间的每次改动。
+    ///
+    /// 版本未变、早于最近 64 次改动、其间某次改动有多处（多个光标），或发生了编辑以外的变化
+    /// （从磁盘重新读取）时返回 `None`。
+    pub fn byte_edit_since(&self, revision: u64) -> Option<ByteEdit> {
+        self.edits.bytes_since(revision, self.revision)
+    }
+
+    /// 返回从版本 `revision` 至今的改动合并成的一处字节改动；一次改动有多处（多个光标）时取
+    /// 覆盖各处的最小范围，其余规则同 [`Document::byte_edit_since`]。
+    pub fn byte_span_since(&self, revision: u64) -> Option<ByteEdit> {
+        self.edits.span_since(revision, self.revision)
+    }
+
+    /// 记录最近一次改动（`revision` 已递增）的起始行 `line` 和起始位置 `offset`（字符偏移）。
+    pub(super) fn note_edit(&mut self, line: usize, offset: usize) {
+        self.edits.push(self.revision, line, offset);
+    }
+
+    /// 返回从版本 `revision` 至今始终未变的开头行数：此后的每次改动都位于这些行之下。
+    ///
+    /// 只记录最近 64 次改动；版本更早，或期间发生了编辑以外的变化（从磁盘重新读取、
+    /// 更换语言）时返回 0。版本未变时返回 `usize::MAX`。
+    pub fn unchanged_lines_since(&self, revision: u64) -> usize {
+        self.edits.unchanged_since(revision, self.revision).0
+    }
+
+    /// 返回从版本 `revision` 至今始终未变的开头字符数：此后的每次改动都从这些字符之后开始。
+    ///
+    /// 无法确定与版本未变时的返回值同 [`Document::unchanged_lines_since`]。
+    pub fn unchanged_chars_since(&self, revision: u64) -> usize {
+        self.edits.unchanged_since(revision, self.revision).1
+    }
+}
+
 /// 改动日志保留的最近改动条数（条，64）。
 ///
 /// 一次连续输入与随后的滚动查询通常只涉及几十次改动，64 条足以覆盖；记录更多只会增加内存开销。
@@ -50,6 +90,18 @@ impl ByteEdit {
     }
 }
 
+/// 返回按应用顺序排列的各处改动 `changes` 合并成的一处改动，范围以字符偏移表示；没有改动或
+/// 范围超出 `usize` 时返回 `None`。
+pub(super) fn chars_span(changes: &[Change]) -> Option<ByteEdit> {
+    let each = |change: &Change| ByteEdit {
+        old: change.start..change.start + change.removed.chars().count(),
+        new: change.start..change.start + change.inserted.chars().count(),
+    };
+    let mut changes = changes.iter();
+    let first = each(changes.next()?);
+    changes.try_fold(first, |merged, change| merged.then(&each(change)))
+}
+
 /// 日志中的一次改动。
 struct Entry {
     /// 改动后的版本号。
@@ -60,6 +112,8 @@ struct Entry {
     offset: usize,
     /// 改动只有一处时的字节范围；有多处，或文本不是 `rope` 时为 `None`。
     bytes: Option<ByteEdit>,
+    /// 覆盖全部各处改动的字节范围；只有一处时与 `bytes` 相同，文本不是 `rope` 时为 `None`。
+    span: Option<ByteEdit>,
 }
 
 /// 最近 [`EDIT_LOG`] 次改动，按版本号从早到晚排列。
@@ -74,16 +128,19 @@ impl EditLog {
             line,
             offset,
             bytes: None,
+            span: None,
         });
         if self.0.len() > EDIT_LOG {
             self.0.pop_front();
         }
     }
 
-    /// 为最近一次改动（版本 `revision`）记下字节范围；最近一次不是该版本时不记录。
-    pub(crate) fn set_bytes(&mut self, revision: u64, bytes: ByteEdit) {
+    /// 为最近一次改动（版本 `revision`）记下覆盖各处改动的字节范围 `span`，`single` 表示改动
+    /// 只有一处；最近一次不是该版本时不记录。
+    pub(crate) fn set_bytes(&mut self, revision: u64, span: ByteEdit, single: bool) {
         if let Some(last) = self.0.back_mut().filter(|last| last.revision == revision) {
-            last.bytes = Some(bytes);
+            last.bytes = single.then(|| span.clone());
+            last.span = Some(span);
         }
     }
 
@@ -119,6 +176,24 @@ impl EditLog {
         let mut edits = self.since(revision, current)?;
         let first = edits.next()?.bytes.clone()?;
         edits.try_fold(first, |merged, e| merged.then(e.bytes.as_ref()?))
+    }
+
+    /// 返回从版本 `revision` 至今（当前版本 `current`）的改动合并成的一处字节改动，一次改动有
+    /// 多处时取覆盖各处的范围。版本未变或其间有不在日志中的版本时返回 `None`。
+    pub(crate) fn span_since(&self, revision: u64, current: u64) -> Option<ByteEdit> {
+        let mut edits = self.since(revision, current)?;
+        let first = edits.next()?.span.clone()?;
+        edits.try_fold(first, |merged, e| merged.then(e.span.as_ref()?))
+    }
+
+    /// 返回从版本 `revision` 至今（当前版本 `current`）的每一次字节改动，从早到晚排列，不合并；
+    /// 每处位置相对于前一次改动之后的文本。
+    ///
+    /// 版本未变时返回空表；其间有不在日志中的版本，或某次改动有多处时返回 `None`。
+    pub(crate) fn bytes_each_since(&self, revision: u64, current: u64) -> Option<Vec<ByteEdit>> {
+        self.since(revision, current)?
+            .map(|e| e.bytes.clone())
+            .collect()
     }
 }
 

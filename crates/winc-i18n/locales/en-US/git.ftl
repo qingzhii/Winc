@@ -7,6 +7,7 @@ git-version-too-old = Git { $version } is too old; some operations need { $minim
 git-status-unreadable = Couldn’t read the output of git status
 git-status-truncated = Too many changed files in the repository; only the first { $count } are shown
 git-push-no-remote = This repository has no remote configured
+git-branch-no-upstream = “{ $name }” has no upstream branch
 git-file-outside-repository = File isn’t in a Git repository
 git-run-failed = Git failed
 git-run-spawn-failed = Couldn’t run Git ({ $error })
@@ -44,6 +45,10 @@ git-branch-force-delete-confirm = Branch “{ $name }” isn’t fully merged. D
 git-branch-force-delete-confirm-detail = Commits that exist only on this branch may be lost.
 git-branch-force-delete-confirm-button = Delete Anyway
 git-branch-compare-with-current = Compare with Current Branch
+git-open-in-browser = Open in Browser
+git-copy-web-link = Copy Web Link
+git-web-link-copied = Copied web link
+git-web-link-failed = Couldn’t open the browser ({ $error })
 git-history-group = Commit History
 git-history-more = View Earlier Commits in Log
 git-history-card-time = { $relative } ({ $absolute })
@@ -69,6 +74,13 @@ git-peek-no-files = No changes to show
 git-stash-apply = Apply
 git-stash-pop = Pop
 git-stash-drop = Drop
+git-stash-drop-all = Drop All Stashes
+git-stash-drop-all-confirm =
+    { $count ->
+        [one] Drop 1 stash?
+       *[other] Drop { $count } stashes?
+    }
+git-stash-drop-all-confirm-detail = The changes in these stashes can’t be recovered after they’re dropped.
 git-stash-drop-confirm = Drop stash “{ $name }”?
 git-stash-gone = This stash no longer exists
 git-stash-drop-confirm-detail = The changes in this stash can’t be recovered after it’s dropped.
@@ -79,8 +91,13 @@ git-stash-drop-confirm-button = Drop
 git-op-fetch = fetching
 git-op-pull = pulling
 git-op-push = pushing
+git-op-pull-branch = pulling “{ $name }”
+git-op-push-branch = pushing “{ $name }”
 git-op-sync = syncing
 git-op-stash = stashing changes
+git-op-ignore = adding “{ $pattern }” to .gitignore
+git-op-exclude = adding “{ $pattern }” to .git/info/exclude
+git-ignore-tracked-folder = This folder contains tracked files and can’t be ignored as a whole
 git-op-stash-apply = applying stash “{ $name }”
 git-op-stash-pop = popping stash “{ $name }”
 git-op-continue-merge = continuing the merge
@@ -143,9 +160,12 @@ git-remote-remove-confirm-button = Remove
 git-clone-title = Clone Repository
 git-clone-url = URL
 git-clone-url-placeholder = https://example.com/repo.git or git@example.com:repo.git
+git-clone-name-placeholder = From the URL
 git-clone-button = Clone
 git-clone-running = Cloning…
+git-clone-progress = Cloning { $percent }%
 git-clone-invalid-url = Invalid URL
+git-clone-invalid-name = Invalid name
 git-clone-no-parent = The selected location doesn’t exist
 git-clone-occupied = The target folder already exists and isn’t empty
 git-repository-add-title = Add Repository
@@ -252,7 +272,15 @@ git-log-details-parents = { $count ->
     [one] Parent
    *[other] Parents
 }
+git-log-details-children = { $count ->
+    [one] Child
+   *[other] Children
+}
 git-log-local-diff-title = { $name } · { $rev } ↔ Local
+git-compare-branch-picker-placeholder = Search branches or tags to compare
+git-compare-branch-missing = “{ $name }” does not exist on “{ $branch }”
+git-compare-branch-identical = “{ $name }” matches “{ $branch }”
+git-compare-branch-title = { $branch } ↔ { $name }
 git-patch-merge = Git doesn’t create patches for merge commits
 git-log-copied-patch = Copied the patch of commit { $commit }
 git-log-patch-failed = Couldn’t create the patch: { $error }
@@ -261,6 +289,8 @@ git-log-details-branches-loading = Looking…
 git-log-details-branches-none = Not on any branch
 git-log-details-branches-more = and { $count } more
 git-log-details-loading-files = Loading changed files…
+git-log-show-details = Show Commit Details
+git-log-hide-details = Hide Commit Details
 git-compare-title = Compare Two Versions
 git-log-path-title = Filter by Path
 git-log-path-label = Path
@@ -287,6 +317,12 @@ git-compare-old = Old
 git-compare-new = New
 git-compare-no-differences = No differences between the two versions
 git-compare-comparing = Comparing…
+git-compare-branches-title = Compare Branches
+git-compare-against = against
+git-compare-forked = Since the fork at { $commit }
+git-compare-branches-unchanged = No changes since the fork
+git-compare-swap = Swap Sides
+git-compare-no-fork = No fork point between the two branches was found
 git-log-hint-select-file = Select File
 git-log-hint-open-diff = Open Diff
 git-log-hint-return = Back
@@ -363,7 +399,7 @@ git-commit-hint-subject = Subject { $count }/{ $limit }
 git-commit-hint-blank-line = Blank line after subject
 git-generate = Generate Commit Message
 git-generate-stop = Stop Generating
-git-generate-off = Turn on “AI Commit Messages” in Settings first
+git-generate-off = Turn on “Generate Commit Messages” on the AI page of Settings first
 git-generate-unset = Enter a model on the AI page of Settings first
 git-generate-nothing = Select the changes to commit first
 git-generate-failed = Couldn’t generate the commit message: { $error }
@@ -381,6 +417,22 @@ git-commit-reformatted = { $count ->
 git-commit-reformat-failed = { $count ->
     [one] Couldn’t reformat 1 file; committed it as is
    *[other] Couldn’t reformat { $count } files; committed them as is
+}
+git-commit-fixed = { $count ->
+    [one] Fixed 1 file before committing
+   *[other] Fixed { $count } files before committing
+}
+git-commit-fix-failed = { $count ->
+    [one] Couldn’t fix 1 file; committed it as is
+   *[other] Couldn’t fix { $count } files; committed them as is
+}
+git-commit-fixed-reformatted = { $count ->
+    [one] Fixed and reformatted 1 file before committing
+   *[other] Fixed and reformatted { $count } files before committing
+}
+git-commit-fix-reformat-failed = { $count ->
+    [one] Couldn’t fix or reformat 1 file; committed it as is
+   *[other] Couldn’t fix or reformat { $count } files; committed them as is
 }
 git-undo-commit-confirm = Undo the last commit?
 git-undo-commit-confirm-detail = The changes in “{ $subject }” stay staged, and its message returns to the commit box.
@@ -442,12 +494,11 @@ git-undo-commit-done = Undid commit { $oid }; its changes are staged
 git-undo-commit-done-in = Undid commit { $oid } in “{ $name }”
 git-undo-commit-failed = Couldn’t undo the commit: { $error }
 git-commit-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes can’t be partially committed
+git-discard-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes can’t be partially discarded
 git-rollback-nothing-unstaged = No unstaged changes to roll back
 git-stage-partial-not-utf8 = “{ $name }” isn’t UTF-8 text, so its changes can’t be partially staged
 git-stage-failed = Couldn’t update the staging area: { $error }
 git-stage-nothing = The current file has no unstaged changes
-git-ignore-done = Added to .gitignore: { $pattern }
-git-ignore-failed = Couldn’t write .gitignore: { $error }
 git-skip-confirm = Skip this commit?
 git-skip-confirm-detail = Its changes and any conflicts you have resolved will be discarded, then the remaining commits continue.
 git-skip-confirm-button = Skip Commit
@@ -460,6 +511,8 @@ git-rollback-confirm-detail = Tracked files are restored to the last commit, and
 git-rollback-confirm-detail-remote = Tracked files are restored to the last commit, and untracked files are deleted and can’t be restored.
 git-rollback-confirm-detail-index = Unstaged changes in tracked files are discarded and staged changes are kept; untracked files are moved to the { common-trash }.
 git-rollback-confirm-detail-index-remote = Unstaged changes in tracked files are discarded and staged changes are kept; untracked files are deleted and can’t be restored.
+git-discard-checked-detail = Checked changes are discarded and unchecked changes are kept; untracked files are moved to the { common-trash }.
+git-discard-checked-detail-remote = Checked changes are discarded and unchecked changes are kept; untracked files are deleted and can’t be restored.
 git-rollback-confirm-button = Roll Back
 git-rollback-file-failed = Couldn’t roll back “{ $name }”: { $error }
 git-rollback-done = { $count ->
@@ -500,7 +553,7 @@ git-diff-side-index-missing = Staging Area · File Doesn’t Exist
 ## Trusting repository configuration
 
 git-trust-confirm = Do you trust the repository “{ $name }”?
-git-trust-confirm-detail = This repository runs the programs below automatically during Git operations such as committing and pushing. Trust only repositories from sources you know. If you don’t trust it, change status is still shown, but actions that run these programs, such as committing and switching branches, are unavailable.
+git-trust-confirm-detail = This repository runs the programs below automatically during Git operations such as committing and pushing. Trust only repositories from sources you know. If you don’t trust it, change status is still shown, but actions that run these programs, such as committing and switching branches, are unavailable. To stop asking, turn on “Trust All Repositories” in Settings › Git.
 git-trust-more = { $count ->
     [one] …{ $count } item in total
    *[other] …{ $count } items in total
@@ -615,7 +668,12 @@ git-commit-button-finish-revert = Finish Revert
 
 git-log-filter-placeholder = Filter by message or hash
 git-log-filter-placeholder-key = Filter by message or hash ({ $key })
+git-log-branch-search-placeholder = Branch or tag
 git-log-all-branches = All Branches
+git-log-local-branches = Local Branches
+git-log-remote-branches = Remote Branches
+git-log-filter-local = Local
+git-log-filter-remote = Remote
 git-log-filter-all = All
 git-log-filter-branch = Branch
 git-log-branch-picker-placeholder = Search branches by name
@@ -683,6 +741,7 @@ git-op-revert = reverting { $commit }
 git-op-reset = resetting “{ $branch }” to { $commit }
 git-op-reset-hard = hard resetting “{ $branch }” to { $commit }
 git-op-stash-drop = dropping stash “{ $name }”
+git-op-stash-drop-all = dropping stashes
 git-log-copied-oid = Copied commit hash { $commit }
 git-log-copied-short-oid = Copied short commit hash { $commit }
 git-log-copied-message = Copied commit message
@@ -706,6 +765,7 @@ git-history-title = { $name } · History
 git-lines-history-title = { $name }:{ $start }–{ $end } · History
 git-log-target-not-loaded = The target commit hasn’t loaded yet. Scroll down the list and try again
 git-log-parent-not-loaded = The parent commit hasn’t loaded yet. Scroll down the list and try again
+git-log-loading-target = Loading more history… ({ $count })
 git-log-no-parent = This is the first commit, so it has no parent
 git-log-no-child = No child commit in the list
 git-log-diff-back = Back to Log
@@ -727,6 +787,9 @@ git-merge-compare = Compare
 git-merge-previous = Previous
 git-merge-next = Next
 git-merge-mark-resolved = Mark as Resolved
+git-merge-complete = Complete Merge
+git-merge-ready = All conflicts resolved; the merge can be completed
+git-merge-not-utf8 = Can’t merge “{ $name }”: the files aren’t UTF-8
 git-merge-accept-all-current = Accept All Current
 git-merge-accept-all-incoming = Accept All Incoming
 git-merge-card-conflicts = { $count ->
@@ -809,6 +872,8 @@ git-change-popup-modified = { $count ->
    *[other] Modified { $count } lines
 }
 git-change-popup-not-in-head = New file, not in the last commit
+git-change-popup-saved = Saved version
+git-change-popup-not-saved = Not in the saved version
 git-change-popup-more-lines = { $count ->
     [one] { $count } more line not shown
    *[other] { $count } more lines not shown
@@ -872,6 +937,12 @@ git-reword-commit = Commit
 git-reword-message = Message
 git-reword-button = Save
 git-reword-pushed-warning = This commit is already pushed; you’ll need to force push after saving
+git-squash-title = Squash Commits
+git-squash-count = { $count } commits
+git-squash-button = Squash
+git-squash-pushed-warning = Some of these commits are already pushed; you’ll need to force push after squashing
+git-squash-not-consecutive = Only consecutive commits on the current branch can be squashed
+git-op-squash = squashing commits
 git-op-reword = editing the commit message
 git-op-drop-commit = dropping commit { $commit }
 git-drop-commit-confirm = Drop “{ $subject }”?
@@ -886,10 +957,13 @@ git-merge-three-pane = Three-Way
 git-merge-panes-not-utf8 = Can’t show a three-way merge for “{ $name }”: the file isn’t UTF-8
 git-merge-close-three-pane = Exit Three-Way
 git-merge-side-result = Result
+git-merge-review-parent = Parent · { $commit }
+git-merge-review-result = Merge Result
 git-rebase-hint = ↑↓ select · { $alt }↑↓ move · P R E S F D set action
 git-merge-conflict-title = Conflict { $index } of { $count }
 git-merge-edit-conflict = Edit Manually
 git-combined-title = Uncommitted Changes
+git-combined-select-file = Select a file in the diff first
 git-combined-no-text-change = No text changes
 git-combined-comparing = Comparing…
 git-combined-empty = No uncommitted changes
@@ -901,3 +975,5 @@ git-combined-open-file = Open File
 git-combined-open-diff = Open in Diff Tab
 git-combined-previous = Previous Change
 git-combined-next = Next Change
+git-combined-collapse-files = Collapse All Files
+git-combined-expand-files = Expand All Files

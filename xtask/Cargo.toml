@@ -16,6 +16,8 @@ winc-preview.workspace = true
 png.workspace = true
 # 录制 Vim 模式的对照用例：按键记法与录制文件的格式。
 winc-vim.workspace = true
+# 读取语言定义，生成文件类型和编辑元数据。
+winc-syntax.workspace = true
 
 [lints]
 workspace = true

@@ -23,6 +23,52 @@ fn active_view(app: &App) -> &DiffView {
     app.editor.active().unwrap().diff.as_deref().unwrap()
 }
 
+fn assert_copied_paths(app: &mut App, expected: &Path) {
+    assert!(app.run_action(Action::CopyPath));
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(Path::new),
+        Some(expected)
+    );
+    assert!(app.run_action(Action::CopyRelativePath));
+    let relative = expected.strip_prefix(app.editor.root().unwrap()).unwrap();
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(Path::new),
+        Some(relative)
+    );
+    assert!(app.run_action(Action::CopyActivePath));
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(Path::new),
+        Some(expected)
+    );
+    assert!(app.run_action(Action::CopyFileName));
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(std::ffi::OsStr::new),
+        expected.file_name()
+    );
+}
+
+#[test]
+fn file_pair_copy_path_uses_the_right_file_from_either_pane() {
+    use winc_editor::diff_view::{LEFT, RIGHT};
+
+    let dir = sample_folder("compare-copy-path");
+    let mut app = app_with(&dir, false);
+    let root = app.editor.root().unwrap();
+    let left = root.join("short.rs");
+    let right = root.join("src/main.rs");
+    std::fs::write(&right, "fn changed() {}\n").unwrap();
+    app.compare_files(&left, &right);
+    paint(&mut app);
+    for side in [LEFT, RIGHT] {
+        let parts = app.diff_parts(active_view(&app));
+        let point = (parts.panes[side].text.x + 8.0, parts.body.y + 4.0);
+        click(&mut app, point);
+        assert_eq!(active_view(&app).read_selection.unwrap().side, side);
+        assert_copied_paths(&mut app, &right);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_whole_file_is_compared_with_the_clipboard_and_stays_editable() {
     let (mut app, file) = main_open("compare-clipboard");
@@ -140,81 +186,6 @@ fn unsaved_changes_are_compared_with_the_saved_version() {
     assert_eq!(active_view(&app).new.path, None);
 }
 
-/// 截图用的源文件。
-const SOURCE: &str = "use std::collections::HashMap;
-
-/// 统计每个词出现的次数。
-pub fn count(words: &[&str]) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for word in words {
-        *counts.entry(word.to_string()).or_insert(0) += 1;
-    }
-    counts
-}
-
-/// 返回出现次数最多的词。
-pub fn most_common(counts: &HashMap<String, usize>) -> Option<&str> {
-    counts
-        .iter()
-        .max_by_key(|(_, n)| **n)
-        .map(|(word, _)| word.as_str())
-}
-";
-
-/// 截图：编辑区右键菜单展开「比较」子菜单，与剪贴板比较、与已保存的版本比较的差异标签
-/// （`compare-menu-*`、`compare-clipboard-*`、`compare-saved-*`，浅色与深色）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_compare() {
-    use crate::app::PopupRow;
-
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let dir = sample_folder(&format!("compare-shot-{theme}"));
-        let file = dir.join("src/lib.rs");
-        std::fs::write(&file, SOURCE).unwrap();
-        let mut app = app_with(&dir, dark);
-        app.open_path(&file);
-        paint(&mut app);
-
-        // 右键菜单：停在「比较」上展开子菜单。
-        let text = app.layout.text;
-        let line = app.fonts.line_height;
-        right_click(&mut app, (text.x + 120.0, text.y + 4.5 * line));
-        paint(&mut app);
-        let top = app.popup().unwrap().levels[0].clone();
-        let at = (top.rows.iter())
-            .position(|row| matches!(row, PopupRow::Submenu { .. }))
-            .unwrap();
-        let row = top.row_rects[at];
-        app.on_mouse_move(row.x + 40.0, row.y + row.h / 2.0);
-        shoot(&mut app, &format!("compare-menu-{theme}"));
-        app.overlays.context_menu = None;
-
-        // 剪贴板中是改过的另一份。
-        let clipped = SOURCE
-            .replace("word.to_string()", "word.to_lowercase()")
-            .replace(
-                "    counts\n}\n",
-                "    counts.retain(|_, n| *n > 1);\n    counts\n}\n",
-            )
-            .replace("/// 返回出现次数最多的词。\n", "");
-        app.clipboard.copied = Some(clipped);
-        app.run_action(Action::CompareWithClipboard);
-        shoot(&mut app, &format!("compare-clipboard-{theme}"));
-
-        // 有未保存的修改，与已保存的版本比较。
-        app.open_path(&file);
-        let doc = app.editor.active().unwrap();
-        let at = doc.text().line_start(12);
-        app.select(at, at);
-        app.run(Command::Insert("#[must_use]\n".into()));
-        app.run_action(Action::CompareWithSaved);
-        shoot(&mut app, &format!("compare-saved-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// 命令行上的 `--diff`：每对文件开一个差异标签，左侧是第一个文件；内容相同时同样打开并提示；
 /// 读不了的一对说明原因，不开标签。
 #[test]
@@ -251,10 +222,266 @@ fn files_given_with_diff_open_side_by_side() {
         Some("「old.txt」与「same.txt」相同")
     );
 
+    // 同一文件的两种写法都能复制路径，但不能在同一文件的两侧之间转移改动。
+    for right in ["old.txt", "src/../old.txt"] {
+        app.open_diffs(&[diff("old.txt", right)]);
+        assert!(active_view(&app).file_pair.is_none());
+        assert!(!app.action_available(Action::DiffCopyToLeft));
+        assert!(!app.action_available(Action::DiffCopyToRight));
+        assert_copied_paths(&mut app, &dir.join("old.txt"));
+    }
+
     let tabs = app.editor.documents.len();
     app.open_diffs(&[diff("old.txt", "binary.bin")]);
     assert_eq!(app.editor.documents.len(), tabs);
-    let notice = app.notice.text.take().unwrap_or_default();
+    let notice = app.notices.take_text().unwrap_or_default();
     assert!(notice.contains("binary.bin"), "{notice}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_comparison_copies_hunks_in_both_directions_as_undoable_edits() {
+    use crate::app::DiffTarget;
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
+    use winc_editor::diff_view::{LEFT, RIGHT};
+
+    let dir = sample_folder("compare-transfer");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    let left_text = "左一\n共同一\n共同行二\n左二\n";
+    let right_text = "右一\n共同一\n共同行二\n右二\n";
+    std::fs::write(&left, left_text).unwrap();
+    std::fs::write(&right, right_text).unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&right);
+    app.run(Command::Insert("未保存\n".into()));
+    let right_id = app.editor.active().unwrap().id;
+
+    app.compare_files(&left, &right);
+    let compare_id = app.editor.active().unwrap().id;
+    assert!(
+        active_view(&app)
+            .new
+            .text
+            .to_string()
+            .starts_with("未保存\n")
+    );
+    paint(&mut app);
+    let arrow = app
+        .hits
+        .diff
+        .iter()
+        .find(|(_, target)| *target == DiffTarget::CopyHunk(1, RIGHT))
+        .unwrap()
+        .0;
+    click(&mut app, (arrow.x + 5.0, arrow.y + 5.0));
+    let right_after = format!("未保存\n{}", right_text.replace("右二", "左二"));
+    assert_eq!(active_view(&app).new.text.to_string(), right_after);
+    assert_eq!(active_view(&app).hunks.len(), 1);
+
+    app.go_to_hunk(0);
+    app.open_context_menu(MenuTarget::Diff(compare_id, false), (0.0, 0.0));
+    let entries = &app.overlays.context_menu.as_ref().unwrap().entries;
+    for command in [MenuCommand::DiffCopyToLeft, MenuCommand::DiffCopyToRight] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry, MenuEntry::Item(c, true) if *c == command))
+        );
+    }
+    app.run_menu_command(MenuCommand::DiffCopyToLeft);
+    assert!(active_view(&app).is_identical());
+    assert_eq!(app.editor.active().unwrap().id, compare_id);
+    let left_index = app
+        .editor
+        .documents
+        .iter()
+        .position(|doc| doc.path.as_deref() == Some(left.as_path()))
+        .unwrap();
+    let left_id = app.editor.documents[left_index].id;
+    assert!(app.editor.document(left_id).unwrap().is_dirty());
+    assert!(app.editor.document(right_id).unwrap().is_dirty());
+    assert_eq!(std::fs::read_to_string(&left).unwrap(), left_text);
+    assert_eq!(std::fs::read_to_string(&right).unwrap(), right_text);
+
+    app.activate_tab(left_index);
+    app.run(Command::Undo);
+    app.activate_tab(app.editor.index_of(compare_id).unwrap());
+    paint(&mut app);
+    assert_eq!(active_view(&app).side(LEFT).text.to_string(), left_text);
+    app.activate_tab(app.editor.index_of(right_id).unwrap());
+    app.run(Command::Undo);
+    assert_eq!(
+        app.editor
+            .active()
+            .unwrap()
+            .text()
+            .rope()
+            .unwrap()
+            .to_string(),
+        format!("未保存\n{right_text}")
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_changed_after_comparison_is_refreshed_before_copying() {
+    let dir = sample_folder("compare-transfer-stale");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    std::fs::write(&left, "左\n").unwrap();
+    std::fs::write(&right, "右\n").unwrap();
+    let mut app = app_with(&dir, false);
+    app.compare_files(&left, &right);
+    std::fs::write(&right, "在别处修改\n右\n").unwrap();
+
+    app.go_to_hunk(0);
+    assert!(app.run_action(Action::DiffCopyToRight));
+    assert_eq!(active_view(&app).new.text.to_string(), "在别处修改\n右\n");
+    // 为复制而打开的文件没有改动，复制被拒绝后随即关掉。
+    assert!(
+        !(app.editor.documents.iter()).any(|doc| doc.path.as_ref() == Some(&right)),
+        "复制被拒绝后不应留下目标文件的标签"
+    );
+
+    app.go_to_hunk(0);
+    assert!(app.run_action(Action::DiffCopyToRight));
+    assert!(active_view(&app).is_identical());
+    assert_eq!(std::fs::read_to_string(&right).unwrap(), "在别处修改\n右\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 两个文件的换行风格不同：复制过去的行沿用目标文件的风格。
+#[test]
+fn copied_lines_take_the_line_endings_of_the_destination() {
+    let dir = sample_folder("compare-transfer-endings");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    std::fs::write(&left, "同\r\n左一\r\n左二\r\n尾\r\n").unwrap();
+    std::fs::write(&right, "同\n右\n尾\n").unwrap();
+    let mut app = app_with(&dir, false);
+    app.compare_files(&left, &right);
+
+    app.go_to_hunk(0);
+    assert!(app.run_action(Action::DiffCopyToRight));
+    let doc = (app.editor.documents.iter())
+        .find(|doc| doc.path.as_ref() == Some(&right))
+        .unwrap();
+    assert_eq!(
+        doc.text().rope().unwrap().to_string(),
+        "同\n左一\n左二\n尾\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 比较标签中的撤销、重做作用于从这里复制过去的改动；文件之后另有修改时不撤销，提示到文件的
+/// 标签中撤销。
+#[test]
+fn copies_are_undone_and_redone_from_the_comparison() {
+    let dir = sample_folder("compare-transfer-undo");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    std::fs::write(&left, "同\n左\n").unwrap();
+    std::fs::write(&right, "同\n右\n").unwrap();
+    let mut app = app_with(&dir, false);
+    app.compare_files(&left, &right);
+    let text = |app: &App| {
+        let doc = (app.editor.documents.iter())
+            .find(|doc| doc.path.as_ref() == Some(&right))
+            .unwrap();
+        doc.text().rope().unwrap().to_string()
+    };
+
+    app.go_to_hunk(0);
+    assert!(app.run_action(Action::DiffCopyToRight));
+    assert_eq!(text(&app), "同\n左\n");
+    assert!(active_view(&app).is_identical());
+
+    assert!(app.run_action(Action::Undo));
+    assert_eq!(text(&app), "同\n右\n");
+    assert_eq!(active_view(&app).hunks.len(), 1);
+    assert!(app.run_action(Action::Redo));
+    assert_eq!(text(&app), "同\n左\n");
+    assert!(active_view(&app).is_identical());
+
+    // 在文件的标签中又改了一处：比较标签中不再撤销那次复制。
+    let compare = app.editor.active.unwrap();
+    let index = (app.editor.documents.iter())
+        .position(|doc| doc.path.as_ref() == Some(&right))
+        .unwrap();
+    app.activate_tab(index);
+    app.run(Command::Insert("新".into()));
+    let edited = text(&app);
+    app.activate_tab(compare);
+    assert!(app.file_pair_active());
+    assert!(app.run_action(Action::Undo));
+    assert_eq!(text(&app), edited);
+    assert_eq!(
+        app.status.message.as_deref(),
+        Some("复制之后文件又有修改，请在文件的标签页中撤销")
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 标签菜单中与当前标签、其他标签比较（#929）：右键的就是当前标签时前一项不可用；都有路径时
+/// 同比较两个文件，左栏是当前标签或选中的标签；有一侧未命名时比较两份快照。
+#[test]
+fn a_tab_is_compared_with_the_current_tab() {
+    use crate::app::input::context_menu::{MenuCommand, MenuTarget};
+    let (mut app, main) = main_open("compare-tabs");
+    let main_id = app.editor.active().unwrap().id;
+    let short = app.editor.root().unwrap().join("short.rs");
+    std::fs::write(&short, "fn short() {}\n").unwrap();
+    app.open_path(&short);
+    let short_id = app.editor.active().unwrap().id;
+    let command = MenuCommand::CompareWithActive;
+    let offered = |app: &mut App, id| {
+        app.open_context_menu(MenuTarget::Tab(id), (0.0, 0.0));
+        let found = menu_commands(app).into_iter().find(|(c, _)| *c == command);
+        app.overlays.context_menu = None;
+        found.map(|(_, enabled)| enabled)
+    };
+    assert_eq!(offered(&mut app, short_id), Some(false));
+    assert_eq!(offered(&mut app, main_id), Some(true));
+    assert_eq!(app.menu_label(command).title, "与「short.rs」比较");
+
+    app.open_context_menu(MenuTarget::Tab(main_id), (0.0, 0.0));
+    app.run_menu_command(command);
+    paint(&mut app);
+    assert_eq!(app.editor.active().unwrap().name(), "short.rs ↔ main.rs");
+    let pair = active_view(&app).file_pair.as_ref().unwrap();
+    assert_eq!(pair.paths, [short, main]);
+
+    assert!(app.run_action(Action::NewFile));
+    let untitled = app.editor.active().unwrap().name().into_owned();
+    app.open_context_menu(MenuTarget::Tab(main_id), (0.0, 0.0));
+    app.run_menu_command(command);
+    let view = active_view(&app);
+    assert_eq!(
+        (view.old.title.as_str(), view.file_pair.is_none()),
+        (untitled.as_str(), true)
+    );
+    assert_eq!(view.new.text.to_string(), MAIN);
+
+    // 当前标签是差异，不能比较：没有「与当前标签比较」，其他能比较的标签列在子菜单里（不含右键
+    // 的标签和差异标签），左栏是选中的标签。
+    let untitled_id = (app.editor.documents.iter())
+        .find(|d| d.name() == untitled)
+        .unwrap()
+        .id;
+    let indexes = [short_id, untitled_id].map(|id| app.editor.index_of(id).unwrap());
+    assert_eq!(offered(&mut app, main_id), None);
+    app.open_context_menu(MenuTarget::Tab(main_id), (0.0, 0.0));
+    let listed: Vec<usize> = (menu_commands(&app).into_iter())
+        .filter_map(|(c, _)| match c {
+            MenuCommand::CompareWithTab(i) => Some(i),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(listed, indexes);
+    app.run_menu_command(MenuCommand::CompareWithTab(indexes[0]));
+    paint(&mut app);
+    assert_eq!(app.editor.active().unwrap().name(), "short.rs ↔ main.rs");
 }

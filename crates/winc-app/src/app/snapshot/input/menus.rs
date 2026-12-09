@@ -1,7 +1,8 @@
 //! 右键菜单与关闭标签的测试：文件树和标签栏菜单的目标与菜单项、重命名同步已打开文档、
-//! 删除后标签的取舍、有未保存修改时的保存提示。
+//! 删除后标签的取舍、有未保存修改时的保存提示，以及「全部保存」。
 
 use super::*;
+use crate::keymap::Action;
 
 #[test]
 fn closing_unsaved_tabs_asks_save_discard_or_cancel() {
@@ -86,6 +87,38 @@ fn closing_unsaved_tabs_asks_save_discard_or_cancel() {
     clean.request_quit();
     assert!(clean.closing.quit_requested && clean.closing.prompt.is_none());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 「全部保存」先保存有路径的文档，再为未命名的弹出「另存为」；在面板上取消时停下。
+#[test]
+fn save_all_saves_named_files_before_asking_where_to_save_untitled_ones() {
+    let dir = search_folder("save-all");
+    let mut app = app_with(&dir, false);
+    let root = app.editor.workspace.as_ref().unwrap().root.clone();
+    app.new_file();
+    app.run(Command::Insert("draft".into()));
+    let draft = app.editor.active().unwrap().id;
+    let named = [root.join("a.txt"), root.join("src/main.rs")];
+    for path in &named {
+        app.open_path(path);
+        app.run(Command::Insert("// x\n".into()));
+    }
+
+    app.run_action(Action::SaveAll);
+    for path in &named {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("// x"), "{}", path.display());
+    }
+    assert!(app.closing.continuation.is_some());
+    app.on_picked(Pick::SaveAs(draft), None);
+    assert!(app.editor.document(draft).unwrap().is_dirty());
+
+    app.run_action(Action::SaveAll);
+    let path = root.join("draft.txt");
+    app.on_picked(Pick::SaveAs(draft), Some(path.clone()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "draft");
+    assert!(app.editor.documents.iter().all(|doc| !doc.is_dirty()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -280,6 +313,84 @@ fn delete_from_the_tree_closes_clean_tabs_and_keeps_dirty_ones() {
 }
 
 #[test]
+fn background_diff_tab_menu_uses_its_own_file() {
+    let dir = search_folder("ctx-diff-copy-path");
+    let mut app = app_with(&dir, false);
+    let target = dir.join("src/main.rs");
+    app.compare_files(&dir.join("short.rs"), &target);
+    paint(&mut app);
+    let diff = app.editor.active().unwrap().id;
+    app.open_path(&dir.join("Cargo.toml"));
+    let active = app.editor.active().unwrap().id;
+    assert_ne!(active, diff);
+
+    app.open_context_menu(MenuTarget::Tab(diff), (20.0, 20.0));
+    let commands = menu_commands(&app);
+    for cmd in [
+        MenuCommand::CopyPath,
+        MenuCommand::CopyRelativePath,
+        MenuCommand::CopyFileName,
+        MenuCommand::Reveal,
+    ] {
+        assert!(commands.contains(&(cmd, true)), "{cmd:?}");
+    }
+    for cmd in [MenuCommand::OpenWithDefaultApp, MenuCommand::RevealInTree] {
+        assert!(commands.contains(&(cmd, false)), "{cmd:?}");
+    }
+    app.run_menu_command(MenuCommand::CopyPath);
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(Path::new),
+        Some(target.as_path())
+    );
+    app.open_context_menu(MenuTarget::Tab(diff), (20.0, 20.0));
+    app.run_menu_command(MenuCommand::CopyRelativePath);
+    assert_eq!(
+        app.clipboard.copied.as_deref().map(Path::new),
+        Some(Path::new("src/main.rs"))
+    );
+
+    // 文件被删除后仍能复制比较目标的名称，文件管理器无法再定位它。
+    std::fs::remove_file(&target).unwrap();
+    app.open_context_menu(MenuTarget::Tab(diff), (20.0, 20.0));
+    let commands = menu_commands(&app);
+    assert!(commands.contains(&(MenuCommand::CopyFileName, true)));
+    assert!(commands.contains(&(MenuCommand::Reveal, false)));
+    app.run_menu_command(MenuCommand::CopyFileName);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("main.rs"));
+    assert_eq!(app.editor.active().unwrap().id, active);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn git_file_menus_reveal_only_existing_ssh_mount_entries() {
+    let dir = sample_folder("git-menus-mounted-files");
+    let mut app = app_with(&dir, false);
+    let host = winc_backend::Target::new("build").unwrap();
+    let path = winc_backend::virtual_path(&host, b"/repo/short.rs");
+    app.config
+        .remote_local_folders
+        .insert("build:/repo".into(), dir.to_string_lossy().into_owned());
+
+    for exists in [true, false] {
+        if !exists {
+            std::fs::remove_file(dir.join("short.rs")).unwrap();
+        }
+        for target in [
+            MenuTarget::CommitFile(path.clone()),
+            MenuTarget::LogFile(0, path.clone()),
+        ] {
+            app.open_context_menu(target, (20.0, 20.0));
+            let commands = menu_commands(&app);
+            assert!(commands.contains(&(MenuCommand::Reveal, exists)));
+            assert!(commands.contains(&(MenuCommand::GitOpenFile, true)));
+            assert!(commands.contains(&(MenuCommand::CopyFileName, true)));
+            app.dismiss_popup();
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tab_context_menu_closes_others_right_and_saved() {
     let dir = search_folder("ctx-tabs");
     let mut app = app_with(&dir, false);
@@ -346,34 +457,44 @@ fn tab_context_menu_closes_others_right_and_saved() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 「用默认应用打开」对本机的文件、目录、根目录和已保存的标签可用；未命名的标签灰显。WSL
+/// 发行版中的文件由本机的默认应用打开，同样可用。
 #[test]
-fn bookmark_commands_are_available_in_the_editor_menu() {
-    let dir = sample_folder("bookmark-menu");
-    let mut app = app_with(&dir.join("src/main.rs"), false);
-    let id = app.editor.active().unwrap().id;
-    app.editor.active_mut().unwrap().selection = winc_core::Selection::point(0);
+fn default_app_menu_is_available_for_local_files_and_folders() {
+    use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 
-    let menu = |bookmarked| crate::app::ContextMenu {
-        target: crate::app::input::context_menu::MenuTarget::Editor(id),
-        entries: crate::app::input::context_menu::editor_menu(true, false, bookmarked, false, true),
-        branches: Vec::new(),
-        stashes: Vec::new(),
-        popup: None,
+    let dir = sample_folder("ctx-default-app");
+    let file = dir.join("short.rs");
+    let mut app = app_with(&file, false);
+    let saved = app.editor.active().unwrap().id;
+    let offered = |app: &mut App, target| {
+        app.open_context_menu(target, (20.0, 20.0));
+        let commands = menu_commands(app);
+        app.overlays.context_menu = None;
+        (commands.iter()).find_map(|&(command, enabled)| {
+            (command == MenuCommand::OpenWithDefaultApp).then_some(enabled)
+        })
     };
+    assert_eq!(
+        offered(&mut app, MenuTarget::Tree(Some(file.clone()))),
+        Some(true)
+    );
+    assert_eq!(
+        offered(&mut app, MenuTarget::Tree(Some(dir.join("src")))),
+        Some(true)
+    );
+    assert_eq!(offered(&mut app, MenuTarget::Tree(None)), Some(true));
+    assert_eq!(offered(&mut app, MenuTarget::Tab(saved)), Some(true));
+    if cfg!(windows) {
+        let wsl = PathBuf::from(r"\\wsl.localhost\Ubuntu\workspace\notes.txt");
+        assert_eq!(offered(&mut app, MenuTarget::Tree(Some(wsl))), Some(true));
+    }
+    app.new_file();
+    let untitled = app.editor.active().unwrap().id;
+    assert_eq!(offered(&mut app, MenuTarget::Tab(untitled)), Some(false));
 
-    app.overlays.context_menu = Some(menu(false));
-    app.run_menu_command(crate::app::MenuCommand::AddBookmark);
-    assert_eq!(app.editor.active().unwrap().bookmark_lines(), [0]);
-
-    app.overlays.context_menu = Some(menu(true));
-    app.run_menu_command(crate::app::MenuCommand::ListBookmarks);
-    assert!(app.overlays.picker.open && app.overlays.picker.places.is_some());
-    app.close_picker();
-
-    app.overlays.context_menu = Some(menu(true));
-    app.run_menu_command(crate::app::MenuCommand::RemoveBookmark);
-    assert!(app.editor.active().unwrap().bookmark_lines().is_empty());
-
+    app.open_with_default_app(&file);
+    assert!(app.notices.is_empty(), "{:?}", app.notices.text());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -404,89 +525,6 @@ fn copy_reference_copies_the_lines() {
     assert_eq!(app.clipboard.copied.as_deref(), Some(expected.as_str()));
 
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn menus_without_a_system_menu_are_drawn_in_the_window() {
-    use crate::app::PopupRow;
-    use crate::app::status::status_bar::StatusItem;
-    use winit::keyboard::{Key, NamedKey};
-
-    let dir = sample_folder("popup-menu");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    paint(&mut app);
-    // 没有窗口（等同没有系统菜单）：状态栏的编码菜单画在窗口里，两项都是子菜单。
-    app.open_status_menu(StatusItem::Encoding);
-    paint(&mut app);
-    let popup = app.popup().expect("窗口内的菜单").clone();
-    let top = &popup.levels[0];
-    assert_eq!(top.rows.len(), 2);
-    assert!(
-        top.rows
-            .iter()
-            .all(|r| matches!(r, PopupRow::Submenu { .. }))
-    );
-    let window = app.layout.window;
-    assert!(top.rect.x >= window.x && top.rect.right() <= window.right());
-    assert!(top.rect.y >= window.y && top.rect.bottom() <= window.bottom());
-
-    // 停在第一项上展开子菜单；编码菜单在窗口右下角，右边放不下，子菜单放在左边。移到第二项
-    // 换成它的子菜单。
-    let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    let (x, y) = center(top.row_rects[0]);
-    app.on_mouse_move(x, y);
-    paint(&mut app);
-    let popup = app.popup().unwrap();
-    assert_eq!(popup.levels.len(), 2);
-    assert!(popup.levels[1].rect.right() <= top.rect.x + 4.0);
-    let (x, y) = center(top.row_rects[1]);
-    app.on_mouse_move(x, y);
-    paint(&mut app);
-    assert_eq!(app.popup().unwrap().levels[1].parent, Some(1));
-
-    // 点子菜单里的一项：执行这项命令（以 UTF-8 保存，文件原本就是 UTF-8，没有可见的变化），
-    // 菜单关掉，状态栏的按钮放开。
-    let sub = app.popup().unwrap().levels[1].clone();
-    let utf8 = sub
-        .rows
-        .iter()
-        .position(|r| matches!(r, PopupRow::Item { label, .. } if label.title.contains("UTF-8")))
-        .unwrap();
-    let (x, y) = center(sub.row_rects[utf8]);
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(app.overlays.context_menu.is_none());
-    assert_eq!(app.overlays.menu_button, None);
-
-    // 键盘：↓ 停在第一项，→ 展开子菜单并停在第一项，← 收起，Esc 关掉。
-    app.open_status_menu(StatusItem::Encoding);
-    paint(&mut app);
-    let key = |app: &mut App, named: NamedKey| {
-        assert!(app.popup_logical_key(&Key::Named(named)));
-    };
-    key(&mut app, NamedKey::ArrowDown);
-    assert_eq!(app.popup().unwrap().levels[0].hover, Some(0));
-    key(&mut app, NamedKey::ArrowRight);
-    let popup = app.popup().unwrap();
-    assert_eq!(popup.levels.len(), 2);
-    assert!(popup.levels[1].hover.is_some());
-    key(&mut app, NamedKey::ArrowLeft);
-    assert_eq!(app.popup().unwrap().levels.len(), 1);
-    key(&mut app, NamedKey::Escape);
-    assert!(app.overlays.context_menu.is_none());
-
-    // 左键点在菜单外面：只关掉菜单，这次点击不传给下层，光标不动。
-    app.open_status_menu(StatusItem::Encoding);
-    paint(&mut app);
-    let caret = app.editor.active().unwrap().selection;
-    let text = app.layout.editor;
-    app.on_mouse_move(text.x + 200.0, text.y + 60.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(app.overlays.context_menu.is_none());
-    assert_eq!(app.editor.active().unwrap().selection, caret);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 回归：窗口内的菜单和提示框为模态，打开后即显示箭头，即使鼠标下方是文字；提示框打开期间，
@@ -527,118 +565,6 @@ fn menus_and_alerts_drawn_in_the_window_cover_what_is_below() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 窗口内绘制的语言菜单可以键入文字筛选：第一行写出键入的文字，名称以它开头的排在前面，停在
-/// 第一项，↩ 选中；`⌫` 删去最后一个字，没有匹配时写一行说明，`Esc` 先清空筛选、再关掉菜单。
-/// 按住 ⌘/Ctrl 的按键不筛选；有子菜单的菜单（编码）不筛选。
-#[test]
-fn typing_filters_the_language_menu() {
-    use crate::app::PopupRow;
-    use crate::app::status::status_bar::StatusItem;
-    use winit::keyboard::{Key, NamedKey};
-    let dir = sample_folder("popup-filter");
-    let mut app = app_with(&dir.join("a.txt"), false);
-    paint(&mut app);
-    let typed = |app: &mut App, text: &str| {
-        for c in text.chars() {
-            let key = match c {
-                ' ' => Key::Named(NamedKey::Space),
-                c => Key::Character(c.to_string().into()),
-            };
-            assert!(app.popup_logical_key(&key));
-        }
-    };
-    let named = |app: &mut App, key: NamedKey| assert!(app.popup_logical_key(&Key::Named(key)));
-    let titles = |app: &App| -> Vec<String> {
-        (app.popup().unwrap().levels[0].rows.iter())
-            .filter_map(|r| match r {
-                PopupRow::Item { label, .. } => Some(label.title.clone()),
-                PopupRow::Query(q) => Some(format!("[{q}]")),
-                _ => None,
-            })
-            .collect()
-    };
-
-    app.open_status_menu(StatusItem::Language);
-    paint(&mut app);
-    let all = app.popup().unwrap().levels[0].rows.len();
-    typed(&mut app, "Ru");
-    let found = titles(&app);
-    assert_eq!(found[0], "[Ru]");
-    assert_eq!(found[1], "Ruby");
-    assert!(found.contains(&"Rust".to_owned()));
-    // 名称以「ru」开头的都排在只是含有「ru」的之前。
-    let prefix: Vec<bool> = (found[1..].iter())
-        .map(|t| t.to_lowercase().starts_with("ru"))
-        .collect();
-    assert!(prefix.windows(2).all(|w| w[0] || !w[1]), "{found:?}");
-    assert_eq!(app.popup().unwrap().levels[0].hover, Some(1));
-    typed(&mut app, "s");
-    assert_eq!(&titles(&app)[1..], ["Rust"]);
-    named(&mut app, NamedKey::Enter);
-    assert!(app.overlays.context_menu.is_none());
-    assert_eq!(
-        app.editor.active().unwrap().highlighter.language().name,
-        "Rust"
-    );
-
-    // 没有匹配：一行说明，不能选中；⌫ 删字后恢复匹配。
-    app.open_status_menu(StatusItem::Language);
-    paint(&mut app);
-    typed(&mut app, "zzq");
-    assert_eq!(titles(&app), ["[zzq]", "无匹配项"]);
-    assert_eq!(app.popup().unwrap().levels[0].hover, None);
-    named(&mut app, NamedKey::Backspace);
-    assert_eq!(app.popup().unwrap().query, "zz");
-    // 按住 ⌘/Ctrl 的按键是快捷键，不写进筛选文字。
-    app.pointer.modifiers = if cfg!(target_os = "macos") {
-        winit::keyboard::ModifiersState::SUPER
-    } else {
-        winit::keyboard::ModifiersState::CONTROL
-    };
-    typed(&mut app, "c");
-    app.pointer.modifiers = winit::keyboard::ModifiersState::empty();
-    assert_eq!(app.popup().unwrap().query, "zz");
-    // Esc：先清空筛选，列出全部；再按一次关掉菜单。
-    // 刚才选过的 Rust 移到最近选择的语言中：多出一条分隔线。
-    named(&mut app, NamedKey::Escape);
-    assert_eq!(app.popup().unwrap().levels[0].rows.len(), all + 1);
-    named(&mut app, NamedKey::Escape);
-    assert!(app.overlays.context_menu.is_none());
-
-    // 筛选时空格是文字：「Visual Basic」这类名字可以继续键入。
-    app.open_status_menu(StatusItem::Language);
-    paint(&mut app);
-    typed(&mut app, "a b");
-    assert_eq!(app.popup().unwrap().query, "a b");
-    named(&mut app, NamedKey::Escape);
-    named(&mut app, NamedKey::Escape);
-
-    // 编码菜单有子菜单：键入的文字不筛选。
-    app.open_status_menu(StatusItem::Encoding);
-    paint(&mut app);
-    typed(&mut app, "u");
-    assert!(app.popup().unwrap().query.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：键入「ru」筛选语言菜单（`popup-filter-light`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_popup_filter() {
-    use crate::app::status::status_bar::StatusItem;
-    use winit::keyboard::Key;
-    let dir = sample_folder("popup-filter-shot");
-    let mut app = app_with(&dir.join("a.txt"), false);
-    paint(&mut app);
-    app.open_status_menu(StatusItem::Language);
-    paint(&mut app);
-    for c in ["r", "u"] {
-        app.popup_logical_key(&Key::Character(c.into()));
-    }
-    shoot(&mut app, "popup-filter-light");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 命令「更改文件的语言」在面板中列出语言，键入文字筛选：查询恰好是扩展名的语言排在最前，名字
 /// 中分散出现的也能找到；没有匹配时列表为空。
 #[test]
@@ -664,161 +590,6 @@ fn the_language_picker_filters_by_name_and_extension() {
     first(&mut app, "rust");
     assert_eq!(app.language_matched(0), [0, 1, 2, 3]);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：面板中的语言列表，键入「ru」筛选（`language-picker-light`）；状态栏的语言菜单
-/// （`language-menu-light`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_language_picker() {
-    let dir = sample_folder("language-picker-shot");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    paint(&mut app);
-    app.run_action(crate::keymap::Action::ChangeLanguageMode);
-    paint(&mut app);
-    shoot(&mut app, "language-picker-open");
-    app.overlays.picker.input.set_text("ru");
-    app.picker_refresh();
-    shoot(&mut app, "language-picker-light");
-    app.close_picker();
-    app.open_status_menu(StatusItem::Language);
-    paint(&mut app);
-    shoot(&mut app, "language-menu-light");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：窗口内绘制的右键菜单（文件树的一行上），鼠标停在第四项（`popup-menu-light`、
-/// `popup-menu-dark`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_popup_menu() {
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let dir = sample_folder(&format!("popup-menu-shot-{theme}"));
-        let mut app = app_with(&dir.join("short.rs"), dark);
-        paint(&mut app);
-        let at = tree_row_center(&app, 1);
-        right_click(&mut app, at);
-        paint(&mut app);
-        let row = app.popup().unwrap().levels[0].row_rects[3];
-        app.on_mouse_move(row.x + 40.0, row.y + row.h / 2.0);
-        shoot(&mut app, &format!("popup-menu-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[test]
-fn alerts_without_a_system_dialog_are_drawn_in_the_window() {
-    use crate::app::{AlertButton, AlertKey, AlertPart, UserEvent};
-    use winit::keyboard::{Key, NamedKey};
-
-    let dir = sample_folder("alert");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    paint(&mut app);
-    let ask = |app: &mut App| {
-        let buttons = vec![
-            AlertButton::new("打开设置"),
-            AlertButton::cancel("取消"),
-            AlertButton {
-                key: Some(AlertKey::Command('d')),
-                ..AlertButton::new("不打开")
-            },
-        ];
-        let asked = app.show_alert(
-            "要打开设置吗？",
-            "说明",
-            buttons,
-            Some(("不再询问", false)),
-            |i, _| (i == 0).then_some(UserEvent::OpenSettings),
-        );
-        assert!(asked);
-        paint(app);
-    };
-
-    // 没有系统提示框：画在窗口里；第一个按钮在最右边，其余依次向左。
-    ask(&mut app);
-    let parts = app.overlays.alert.as_ref().unwrap().parts.clone();
-    assert_eq!(parts.buttons.len(), 3);
-    assert!(parts.buttons[0].x > parts.buttons[1].x && parts.buttons[1].x > parts.buttons[2].x);
-    // 已经有提示框时不再弹第二个。
-    assert!(!app.show_alert(
-        "另一个",
-        "",
-        vec![AlertButton::new("好")],
-        None,
-        |_, _| None
-    ));
-
-    // 打开期间别的按键不处理；勾选框可以点，点按钮关掉提示框并处理它的事件。
-    let center = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    let (x, y) = center(parts.checkbox.unwrap());
-    app.on_mouse_move(x, y);
-    assert_eq!(
-        app.overlays.alert.as_ref().unwrap().hover,
-        Some(AlertPart::Checkbox)
-    );
-    app.on_mouse_down(MouseButton::Left);
-    assert!(app.overlays.alert.as_ref().unwrap().checked);
-    let (x, y) = center(parts.buttons[0]);
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(app.overlays.alert.is_none());
-    assert!(app.settings.open);
-    app.close_settings();
-
-    // ↩ 选默认按钮，Esc 选「取消」，⌘D（其他平台 Ctrl+D）选绑了 D 的按钮。
-    ask(&mut app);
-    assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
-    assert!(app.overlays.alert.is_none() && !app.settings.open);
-    ask(&mut app);
-    assert!(app.alert_key(&Key::Character("d".into()), false));
-    assert!(app.overlays.alert.is_some(), "没按着 ⌘ 时 D 不算");
-    assert!(app.alert_key(&Key::Character("d".into()), true));
-    assert!(app.overlays.alert.is_none() && !app.settings.open);
-    ask(&mut app);
-    assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
-    assert!(app.settings.open);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：窗口内绘制的提示框（关闭有未保存修改的标签时那样的三个按钮和「不再询问」）
-/// （`alert-light`、`alert-dark`），以及只有一句的关闭前确认（`alert-short-*`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_alert() {
-    use crate::app::{AlertButton, AlertKey};
-    for dark in [false, true] {
-        let theme = if dark { "dark" } else { "light" };
-        let dir = sample_folder(&format!("alert-shot-{theme}"));
-        let mut app = app_with(&dir.join("short.rs"), dark);
-        let buttons = vec![
-            AlertButton::new("保存"),
-            AlertButton::cancel("取消"),
-            AlertButton {
-                key: Some(AlertKey::Command('d')),
-                ..AlertButton::destructive("不保存")
-            },
-        ];
-        app.show_alert(
-            "要保存对「short.rs」的修改吗？",
-            "如果不保存，你的修改将丢失。",
-            buttons,
-            Some(("不再询问", false)),
-            |_, _| None,
-        );
-        paint(&mut app);
-        let button = app.overlays.alert.as_ref().unwrap().parts.buttons[1];
-        app.on_mouse_move(button.x + 10.0, button.y + 10.0);
-        shoot(&mut app, &format!("alert-{theme}"));
-
-        // 只有一句的提示框按内容收窄。
-        let mut app = app_with(&dir.join("short.rs"), dark);
-        app.config.confirm_close = Some(true);
-        app.ask_quit();
-        paint(&mut app);
-        shoot(&mut app, &format!("alert-short-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// 二进制文件「以文本打开」以后，编码菜单里「通过编码重新打开」的各项可用，选了 UTF-16 LE 就按它
@@ -894,4 +665,37 @@ fn the_encoding_menu_offers_unicode_escapes_for_properties() {
         (Encoding::Utf8, false, false)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 菜单栏的命令菜单（#996）：快捷键取当前键位；关掉的模块的命令不列出；选中一项与按下它的
+/// 快捷键一样执行命令。
+#[cfg(target_os = "macos")]
+#[test]
+fn the_menu_bar_lists_commands_with_their_keys() {
+    crate::keymap::install(crate::keymap::Preset::Idea, &Default::default());
+    let mut app = blank_app(false);
+    let titles =
+        |app: &App| -> Vec<String> { app.command_menus().into_iter().map(|m| m.title).collect() };
+    assert_eq!(titles(&app), ["文件", "编辑", "查找", "视图", "帮助"]);
+    let item = |app: &App, menu: usize, title: &str| {
+        let menus = app.command_menus();
+        let mut items = menus[menu].items.iter().flatten();
+        items
+            .find(|i| i.title == title)
+            .map(|i| (i.tag, i.key.clone()))
+    };
+    let save = Action::Save.title();
+    assert_eq!(
+        item(&app, 0, save).unwrap().1,
+        Some(("s".to_owned(), crate::macos::MOD_COMMAND))
+    );
+    // 「视图」中的终端和 Git 日志随模块的开关出现。
+    let (terminal, log) = (Action::ToggleTerminal.title(), Action::GitShowLog.title());
+    assert!(item(&app, 3, terminal).is_none() && item(&app, 3, log).is_none());
+    app.config.terminal_enabled = Some(true);
+    assert!(item(&app, 3, terminal).is_some());
+
+    let (tag, _) = item(&app, 3, Action::ShowCommands.title()).unwrap();
+    app.run_command_menu(tag);
+    assert!(app.overlays.picker.open);
 }

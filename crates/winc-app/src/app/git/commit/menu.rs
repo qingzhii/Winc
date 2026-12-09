@@ -9,8 +9,6 @@ impl App {
     /// 更改、远程仓库（见 [`branch_menu`]），提交、更改、分支、标签、工作树、仓库几个子菜单（更改一
     /// 项的内容随视图不同）；以树形显示（排成树时打勾）、显示暂存区、显示全部仓库（有多个仓库时
     /// 才有）、全部展开、全部折叠（已经是那样的灰显）；显示 Git 日志、显示 Git 输出。
-    ///
-    /// 子菜单里是命令面板中已有的命令，快捷键相同；刷新和回滚勾选的文件不在这里。
     pub(in crate::app) fn commit_more_menu(
         &self,
     ) -> Vec<crate::app::input::context_menu::MenuEntry> {
@@ -26,9 +24,17 @@ impl App {
                 })
             })
         };
-        let all_collapsed = shown().all(|group| self.git.commit.group_collapsed(group));
+        let others_collapsed = !self.commit_shows_others()
+            || self
+                .git
+                .repositories
+                .iter()
+                .all(|repo| self.git.commit.other_folds.contains(&(repo.clone(), None)));
+        let all_collapsed =
+            shown().all(|group| self.git.commit.group_collapsed(group)) && others_collapsed;
         let all_expanded = shown().all(|group| !self.git.commit.group_collapsed(group))
             && self.git.commit.collapsed_dirs.iter().all(HashSet::is_empty)
+            && self.git.commit.other_folds.is_empty()
             && self.git.commit.other_collapsed_dirs.is_empty();
         let busy = self.git.branch.running.is_some();
         // 拉取自…、推送到…在远程仓库子菜单里，在分支上、有远程时可用。
@@ -93,8 +99,8 @@ impl App {
         }
         let undo = MenuCommand::CommitUndo;
         commits.push(MenuEntry::Item(undo, self.commit_undoable().is_some()));
-        // 更改：暂存视图中是全部暂存、全部取消暂存，变更列表中是全部勾选、全部取消勾选；放弃
-        // 所有更改两种视图都有。
+        // 更改：暂存视图中是全部暂存、全部取消暂存，变更列表中是全部勾选、全部取消勾选和放弃已勾选
+        // 的更改；放弃所有更改两种视图都有。
         let changed = status.is_some_and(|s| !s.entries.is_empty());
         let tracked = status.is_some_and(|s| s.entries.iter().any(|e| !e.untracked()));
         let mut changes = if self.git.commit.staging() {
@@ -105,10 +111,19 @@ impl App {
                 MenuEntry::Item(MenuCommand::CommitCheckAll(false), changed),
             ]
         };
-        changes.extend([
-            MenuEntry::Separator,
-            MenuEntry::Item(MenuCommand::CommitDiscardAll, tracked && !busy),
-        ]);
+        changes.push(MenuEntry::Separator);
+        if !self.git.commit.staging() {
+            let checked = self.checked_rollback_entries().next().is_some();
+            let idle = !busy && !self.git.commit.busy;
+            changes.push(MenuEntry::Item(
+                MenuCommand::CommitDiscardChecked,
+                checked && idle,
+            ));
+        }
+        changes.push(MenuEntry::Item(
+            MenuCommand::CommitDiscardAll,
+            tracked && !busy,
+        ));
         let head = status.is_some_and(|s| s.oid.is_some());
         let tags = vec![MenuEntry::Item(MenuCommand::LogNewTag, head && !busy)];
         entries.extend([
@@ -213,6 +228,7 @@ impl App {
             MenuCommand::CommitSignOff => self.toggle_sign_off(),
             MenuCommand::CommitCheckTodo => self.toggle_check_todo(),
             MenuCommand::CommitReformat => self.toggle_reformat(),
+            MenuCommand::CommitFix => self.toggle_commit_fix(),
             MenuCommand::CommitMessage(i) => self.use_commit_message(i),
             MenuCommand::CommitCoAuthor(i) => self.add_co_author(i),
             MenuCommand::CommitNoVerify => self.git.commit.no_verify = !self.git.commit.no_verify,
@@ -286,6 +302,7 @@ impl App {
                 let paths: Vec<PathBuf> = entries.map(|e| e.path.clone()).collect();
                 self.set_commit_checked(&paths, on);
             }
+            MenuCommand::CommitDiscardChecked => self.confirm_discard_checked(),
             MenuCommand::CommitDiscardAll => {
                 let entries = self.git.status.iter().flat_map(|s| &s.entries);
                 let tracked = entries.filter(|e| !e.untracked() && !e.conflicted());
@@ -310,15 +327,82 @@ impl App {
                 self.run_action(action);
             }
             MenuCommand::CommitExpandAll | MenuCommand::CommitCollapseAll => {
-                // 「全部展开」连收起的目录一起展开。
-                self.git
-                    .commit
-                    .collapse_all(command == MenuCommand::CommitCollapseAll);
-                self.git.commit.scroll = self.git.commit.scroll.min(self.commit_max_scroll());
+                // 「全部展开」连收起的目录与仓库一起展开，「全部折叠」折叠所有展开的仓库、
+                // 分组和目录。
+                self.set_all_commit_collapsed(command == MenuCommand::CommitCollapseAll);
             }
             _ => self.run_branch_command(command),
         }
         self.request_redraw();
+    }
+
+    /// 全部折叠或全部展开提交视图中的仓库、分组与目录。
+    pub(super) fn set_all_commit_collapsed(&mut self, collapse: bool) {
+        if !collapse {
+            self.git.commit.collapse_all(false);
+            self.git.commit.other_folds.clear();
+            self.git.commit.motion = None;
+            self.git.commit.fold_motion = None;
+            self.git.commit.scroll = self.git.commit.scroll.min(self.commit_max_scroll());
+            return;
+        }
+        // 先在展开状态下扫描当前仓库的所有目录，连同分组一并记为折叠。
+        if let (Some(status), Some(root)) = (self.git.status.as_ref(), self.git.root.as_deref()) {
+            let saved_groups = self.git.commit.collapsed;
+            let saved_dirs = std::mem::take(&mut self.git.commit.collapsed_dirs);
+            self.git.commit.collapsed = [false; CommitGroup::COUNT];
+            let all = self.git.commit.build_rows(status, root);
+            self.git.commit.collapsed = saved_groups;
+            self.git.commit.collapsed_dirs = saved_dirs;
+            for row in all.iter() {
+                if let CommitRow::Dir { group, dir, .. } = row {
+                    self.git.commit.collapsed_dirs[group.index()].insert(dir.clone());
+                }
+            }
+        }
+        if self.commit_shows_others() {
+            // 扫描其他仓库中的所有目录，以便之后单独展开仓库时其子目录仍保持折叠。
+            let saved_folds = std::mem::take(&mut self.git.commit.other_folds);
+            let saved_dirs = std::mem::take(&mut self.git.commit.other_collapsed_dirs);
+            let all = self.build_other_rows();
+            self.git.commit.other_folds = saved_folds;
+            self.git.commit.other_collapsed_dirs = saved_dirs;
+            for row in all {
+                if let OtherRow::Dir(repo, group, dir, ..) = row
+                    && let Some(root) = self.git.repositories.get(repo).cloned()
+                {
+                    self.git
+                        .commit
+                        .other_collapsed_dirs
+                        .insert((root, group, dir));
+                }
+            }
+            let repos: Vec<PathBuf> = self
+                .git
+                .repositories
+                .iter()
+                .cloned()
+                .chain(self.git.root.clone())
+                .collect();
+            for repo in repos {
+                self.git.commit.other_folds.insert((repo.clone(), None));
+                for group in [
+                    OtherGroup::Staged,
+                    OtherGroup::Changes,
+                    OtherGroup::Untracked,
+                ] {
+                    self.git
+                        .commit
+                        .other_folds
+                        .insert((repo.clone(), Some(group)));
+                }
+            }
+            self.git.commit.quiet_open = Some(false);
+        }
+        self.git.commit.collapse_all(true);
+        self.git.commit.motion = None;
+        self.git.commit.fold_motion = None;
+        self.git.commit.scroll = self.git.commit.scroll.min(self.commit_max_scroll());
     }
 
     /// 提交视图里一个文件的右键菜单选了 `command`。
@@ -345,6 +429,7 @@ impl App {
                 MenuCommand::CommitCheck(on) => self.set_commit_checked(&paths, on),
                 MenuCommand::CopyPath => self.copy_paths(&paths, false),
                 MenuCommand::CopyRelativePath => self.copy_paths(&paths, true),
+                MenuCommand::CopyFileName => self.copy_file_names(&paths),
                 _ => {}
             }
             return;
@@ -360,11 +445,14 @@ impl App {
             MenuCommand::GitRollbackFile => self.confirm_commit_rollback(vec![path]),
             MenuCommand::GitStashFiles => self.ask_stash_files(vec![path]),
             MenuCommand::CommitCheck(on) => self.set_commit_checked(&[path], on),
-            MenuCommand::GitIgnore(kind) => self.git_ignore(&path, kind),
+            MenuCommand::GitIgnore(file, kind) => self.git_ignore(&path, file, kind),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_path(&path, command == MenuCommand::CopyRelativePath);
             }
-            MenuCommand::Reveal => self.reveal_in_file_manager(&path),
+            MenuCommand::CopyFileName => self.copy_file_names(&[path]),
+            MenuCommand::Reveal if self.local_entry_type(&path).is_some() => {
+                self.reveal_in_file_manager(&path);
+            }
             MenuCommand::RevealInTree => {
                 self.show_files();
                 self.reveal_path(&path);

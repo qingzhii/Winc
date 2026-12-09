@@ -1,7 +1,27 @@
-//! 快速打开面板（⌘P）的测试：匹配与排序、最近打开、`文件:行:列` 跳转、选中项的移动、
-//! 滚动与卡片高度动画。
+//! 快速打开面板（⌘P）的测试：匹配与排序、最近打开、选区预填、`文件:行:列` 跳转、选中项的移动、
+//! 滚动、滚动条与卡片高度动画。
 
 use super::*;
+
+/// 快速打开（各种列表共用这张卡片）和搜索对话框在窗口中居中，不随侧栏、右侧终端移动。
+#[test]
+fn floating_cards_center_in_the_window() {
+    let dir = sample_folder("picker-window-center");
+    let mut app = app_with(&dir, false);
+    app.panels.sidebar.visible = true;
+    app.panels.sidebar.motion = None;
+    app.config.terminal_enabled = Some(true);
+    app.set_terminal_position(true);
+    app.terminal.primary.open = true;
+    app.open_recent_files();
+    shoot_if_asked(&mut app, "floating-cards-centered");
+    let window = app.layout.window;
+    assert!(app.layout.editor.x > window.x && app.layout.terminal.w > 0.0);
+    let middle = |r: Rect| r.x + r.w / 2.0;
+    assert_eq!(middle(app.picker_rect()), window.w / 2.0);
+    assert_eq!(middle(app.search_dialog_rect()), window.w / 2.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn quick_open_finds_visited_ignored_files_without_listing_unvisited_ones() {
@@ -99,47 +119,31 @@ fn rewalking_keeps_a_selected_history_only_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 输入工作区以外文件的完整路径（#1223）：只列出这个文件，回车打开并跳到写的位置；没有打开
+/// 目录时也可以这样打开文件。
 #[test]
-fn picker_lists_matches_and_opens_the_selected_file() {
-    let dir = search_folder("picker");
-    let mut app = app_with(&dir, false);
-
-    // `⌘P`：面板打开、焦点在输入框，列表中是该目录的文件。
-    app.open_picker();
-    assert!(app.overlays.picker.open);
-    assert_eq!(app.focus, Focus::Picker);
-    assert!(
-        app.overlays.picker.hits.len() >= 3,
-        "{:?}",
-        app.overlays.picker.hits
-    );
-
-    // 输入 `cfg`，按文件名模糊匹配，`config.rs` 排在第一位。
-    app.overlays.picker.input.set_text("cfg");
-    app.picker_refresh();
-    assert!(!app.overlays.picker.hits.is_empty());
-    let first = app
-        .overlays
-        .picker
-        .index
-        .file(app.overlays.picker.hits[0])
-        .unwrap()
-        .path
-        .to_owned();
-    assert!(first.ends_with("config.rs"), "{first}");
-
-    // ↩ 打开选中的文件。
-    app.picker_accept();
-    assert!(!app.overlays.picker.open);
-    assert_eq!(app.focus, Focus::Editor);
-    assert!(
-        app.editor
-            .active()
-            .and_then(|d| d.path.as_ref())
-            .is_some_and(|p| p.ends_with("config.rs"))
-    );
-
+fn quick_open_opens_a_typed_path_outside_the_folder() {
+    let dir = sample_folder("picker-outside");
+    let outside = sample_folder("picker-outside-file").join("notes.txt");
+    std::fs::write(&outside, "one\ntwo\n").unwrap();
+    let typed = format!("{}:2", outside.display());
+    for folder in [true, false] {
+        let mut app = match folder {
+            true => app_with(&dir, false),
+            false => blank_app(false),
+        };
+        app.open_picker();
+        assert!(app.overlays.picker.open);
+        app.overlays.picker.input.set_text(&typed);
+        app.picker_refresh();
+        assert_eq!(app.overlays.picker.hits.len(), 1);
+        app.picker_accept();
+        let doc = app.editor.active().unwrap();
+        assert_eq!(doc.path.as_deref(), Some(outside.as_path()));
+        assert_eq!(doc.text().line_of(doc.selection.head), 1);
+    }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(outside.parent().unwrap());
 }
 
 #[test]
@@ -179,8 +183,13 @@ fn picker_lists_recent_files_first_and_jumps_to_a_line() {
     app.picker_accept();
     assert_eq!(app.editor.active().unwrap().name(), "Cargo.toml");
 
-    // 查询非空时按匹配度排序，不显示「最近打开」分组。
+    // 查询非空时按文件名模糊匹配和匹配度排序，不显示「最近打开」分组：`cfg` 排在第一的是
+    // `config.rs`。打开时焦点在输入框，回车后回到编辑区。
     app.open_picker();
+    assert_eq!(app.focus, Focus::Picker);
+    app.overlays.picker.input.set_text("cfg");
+    app.picker_refresh();
+    assert!(path(&app, 0).ends_with("config.rs"), "{}", path(&app, 0));
     app.overlays.picker.input.set_text("main");
     app.picker_refresh();
     assert_eq!(app.overlays.picker.recent, 0);
@@ -188,9 +197,11 @@ fn picker_lists_recent_files_first_and_jumps_to_a_line() {
     // `文件:行:列`：打开文件并跳转到该位置（输入的行号、列号从 1 起）。
     app.overlays.picker.input.set_text("main.rs:2:5");
     app.picker_refresh();
-    assert_eq!(app.overlays.picker.goto.as_deref(), Some("2:5"));
+    let goto = winc_editor::goto::TargetPos::point(2, Some(5));
+    assert_eq!(app.overlays.picker.goto, Some(goto));
     assert_eq!(path(&app, 0), "src/main.rs");
     app.picker_accept();
+    assert_eq!(app.focus, Focus::Editor);
     let doc = app.editor.active().unwrap();
     assert_eq!(doc.name(), "main.rs");
     assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (1, 4));
@@ -216,142 +227,39 @@ fn picker_lists_recent_files_first_and_jumps_to_a_line() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 文件名后面的范围打开后选中，光标停在起点；粘贴的绝对路径和 `git diff` 的 `a/` 路径同样
+/// 找到文件。只写位置时预览目标行，关闭面板后回到原来的位置，光标不动。
 #[test]
-fn picker_moves_selection_and_stops_at_the_ends() {
-    let dir = search_folder("picker-move");
+fn quick_open_positions_select_ranges_and_preview_lines() {
+    let dir = sample_folder("picker-positions");
+    let long: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(dir.join("long.txt"), long).unwrap();
     let mut app = app_with(&dir, false);
-    app.open_picker();
-
-    let total = app.overlays.picker.hits.len();
-    assert!(total >= 2, "这个目录里应该有不止一个文件");
-
-    assert_eq!(app.overlays.picker.selected, 0);
-    app.picker_move(false);
-    assert_eq!(app.overlays.picker.selected, 0, "已经在第一条，再往上不动");
-
-    app.picker_move(true);
-    assert_eq!(app.overlays.picker.selected, 1);
-
-    for _ in 0..total + 5 {
-        app.picker_move(true);
+    let pasted = format!("{}/src/main.rs:2", app.editor.root().unwrap().display());
+    for query in ["main.rs:2-3", "a/src/main.rs#L2-L3", &pasted] {
+        app.open_picker();
+        app.overlays.picker.input.set_text(query);
+        app.picker_refresh();
+        app.picker_accept();
+        let doc = app.editor.active().unwrap();
+        assert_eq!(doc.name(), "main.rs", "{query}");
+        assert_eq!(doc.text().line_of(doc.selection.head), 1, "{query}");
     }
-    assert_eq!(
-        app.overlays.picker.selected,
-        total - 1,
-        "到底就停住，不绕回开头"
-    );
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.text().line_of(doc.selection.anchor), 1);
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn picker_closes_on_escape_and_refreshes_while_typing() {
-    let dir = search_folder("picker-esc");
-    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("long.txt"));
+    let scroll = |app: &App| app.editor.active().unwrap().scroll_line;
+    let before = scroll(&app);
     app.open_picker();
-
-    app.overlays.picker.input.set_text("zzz-没有这个文件");
+    app.overlays.picker.input.set_text(":200");
     app.picker_refresh();
     assert!(app.overlays.picker.hits.is_empty());
-
-    // 没有结果时回车不执行任何操作，面板保持打开。
-    app.picker_accept();
-    assert!(app.overlays.picker.open);
-
+    assert!(scroll(&app) > 150.0, "{}", scroll(&app));
     app.close_picker();
-    assert!(!app.overlays.picker.open);
-    assert_eq!(app.focus, Focus::Editor);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rows_beyond_the_card_are_not_drawn_below_it() {
-    let dir = sample_folder("picker-overflow");
-    for i in 0..30 {
-        std::fs::write(dir.join(format!("f{i:02}.txt")), "").unwrap();
-    }
-    let mut app = app_with(&dir, false);
-    app.open_picker();
-    app.picker_refresh();
-    let shown = PickerParts::new(app.layout.picker).list.h / PICKER_ROW;
-    assert!(app.overlays.picker.hits.len() > shown as usize);
-
-    // 卡片下方的一条像素带（位于阴影之外）：结果比列表能显示的多一行时，该像素带与结果刚好
-    // 显示得下时完全相同，说明多出的行没有画到卡片之外。
-    let below = |app: &mut App| {
-        paint(app);
-        let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-        let card = app.layout.picker;
-        let y = ((card.bottom() + PICKER_ROW / 2.0) * SCALE) as u32;
-        let (x0, x1) = ((card.x * SCALE) as u32, (card.right() * SCALE) as u32);
-        let row = (y * image.width) as usize;
-        image.pixels[row + x0 as usize..row + x1 as usize].to_vec()
-    };
-    let overflowing = below(&mut app);
-    app.overlays.picker.hits.truncate(shown as usize);
-    assert_eq!(below(&mut app), overflowing);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_card_slides_to_its_new_height() {
-    use std::time::Duration;
-
-    let at = |ms| Clock::frozen(Duration::from_millis(ms), PICKER_ANIMATION);
-    let dir = sample_folder("picker-height");
-    for i in 0..30 {
-        std::fs::write(dir.join(format!("f{i:02}.txt")), "").unwrap();
-    }
-    let mut app = app_with(&dir, false);
-    app.open_picker();
-    app.relayout();
-    let tall = app.layout.picker.h;
-
-    // 没有窗口时不做动画：输入后直接变为一行的高度（截图逐像素比对依赖这一点）。
-    app.overlays.picker.input.set_text("f07");
-    app.picker_refresh();
-    app.relayout();
-    let short = app.layout.picker.h;
-    assert!(short < tall);
-    assert!(app.overlays.picker.motion.is_none());
-
-    // 动画进行中：卡片高度介于起止高度之间（此处为从 `tall` 到 `short` 的 0.875 处），
-    // 绘制和点击命中都以此高度为界。
-    let shrinking = PickerMotion {
-        from: tall,
-        to: short,
-        clock: at(80),
-    };
-    app.overlays.picker.motion = Some(shrinking);
-    app.relayout();
-    let shown = app.layout.picker.h;
-    assert_eq!(shown, tall - (tall - short) * 0.875);
-    paint(&mut app);
-
-    // 滚动范围按动画终点的高度计算，不随动画过程变化：只有一行的列表不需要滚动。
-    assert_eq!(
-        crate::app::workspace::picker::picker_span(&app),
-        PickerParts::new(app.picker_rect()).list.h
-    );
-    assert_eq!(app.picker_rect().h, short);
-
-    // 动画进行中结果再次变化：从当前高度继续滑动，不跳回起点。
-    let next = PickerMotion::toward(app.overlays.picker.motion, short, tall, at(0));
-    assert_eq!((next.from, next.height()), (shown, shown));
-    assert_eq!(PickerMotion::toward(None, short, tall, at(0)).from, short);
-
-    // 窗口大小改变、面板关闭：卡片高度都直接到位，不做动画。
-    app.overlays.picker.motion = Some(shrinking);
-    app.overlays.picker.height = app.overlays.picker.height.map(|(h, _)| (h, (1.0, 1.0)));
-    app.relayout();
-    assert!(app.overlays.picker.motion.is_none());
-    app.overlays.picker.motion = Some(shrinking);
-    app.close_picker();
-    app.relayout();
-    assert!(app.overlays.picker.motion.is_none() && app.overlays.picker.height.is_none());
-
+    assert_eq!(scroll(&app), before);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.text().line_of(doc.selection.head), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -376,7 +284,7 @@ fn rewalking_the_folder_keeps_listing_the_old_table() {
 
     // 最后一个可见行的文件图标仍然绘制，而不是只显示一行「正在索引文件…」、下方留空。
     paint(&mut app);
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
     let parts = PickerParts::new(app.layout.picker);
     let last = parts.row(PICKER_MAX_ROWS - 1, 0.0);
     let mut colors = std::collections::HashSet::<u32>::new();
@@ -396,46 +304,59 @@ fn rewalking_the_folder_keeps_listing_the_old_table() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 编辑区有选区时，快速打开用选中的文字预填查询并全选，键入即替换；只有光标时、以及「打开
+/// 最近的文件」都不预填。
 #[test]
-fn scrolling_the_list_keeps_rows_at_the_top() {
-    let dir = sample_folder("picker-scroll");
-    for i in 0..30 {
-        std::fs::write(dir.join(format!("f{i:02}.txt")), "").unwrap();
-    }
-    let mut app = app_with(&dir, false);
+fn quick_open_prefills_the_selected_text() {
+    let dir = search_folder("picker-selection");
+    let mut app = app_with(&dir.join("src/main.rs"), false);
+    let text = app
+        .editor
+        .active()
+        .unwrap()
+        .text_range(0, usize::MAX)
+        .unwrap();
+    let from = text[..text.find("config").unwrap()].chars().count();
+    app.select(from, from + "config".len());
     app.open_picker();
-    app.picker_refresh();
+    let picker = &app.overlays.picker;
+    assert_eq!(picker.input.text(), "config");
+    assert_eq!(picker.input.selected_text(), "config");
+    assert!(!picker.hits.is_empty());
+    app.close_picker();
 
-    // 滚动 5.5 行：列表顶部露出第 5 条（序号从 0 起）的下半部分，紧接其后是第 6 条，
-    // 而不是一片空白。
-    app.overlays.picker.scroll = 5.5 * PICKER_ROW;
-    paint(&mut app);
-    let list = PickerParts::new(app.layout.picker).list;
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-    let band = |top: f32, bottom: f32| {
-        let mut colors = std::collections::HashSet::<u32>::new();
-        for y in (top * SCALE) as u32..(bottom * SCALE) as u32 {
-            let row = (y * image.width) as usize;
-            let (x0, x1) = (
-                ((list.x + 12.0) * SCALE) as usize,
-                ((list.x + 200.0) * SCALE) as usize,
-            );
-            colors.extend(&image.pixels[row + x0..row + x1]);
-        }
-        colors.len()
-    };
-    assert!(
-        band(list.y, list.y + PICKER_ROW * 1.5) > 3,
-        "列表顶上是空的"
-    );
+    app.open_recent_files();
+    assert!(app.overlays.picker.input.text().is_empty());
+    app.close_picker();
 
-    // 点击第 6 条绘制的位置，命中的就是第 6 条。
-    let sixth = PickerParts::new(app.layout.picker).row(6, app.overlays.picker.scroll);
-    assert_eq!(
-        PickerParts::new(app.layout.picker)
-            .row_at(sixth.y + sixth.h / 2.0, app.overlays.picker.scroll),
-        Some(6)
-    );
-
+    app.select(from, from);
+    app.open_picker();
+    assert!(app.overlays.picker.input.text().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 结果超出列表时：拖动滚动条的滑块、点在轨道上都滚动列表，选中项不变，面板不关闭。
+#[test]
+fn the_picker_scrollbar_scrolls_without_choosing() {
+    let mut app = blank_app(false);
+    paint(&mut app);
+    app.open_palette();
+    paint(&mut app);
+    let (list, _, content) = app.picker_list_extent().unwrap();
+    let thumb = scrollbar_thumb(list, 0.0, content).expect("命令多于一屏");
+    let x = thumb.x + thumb.w / 2.0;
+    app.on_mouse_move(x, thumb.y + 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(x, thumb.y + 2.0 + list.h / 4.0);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.overlays.picker.open);
+    assert!(app.overlays.picker.scroll > 0.0);
+    assert_eq!(app.overlays.picker.selected, 0);
+
+    // 点在轨道底端：滑块跳到那里，列表滚到底。
+    app.on_mouse_move(x, list.bottom() - 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert!((app.overlays.picker.scroll - (content - list.h)).abs() < 1.0);
+    assert_eq!(app.overlays.picker.selected, 0);
 }

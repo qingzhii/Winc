@@ -57,6 +57,7 @@ fn a_gap_in_the_log_means_nothing_is_known() {
             old: 2..2,
             new: 2..3,
         },
+        true,
     );
     log.push(2, 2, 3);
     log.set_bytes(
@@ -65,6 +66,7 @@ fn a_gap_in_the_log_means_nothing_is_known() {
             old: 3..3,
             new: 3..4,
         },
+        true,
     );
     assert_eq!(log.unchanged_since(0, 2), (2, 3));
     assert_eq!(
@@ -74,14 +76,31 @@ fn a_gap_in_the_log_means_nothing_is_known() {
             new: 2..4
         })
     );
+    // 逐次列出时不合并，每处位置相对于前一次改动之后的文本。
+    assert_eq!(
+        log.bytes_each_since(0, 2),
+        Some(vec![
+            ByteEdit {
+                old: 2..2,
+                new: 2..3
+            },
+            ByteEdit {
+                old: 3..3,
+                new: 3..4
+            },
+        ])
+    );
     assert_eq!(log.unchanged_since(2, 2), (usize::MAX, usize::MAX));
     assert_eq!(log.bytes_since(2, 2), None);
+    assert_eq!(log.bytes_each_since(2, 2), Some(Vec::new()));
     // 版本 3 不在日志中（例如从磁盘重新读取）。
     assert_eq!(log.unchanged_since(0, 3), (0, 0));
     assert_eq!(log.bytes_since(0, 3), None);
+    assert_eq!(log.bytes_each_since(0, 3), None);
     // 有多处改动的版本没有字节范围。
     log.push(3, 0, 0);
     assert_eq!(log.unchanged_since(0, 3), (0, 0));
     assert_eq!(log.bytes_since(0, 3), None);
+    assert_eq!(log.bytes_each_since(0, 3), None);
     assert_eq!(log.bytes_since(3, 3), None);
 }

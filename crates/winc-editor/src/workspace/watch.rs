@@ -16,8 +16,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use notify::event::EventKind;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use crate::workspace::tree::HIDDEN;
-
 /// 一批变化最多记录的路径数（个）。
 ///
 /// 超过该数量时不再逐个记录，改为重新扫描整个目录（切换分支、`npm install` 等一次改动成千上万个
@@ -33,8 +31,8 @@ pub struct Changes {
     ///
     /// 为 `true` 时 `paths` 不完整（此后的路径不再记录），调用方应当整个重新扫描，不依赖 `paths`。
     pub rescan: bool,
-    /// 某个 `.git` 里的 `HEAD`、`index`、`packed-refs` 或 `refs/` 是否变了：提交、暂存、
-    /// 切换分支等操作，Git 模块据此刷新。
+    /// 某个 `.git` 本身，或其中的 `HEAD`、`index`、`packed-refs`、`refs/` 是否变了：提交、
+    /// 暂存、切换分支以及新建、删除仓库等操作，Git 模块据此刷新或重新查找仓库。
     ///
     /// 这些路径不在 `paths` 里。
     pub git: bool,
@@ -43,6 +41,11 @@ pub struct Changes {
     ///
     /// 这些路径不在 `paths` 里。
     pub svn: bool,
+    /// 某个 `.git` 本身是否变了（新建、删除仓库）；为 `true` 时 `git` 同样为 `true`。
+    ///
+    /// 只有这类变化和 `rescan` 会使打开的目录中的仓库增加或减少，其余的 `git` 变化只涉及已有
+    /// 仓库的状态。
+    pub repository: bool,
 }
 
 impl Changes {
@@ -58,6 +61,7 @@ struct Pending {
     rescan: bool,
     git: bool,
     svn: bool,
+    repository: bool,
     /// 是否超出了系统允许的监视数量且尚未告知用户。
     limit: bool,
     /// 在打开的目录之外另外监视的公共 Git 目录。
@@ -73,6 +77,7 @@ impl Pending {
         for path in paths {
             if git_state(&path) {
                 self.git = true;
+                self.repository |= path.file_name() == Some(std::ffi::OsStr::new(".git"));
             } else if svn_state(&path) {
                 self.svn = true;
             } else if (self.git_dir.as_ref()).is_some_and(|dir| path.starts_with(dir)) {
@@ -314,22 +319,29 @@ impl Watcher {
         let rescan = std::mem::take(&mut pending.rescan);
         let git = std::mem::take(&mut pending.git);
         let svn = std::mem::take(&mut pending.svn);
+        let repository = std::mem::take(&mut pending.repository);
         pending.woken = false;
         Changes {
             paths,
             rescan,
             git,
             svn,
+            repository,
         }
     }
 }
 
 /// `path` 是不是某个 `.git` 目录（打开的目录里可能有多个仓库）里记录仓库状态的文件：`HEAD`、
 /// `index`、`packed-refs`、`refs/` 下的文件，以及 `worktrees/<名字>/` 下各工作树自己的 `HEAD`、
-/// `index`。
+/// `index`；或者是 `.git` 本身。
 ///
+/// 新建仓库时 `.git` 中的文件可能在监视建立之前就已写好，因此 `.git` 本身的出现、消失也算。
 /// `index.lock` 这类临时文件不算，操作完成时正式的文件会再变一次。
 fn git_state(path: &Path) -> bool {
+    // `.git` 本身也是隐藏路径，在这里认出才不会被调用方的 `hidden` 丢弃。
+    if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return true;
+    }
     let Some(git_dir) = path.ancestors().find(|dir| dir.ends_with(".git")) else {
         return false;
     };
@@ -348,15 +360,12 @@ fn git_state(path: &Path) -> bool {
     }
 }
 
-/// `path` 是否位于文件树、⌘P 和全局搜索都忽略的目录中（如 `.git`，见 `HIDDEN`）。
+/// `path` 是否位于文件树、⌘P 和全局搜索都排除的条目中（如 `.git`，见
+/// [`winc_search::rules_for`]）。
 ///
 /// 版本库操作会在这些目录中一次改动大量文件，因此在收集阶段直接丢弃。
 fn hidden(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|relative| {
-        relative
-            .components()
-            .any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
-    })
+    path.starts_with(root) && winc_search::rules_for(path).1.excludes_any(root, path)
 }
 
 /// `path` 是不是某个 `.svn` 目录里的工作副本数据库：`wc.db` 和它旁边 SQLite 的临时文件。

@@ -5,6 +5,7 @@
 //! 恢复删除的文本。
 
 mod history;
+mod rebase;
 
 pub use history::*;
 
@@ -46,6 +47,9 @@ pub enum EditKind {
     Typing,
     /// 其他编辑，各自是独立的撤销单元。
     Other,
+    /// 整体换成了另一份文本：事务不记录修改的文字，撤销、重做时由调用方换回自己保存的文本（见
+    /// [`Restored::replaced`]）。总是独立的撤销单元。
+    Replaced,
 }
 
 /// 一次用户操作产生的全部修改，以及操作前后的选区。
@@ -89,6 +93,20 @@ impl Transaction {
             version: 0,
             bytes: 0,
         }
+    }
+
+    /// 整体替换（[`EditKind::Replaced`]）：选区从 `before` 变为 `after`，调用方为撤销保存的
+    /// 文本占用 `held` 字节，计入撤销栈的内存上限。
+    pub fn replaced(before: Selection, after: Selection, held: usize) -> Self {
+        Self {
+            bytes: held,
+            ..Self::new(Vec::new(), before, after, EditKind::Replaced)
+        }
+    }
+
+    /// 是整体替换（[`EditKind::Replaced`]）时返回版本号。
+    fn replaced_version(&self) -> Option<u64> {
+        (self.kind == EditKind::Replaced).then_some(self.version)
     }
 
     /// 按顺序应用全部修改。
@@ -321,6 +339,33 @@ pub fn newline(text: &impl Lines, selection: Selection, options: &EditOptions<'_
 
     let mut transaction = replace_selection(text, selection, &inserted, EditKind::Other);
     transaction.after = Selection::point(caret);
+    transaction
+}
+
+/// 返回在选区覆盖的行下方（`below` 为真）或上方开一个新行的事务，光标移到新行，不拆分当前行。
+///
+/// 下方的新行同回车（[`newline`]）一样沿用缩进、必要时多缩进一级；上方的新行沿用当前行的缩进。
+pub fn open_line(
+    text: &impl Lines,
+    selection: Selection,
+    below: bool,
+    options: &EditOptions<'_>,
+) -> Transaction {
+    let (first, last) = selected_lines(text, selection);
+    let mut transaction = if below {
+        newline(text, Selection::point(text.line_end(last)), options)
+    } else {
+        let start = text.line_start(first);
+        let indent: String = (text.line_content(first).slice().chars())
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let inserted = format!("{indent}{}", options.line_ending);
+        let mut transaction =
+            replace_selection(text, Selection::point(start), &inserted, EditKind::Other);
+        transaction.after = Selection::point(start + indent.chars().count());
+        transaction
+    };
+    transaction.before = selection;
     transaction
 }
 

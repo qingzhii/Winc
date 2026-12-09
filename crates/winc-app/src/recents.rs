@@ -6,15 +6,15 @@
 use std::path::{Path, PathBuf};
 
 /// 程序坞菜单最多列出的最近目录数（个）。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const DOCK_FOLDERS: usize = 7;
 /// 程序坞菜单最多列出的最近目录和文件的总数（个），与系统默认的最近项目数相同。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) const DOCK_TOTAL: usize = 10;
 
 /// 返回交给程序坞菜单的最近目录和文件，顺序同最近列表：`exists` 为真的目录最多
 /// [`DOCK_FOLDERS`] 个，其余名额给文件，合计最多 [`DOCK_TOTAL`] 个。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn dock_entries(
     folders: &[PathBuf],
     files: &[PathBuf],

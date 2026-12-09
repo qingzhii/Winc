@@ -6,8 +6,9 @@
 //! 光标按字素（grapheme）移动。接受位置的接口先把 `pos` 限制在文字长度以内，再退到最近的有效边界，
 //! 越界时不会 panic。
 
+use cpui_render::Rect;
 use unicode_segmentation::UnicodeSegmentation;
-use winc_render::Rect;
+use winc_core::movement::{WordClass, word_class};
 
 /// 撤销栈最多保留的步数（步）。
 ///
@@ -272,20 +273,9 @@ impl Default for TextField {
     }
 }
 
-/// 字素的类别；按词移动时，连续的同类字素算一个词。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
-    Word,
-    Space,
-    Punct,
-}
-
-fn class_of(grapheme: &str) -> Class {
-    match grapheme.chars().next() {
-        Some(c) if c.is_alphanumeric() || c == '_' => Class::Word,
-        Some(c) if c.is_whitespace() => Class::Space,
-        _ => Class::Punct,
-    }
+/// 返回字素按词移动时所属的类别（取首个字符的类别）；连续的同类字素算一个词。
+fn class_of(grapheme: &str) -> WordClass {
+    grapheme.chars().next().map_or(WordClass::Punct, word_class)
 }
 
 impl TextField {
@@ -716,7 +706,7 @@ impl TextField {
             (Unit::Word, true) => {
                 let mut rest = graphemes
                     .filter(|&(start, _)| start >= pos)
-                    .skip_while(|&(_, g)| class_of(g) == Class::Space)
+                    .skip_while(|&(_, g)| class_of(g) == WordClass::Space)
                     .peekable();
                 let Some(&(_, first)) = rest.peek() else {
                     return self.text.len();
@@ -731,7 +721,7 @@ impl TextField {
                 let mut rest = before
                     .iter()
                     .rev()
-                    .skip_while(|&&(_, g)| class_of(g) == Class::Space)
+                    .skip_while(|&&(_, g)| class_of(g) == WordClass::Space)
                     .peekable();
                 let Some(&&(_, first)) = rest.peek() else {
                     return 0;

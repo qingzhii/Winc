@@ -1,5 +1,5 @@
 //! `app_menu` 的测试：向一个公开的 `NSObject` 子类添加方法后只生效一次，并用类型编码调用
-//! 验证参数与返回值；文件、目录和网址交给回调时只保留文件路径；应用菜单的项改用显示名。
+//! 验证参数与返回值；文件、目录和网址交给回调时只保留文件路径；应用菜单的项按界面语言命名。
 
 use super::*;
 
@@ -126,10 +126,12 @@ fn opened_urls_reach_the_handler_as_targets() {
         let () = msg_send![object, application: null, openURLs: urls];
         let () = msg_send![object, release];
     }
-    let at = |path: &str, line, col| Target {
+    let at = |path: &str, line: Option<usize>, col: Option<usize>| Target {
         path: PathBuf::from(path),
-        line,
-        col,
+        pos: line.map(|line: usize| {
+            let col = col.map(|col: usize| col + 1);
+            winc_editor::goto::TargetPos::point(line as i64 + 1, col)
+        }),
     };
     assert_eq!(
         *OPENED.lock().unwrap(),
@@ -243,20 +245,33 @@ fn install_item_goes_right_below_settings() {
 }
 
 #[test]
-fn menu_items_take_the_display_name() {
-    // `winit` 按进程名写的项换成显示名。
+fn the_app_menu_is_titled_in_the_interface_language() {
+    // `winit` 按英文和进程名建的项按动作换成界面语言的标题，应用名用显示名。
     assert_eq!(
-        renamed_title("About winc", "winc", "Winc").as_deref(),
-        Some("About Winc")
+        app_menu_title("terminate:", "Winc").as_deref(),
+        Some("退出 Winc")
     );
     assert_eq!(
-        renamed_title("Quit winc", "winc", "Winc").as_deref(),
-        Some("Quit Winc")
+        app_menu_title("hideOtherApplications:", "Winc").as_deref(),
+        Some("隐藏其他")
     );
-    // 不以进程名结尾的项、只是以这几个字母结尾的词，以及显示名与进程名相同（不在应用包中运行）
-    // 时都不改。
-    assert_eq!(renamed_title("Hide Others", "winc", "Winc"), None);
-    assert_eq!(renamed_title("Services", "winc", "Winc"), None);
-    assert_eq!(renamed_title("Quit xwinc", "winc", "Winc"), None);
-    assert_eq!(renamed_title("Quit winc", "winc", "winc"), None);
+    // 其他项（如「设置…」）不改。
+    assert_eq!(app_menu_title("wincOpenSettings:", "Winc"), None);
+}
+
+#[test]
+fn character_palette_item_uses_the_system_action_and_stroke() {
+    let item = character_palette_item().unwrap();
+    // SAFETY: 菜单项由本测试创建并持有，读取的是公开属性，快捷键字符串在菜单项存续期间有效。
+    unsafe {
+        let action: Sel = msg_send![&*item, action];
+        let key: *mut AnyObject = msg_send![&*item, keyEquivalent];
+        let mask: usize = msg_send![&*item, keyEquivalentModifierMask];
+        assert_eq!(action, sel!(orderFrontCharacterPalette:));
+        assert_eq!(rust_string(key.as_ref().unwrap()).as_deref(), Some(" "));
+        assert_eq!(
+            mask,
+            super::super::dialogs::MOD_COMMAND | super::super::dialogs::MOD_CONTROL
+        );
+    }
 }

@@ -6,24 +6,30 @@ use crate::test_util::scratch;
 #[cfg(unix)]
 use crate::tools::format::tests::fake_tool;
 
+/// 验证 `PATH` 中相对路径的目录被忽略：其含义随当前目录而变，可能指向项目自带的同名程序。
+/// 查找与清单给出相同的结果。
 #[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
 #[test]
-fn programs_are_found_in_absolute_path_directories() {
-    let root = scratch("find-in-path");
-    let tool = fake_tool(&root.join("bin"), "prettier", "cat");
-    let path = std::env::join_paths([root.join("nope"), root.join("bin")]).unwrap();
-    assert_eq!(find_in_path("prettier", Some(&path)), Some(tool.clone()));
-    assert!(find_in_path("jq", Some(&path)).is_none());
-    assert!(find_in_path("prettier", None).is_none());
-    // 相对路径的目录不算：其含义随当前目录而变。
-    assert!(find_in_path("prettier", Some(OsStr::new("bin"))).is_none());
-
-    // `Shell::find` 在给定环境的 `PATH` 里找，不运行登录 shell。
-    let shell = Shell::with_vars(vec![("PATH".into(), path)]);
-    assert!(shell.is_ready());
-    assert_eq!(shell.find("prettier"), Some(tool));
-    assert_eq!(shell.find("jq"), None);
-    assert_eq!(Shell::with_vars(Vec::new()).find("prettier"), None);
+fn relative_path_directories_are_ignored() {
+    let root = scratch("relative-path");
+    let bin = root.join("bin");
+    let tool = fake_tool(&bin, "prettier", "cat");
+    // 从当前目录出发、指向同一目录的相对路径。
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    let relative = Path::new(&up).join(bin.strip_prefix("/").unwrap());
+    assert!(relative.join("prettier").is_file());
+    let cases = [
+        (std::env::join_paths([&relative]).unwrap(), None),
+        (std::env::join_paths([&relative, &bin]).unwrap(), Some(tool)),
+    ];
+    for (path, expected) in cases {
+        assert_eq!(find_in_path("prettier", Some(&path)), expected, "{path:?}");
+        let shell = Shell::with_vars(vec![("PATH".into(), path.clone())]);
+        assert_eq!(shell.peek("prettier"), Some(expected.clone()), "{path:?}");
+        assert_eq!(shell.find("prettier"), expected, "{path:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -55,58 +61,189 @@ fn windows_programs_are_looked_up_with_their_extensions() {
     }
 }
 
-#[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
+/// 验证语言服务器命令复用格式化工具的环境，且自定义命令优先。
+#[cfg(unix)]
 #[test]
-fn the_listing_answers_like_a_search_of_the_path() {
-    use std::os::unix::fs::PermissionsExt;
+fn lsp_commands_use_formatter_environment_and_override_arguments() {
+    let root = scratch("lsp-command");
+    let bin = root.join("bin");
+    let pyright = fake_tool(&bin, "pyright-langserver", "cat");
+    let preferred = fake_tool(&bin, "basedpyright-langserver", "cat");
+    let custom = fake_tool(&root.join("custom tools"), "server", "cat");
+    let shell = Shell::with_vars(vec![
+        ("PATH".into(), std::env::join_paths([bin]).unwrap()),
+        ("WINC_LSP_TEST".into(), "value".into()),
+    ]);
+    let command = shell.lsp_command("python", &root, None).unwrap();
+    assert_eq!(command.get_program(), preferred);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--stdio"]);
+    std::fs::remove_file(preferred).unwrap();
+    assert_eq!(
+        shell
+            .lsp_command("python", &root, None)
+            .unwrap()
+            .get_program(),
+        pyright
+    );
 
-    let root = scratch("path-listing");
-    let (first, second) = (root.join("first"), root.join("second"));
-    let tool = fake_tool(&second, "prettier", "cat");
-    // 排在前面的目录里有同名但不可执行的文件：跳过，使用后面目录里的。
-    std::fs::create_dir_all(&first).unwrap();
-    std::fs::write(first.join("prettier"), "").unwrap();
-    // 不存在的目录、重复的目录、相对路径的目录都不影响结果。
-    let dirs = [
-        &root.join("nope"),
-        &first,
-        &second,
-        &first,
-        Path::new("bin"),
-    ];
-    let path = std::env::join_paths(dirs).unwrap();
-    let shell = Shell::with_vars(vec![("PATH".into(), path)]);
-    for name in ["prettier", "jq", "Prettier"] {
-        assert_eq!(shell.peek(name), Some(shell.find(name)), "{name}");
+    let configured = format!(r#""{}" "--flag value""#, custom.display());
+    let command = shell
+        .lsp_command("python", &root, Some(&configured))
+        .unwrap();
+    assert_eq!(command.get_program(), custom);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["--flag value"]);
+    assert!(
+        command
+            .get_envs()
+            .any(|(name, value)| name == "WINC_LSP_TEST" && value == Some(OsStr::new("value")))
+    );
+    // 相对路径不按项目根目录解析：否则会运行各个项目自带的同名程序。
+    assert_eq!(
+        shell
+            .lsp_command("python", &root, Some(r#""custom tools/server""#))
+            .unwrap_err()
+            .to_string(),
+        winc_i18n::t!("lsp-command-relative")
+    );
+    // 拆分命令的错误说明前写明出错的是语言服务器命令。
+    let invalid = shell.lsp_command("python", &root, Some("'")).unwrap_err();
+    assert_eq!(invalid.kind(), ErrorKind::InvalidInput);
+    let error = crate::tools::format::command::split("'", None).unwrap_err();
+    assert_eq!(
+        invalid.to_string(),
+        winc_i18n::t!("lsp-command-invalid", error = error.as_str())
+    );
+    let missing = shell
+        .lsp_command("python", &root, Some("/winc-missing/server"))
+        .unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+    assert_eq!(
+        missing.to_string(),
+        winc_i18n::t!("lsp-command-not-found", command = "/winc-missing/server")
+    );
+    // 错误说明直接显示在界面上，按界面语言写出。
+    assert_eq!(
+        shell
+            .lsp_command("lua", &root, None)
+            .unwrap_err()
+            .to_string(),
+        winc_i18n::t!("lsp-missing")
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 验证设置页的检查与启动时选中同一个服务器：版本参数以 0 退出时记下版本，以非零状态退出时
+/// 记下错误输出的第一行，自定义命令只检查程序是否存在。
+#[cfg(unix)]
+#[test]
+fn lsp_checks_run_the_version_query_of_the_chosen_server() {
+    let root = scratch("lsp-check");
+    let bin = root.join("bin");
+    let tools = std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
+    let shell = Shell::with_vars(vec![("PATH".into(), tools)]);
+    // 模拟未安装组件的 rustup 代理：程序存在，查询版本时报错退出。
+    let proxy = "echo; echo \"error: Unknown binary 'rust-analyzer'\" >&2; exit 1";
+    let analyzer = fake_tool(&bin, "rust-analyzer", proxy);
+    let check = shell.check_lsp("rust", None);
+    assert_eq!(check.program, Ok(analyzer.clone()));
+    assert_eq!(
+        check.server.map(|server| server.name),
+        Some("rust-analyzer")
+    );
+    assert_eq!(
+        check.version,
+        VersionCheck::Failed("error: Unknown binary 'rust-analyzer'".into())
+    );
+    let command = shell.lsp_command("rust", &root, None).unwrap();
+    assert_eq!(command.get_program(), analyzer);
+
+    fake_tool(
+        &bin,
+        "gopls",
+        "[ \"$1\" = version ] && echo 'golang.org/x/tools/gopls v0.16.2'",
+    );
+    let check = shell.check_lsp("go", None);
+    let version = Some("golang.org/x/tools/gopls v0.16.2".to_owned());
+    assert_eq!(check.version, VersionCheck::Passed(version.clone()));
+    // 选用内置服务器写入的命令同样查询版本；其他命令不知道安全的参数，只检查程序是否存在。
+    assert_eq!(
+        shell.check_lsp("go", Some("gopls")).version,
+        VersionCheck::Passed(version)
+    );
+    let custom = shell.check_lsp("go", Some("gopls -remote=auto"));
+    assert_eq!(
+        (custom.server, custom.version),
+        (None, VersionCheck::Skipped)
+    );
+
+    // 没有版本参数的服务器只检查是否存在；找不到程序时写明原因。
+    fake_tool(&bin, "pyright-langserver", "exit 1");
+    let check = shell.check_lsp("python", None);
+    assert_eq!(
+        check.server.map(|server| server.name),
+        Some("pyright-langserver")
+    );
+    assert_eq!(check.version, VersionCheck::Skipped);
+    let missing = shell.check_lsp("lua", None);
+    assert_eq!(
+        missing.program,
+        Err(winc_i18n::t!("lsp-missing").to_owned())
+    );
+    let relative = shell.check_lsp("lua", Some("tools/server"));
+    assert_eq!(
+        relative.program,
+        Err(winc_i18n::t!("lsp-command-relative").to_owned())
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 验证设置页提交命令前的检查只看写法：相对路径、空命令和无法拆分的命令被拒绝。
+#[test]
+fn lsp_command_validation_only_reads_the_text() {
+    // Windows 上没有盘符的路径不是绝对路径。
+    let absolute = if cfg!(windows) {
+        "C:/opt/server"
+    } else {
+        "/opt/server"
+    };
+    assert_eq!(validate_lsp_command(&format!("{absolute} --stdio")), Ok(()));
+    assert_eq!(validate_lsp_command("winc-missing-server"), Ok(()));
+    assert_eq!(
+        validate_lsp_command("tools/server"),
+        Err(winc_i18n::t!("lsp-command-relative").to_owned())
+    );
+    assert_eq!(
+        validate_lsp_command("\"\""),
+        Err(winc_i18n::t!("lsp-command-empty").to_owned())
+    );
+    assert!(validate_lsp_command("'").is_err());
+}
+
+/// 验证 Windows 上带盘符前缀的命令名按路径处理：`C:server` 相对于该盘的当前目录，不在 `PATH`
+/// 中查找。
+#[test]
+fn drive_relative_names_are_paths_on_windows() {
+    for name in [
+        "C:server",
+        r"C:\tools\server.exe",
+        r"tools\server",
+        "tools/server",
+    ] {
+        assert!(names_a_path(name, true), "{name}");
     }
-    assert_eq!(shell.peek("prettier"), Some(Some(tool.clone())));
+    for name in ["server", "C:server", r"tools\server"] {
+        assert!(!names_a_path(name, false), "{name}");
+    }
+    assert!(names_a_path("tools/server", false));
+}
 
-    // 列出之后才安装的程序：重新列出后才能找到，清单没有变化时 `list` 返回假。
-    let ruff = fake_tool(&first, "ruff", "cat");
-    assert_eq!(shell.peek("ruff"), Some(None));
-    assert!(shell.list());
-    assert!(!shell.list());
-    assert_eq!(shell.peek("ruff"), Some(Some(ruff)));
-    // 在后台找到清单里没有的程序时，清单随之更新。
-    let black = fake_tool(&second, "black", "cat");
-    assert_eq!(shell.find("black"), Some(black.clone()));
-    assert_eq!(shell.peek("black"), Some(Some(black)));
-
-    // 卸载的程序不必重新列出：命中清单后仍检查文件本身。
-    std::fs::remove_file(&tool).unwrap();
-    assert_eq!(shell.peek("prettier"), Some(None));
-
-    // 无法列出的目录（没有读取权限）：直接检查其中的文件。
-    let sealed = root.join("sealed");
-    let jq = fake_tool(&sealed, "jq", "cat");
-    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o111)).unwrap();
-    let shell = Shell::with_vars(vec![("PATH".into(), sealed.clone().into())]);
-    let listable = std::fs::read_dir(&sealed).is_ok(); // 以 root 运行时仍能列出
-    assert_eq!(shell.peek("jq"), Some(Some(jq)));
-    assert_eq!(shell.peek("black"), Some(None));
-    std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(listable || shell.list());
-
-    // 尚未取到环境时不知道，也不等待。
-    assert_eq!(Shell::default().peek("prettier"), None);
+/// 验证 Windows 上带盘符的相对命令不被接受。
+#[cfg(windows)]
+#[test]
+fn drive_relative_lsp_commands_are_rejected() {
+    let root = std::env::temp_dir();
+    let error = Shell::with_vars(Vec::new())
+        .lsp_command("python", &root, Some("C:server"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), winc_i18n::t!("lsp-command-relative"));
 }

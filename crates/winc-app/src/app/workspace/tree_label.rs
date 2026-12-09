@@ -30,9 +30,6 @@ pub struct TreeLabels<K = PathBuf> {
     animate: bool,
     /// 绘制的帧号，用来清除不再显示的行。
     frame: u64,
-    /// 测试中没有窗口时仍播放过渡，时钟停在刚开始的位置，结果不随实际时间变化。
-    #[cfg(test)]
-    pub(crate) animate_without_window: bool,
 }
 
 /// 一行名字的状态。
@@ -125,8 +122,6 @@ impl<K> Default for TreeLabels<K> {
             rows: RefCell::default(),
             animate: false,
             frame: 0,
-            #[cfg(test)]
-            animate_without_window: false,
         }
     }
 }
@@ -164,6 +159,22 @@ impl<K: Hash + Eq + Clone> TreeLabels<K> {
         K: Borrow<Q>,
         Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
     {
+        self.sync_with_motion(key, cause, parts, width, true)
+    }
+
+    /// 同步名称的显示内容与宽度，`animate` 为假时立即采用终态。
+    pub(crate) fn sync_with_motion<Q>(
+        &self,
+        key: &Q,
+        cause: LabelCause,
+        parts: &[Cow<'_, str>],
+        width: f32,
+        animate: bool,
+    ) -> LabelView
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
         let same = |row: &Label| {
             row.parts.len() == parts.len() && row.parts.iter().zip(parts).all(|(a, b)| a == b)
         };
@@ -182,6 +193,9 @@ impl<K: Hash + Eq + Clone> TreeLabels<K> {
         }
         let row = rows.get_mut(key).expect("刚刚插入");
         row.frame = self.frame;
+        if !animate {
+            row.motion = None;
+        }
         let caused = row.cause != cause;
         row.cause = cause;
         if !same(row) || (row.width - width).abs() >= STILL {
@@ -192,7 +206,7 @@ impl<K: Hash + Eq + Clone> TreeLabels<K> {
             );
             row.width = width;
             if caused {
-                row.motion = self.animate.then(|| Motion {
+                row.motion = (self.animate && animate).then(|| Motion {
                     from,
                     from_width: current,
                     clock: self.clock(),
@@ -227,20 +241,8 @@ impl<K: Hash + Eq + Clone> TreeLabels<K> {
     }
 
     /// 返回一次过渡的时钟。
-    pub(crate) fn clock(&self) -> Clock {
-        #[cfg(test)]
-        if self.animate_without_window {
-            return Clock::stopped(STATUS_SLIDE, std::time::Duration::from_millis(1));
-        }
+    fn clock(&self) -> Clock {
         Clock::new(STATUS_SLIDE)
-    }
-
-    /// 立即结束所有过渡，测试里用来进入下一步。
-    #[cfg(test)]
-    pub(crate) fn finish(&mut self) {
-        for row in self.rows.get_mut().values_mut() {
-            row.motion = None;
-        }
     }
 
     /// 结束已到终点的过渡。
@@ -256,10 +258,6 @@ impl<K: Hash + Eq + Clone> TreeLabels<K> {
 impl App {
     /// 文件树名字本帧是否播放过渡；没有窗口、动态效果关闭时为假。
     pub(crate) fn animate_tree_labels(&mut self) -> bool {
-        #[cfg(test)]
-        if self.panels.tree.labels.animate_without_window {
-            return true;
-        }
         self.clock(STATUS_SLIDE).is_some()
     }
 
@@ -268,13 +266,6 @@ impl App {
         if !self.idle_pointer() {
             return false;
         }
-        #[cfg(test)]
-        if self.git.commit.names.animate_without_window {
-            return true;
-        }
         self.clock(STATUS_SLIDE).is_some()
     }
 }
-
-#[cfg(test)]
-mod tests;

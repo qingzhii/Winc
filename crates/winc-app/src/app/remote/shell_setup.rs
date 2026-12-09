@@ -45,7 +45,16 @@ impl Setup {
     }
 
     /// 同时写集成脚本、列出 shell，各一次往返；应在后台线程调用。
+    ///
+    /// 登录 shell 是 cmd 或 PowerShell 的 Windows 主机上没有 `sh`，也没有为它们准备的集成脚本：
+    /// 只由服务进程列出 shell，终端不带集成，与本机 Windows 上的终端相同。
     pub(super) fn run(self) {
+        use winc_backend::remote::{Host, Shell};
+
+        if let Some(Host::Windows(Shell::Cmd | Shell::PowerShell)) = remote::host(&self.target) {
+            detect_windows_shells(&self.target);
+            return;
+        }
         std::thread::scope(|scope| {
             scope.spawn(|| install_shell_scripts(&self.target));
             detect_shells(&self.target);
@@ -111,6 +120,38 @@ fn detect_shells(target: &Target) {
     let output = remote::exec(&home, &exec, &|| std::time::Instant::now() >= deadline);
     let found = output.ok().map_or_else(Vec::new, |output| {
         crate::app::terminal::shells::remote_shells(&String::from_utf8_lossy(&output.stdout))
+    });
+    let mut known = SHELLS.lock().unwrap_or_else(PoisonError::into_inner);
+    known.retain(|(host, _)| host != target);
+    known.push((target.clone(), found));
+}
+
+/// 列出 Windows 主机 `target` 上的 shell 并记下来：先取得服务进程的环境变量，再请它判断
+/// 可能的程序是否存在，两次往返。
+fn detect_windows_shells(target: &Target) {
+    use std::collections::{HashMap, HashSet};
+
+    let home = winc_backend::virtual_path(target, b"/");
+    let deadline = std::time::Instant::now() + SHELLS_TIMEOUT;
+    let stop = || std::time::Instant::now() >= deadline;
+    let ask = |exec: &Exec| {
+        let output = remote::exec(&home, exec, &stop).ok()?;
+        (output.code == Some(0)).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let found = ask(&Exec::this_server().arg("env")).map_or_else(Vec::new, |env| {
+        // Windows 的环境变量名不区分大小写。
+        let env: HashMap<String, String> = (env.lines())
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.to_ascii_uppercase(), value.to_owned()))
+            .collect();
+        let var = |key: &str| env.get(&key.to_ascii_uppercase()).cloned();
+        let candidates = crate::app::terminal::shells::remote_windows_candidates(var);
+        let exists = Exec::this_server().arg("exists");
+        let exists = candidates.iter().fold(exists, |exec, path| exec.arg(path));
+        let existing: HashSet<String> = ask(&exists)
+            .map(|out| out.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        crate::app::terminal::shells::remote_windows_shells(var, |path| existing.contains(path))
     });
     let mut known = SHELLS.lock().unwrap_or_else(PoisonError::into_inner);
     known.retain(|(host, _)| host != target);

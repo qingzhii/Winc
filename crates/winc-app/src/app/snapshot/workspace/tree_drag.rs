@@ -1,11 +1,7 @@
 //! 文件树拖放的测试：拖动阈值、拖入目录移动文件、放回原处、悬停展开与边缘滚动，
 //! 拖出窗口，以及从窗口外拖入文件。
 
-use std::time::{Duration, Instant};
-
 use super::*;
-use crate::app::workspace::file_drop::PaneDrop;
-use winc_editor::panes::Axis;
 
 /// 创建拖放测试用的目录并返回其路径。
 ///
@@ -180,9 +176,8 @@ fn a_folder_cannot_go_into_itself_and_escape_cancels() {
         "top\n"
     );
     assert!(
-        app.notice
-            .text
-            .as_deref()
+        app.notices
+            .text()
             .unwrap()
             .starts_with("无法移动「main.rs」")
     );
@@ -208,6 +203,14 @@ fn dragging_out_of_the_window_hands_local_files_to_the_system() {
     app.on_mouse_up(MouseButton::Left);
     assert!(from.is_file());
 
+    // 拖着切到其他程序（Alt+Tab）：窗口失去焦点时同样交给系统的拖放，在那个程序里仍能放下。
+    app.panels.tree.dragged_out.clear();
+    drag_row(&mut app, notes, lib);
+    app.focus_changed(false);
+    assert_eq!(app.panels.tree.dragged_out, std::slice::from_ref(&from));
+    assert!(app.tree_dragging().is_none());
+    app.on_mouse_up(MouseButton::Left);
+
     // 远程的项不交给系统，仍在窗口内拖动。
     app.panels.tree.dragged_out.clear();
     drag_row(&mut app, notes, lib);
@@ -219,43 +222,6 @@ fn dragging_out_of_the_window_hands_local_files_to_the_system() {
     assert!(app.tree_dragging().is_some());
     app.cancel_tree_drag();
 
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn resting_on_a_closed_folder_opens_it_and_the_edges_scroll() {
-    let dir = drag_folder("drag-rest");
-    for i in 0..40 {
-        std::fs::write(dir.join(format!("zz_{i:02}.txt")), "").unwrap();
-    }
-    let mut app = app_with(&dir, false);
-    app.editor.workspace.as_mut().unwrap().set_compact(false);
-    paint(&mut app);
-
-    // 停在收起的 `lib` 上，停留足够久后自动展开，可以继续放入 `deep`。
-    let notes = row_of(&app, "notes.md");
-    let lib = row_of(&app, "lib");
-    drag_row(&mut app, notes, lib);
-    let start = Instant::now();
-    assert!(app.tree_drag_tick(start).is_some_and(|wake| wake > start));
-    assert!(!app.editor.workspace.as_ref().unwrap().rows()[lib].expanded);
-    app.tree_drag_tick(start + Duration::from_secs(1));
-    assert!(app.editor.workspace.as_ref().unwrap().rows()[lib].expanded);
-    assert_eq!(path_of(&app, lib + 1).file_name().unwrap(), "deep");
-
-    // 鼠标贴着文件树下边缘：文件树自动向下滚动，放置目标随之重新计算。
-    let tree = app.layout.tree;
-    app.on_mouse_move(60.0, tree.bottom() - 2.0);
-    assert_eq!(app.panels.tree.scroll, 0.0);
-    let wake = app.tree_drag_tick(Instant::now());
-    assert!(app.panels.tree.scroll > 0.0 && wake.is_some());
-    // 离开边缘后停止滚动，也不再需要唤醒事件循环。
-    app.on_mouse_move(60.0, tree.y + tree.h / 2.0);
-    let scroll = app.panels.tree.scroll;
-    assert_eq!(app.tree_drag_tick(Instant::now()), None);
-    assert_eq!(app.panels.tree.scroll, scroll);
-
-    app.on_mouse_up(MouseButton::Left);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -305,52 +271,4 @@ fn files_dropped_on_the_tree_are_copied_and_elsewhere_opened() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&outside).unwrap();
-}
-
-#[test]
-fn files_dragged_over_the_window_mark_where_they_will_land() {
-    let dir = drag_folder("drop-hover");
-    let mut app = app_with(&dir, false);
-    paint(&mut app);
-    assert_eq!(
-        app.file_hover_tick(Instant::now()),
-        None,
-        "没有在拖时不用醒"
-    );
-
-    // 拖进来时在目录行上：标出这个目录，之后每帧查一次鼠标的位置。
-    let lib = row_of(&app, "lib");
-    let (x, y) = tree_row_center(&app, lib);
-    app.on_mouse_move(x, y);
-    app.hover_file();
-    assert_eq!(app.file_hover(), Some(&DropZone::Tree(path_of(&app, lib))));
-    shoot(&mut app, "drop-hover-tree");
-
-    // 拖到编辑区中部：松手是打开，整个编辑区连同标签栏铺底色。
-    let editor = app.layout.editor;
-    let pane = app.editor.panes.focused;
-    app.on_mouse_move(editor.x + editor.w / 2.0, editor.y + editor.h / 2.0);
-    assert!(app.file_hover_tick(Instant::now()).is_some());
-    let open = |edge| Some(DropZone::Open(Some(PaneDrop { pane, edge })));
-    assert_eq!(app.file_hover().cloned(), open(None));
-    shoot(&mut app, "drop-hover-editor");
-
-    // 离左边四分之一宽处仍在窗格中打开：只有贴着边缘的窄条拆分。
-    app.on_mouse_move(editor.x + editor.w / 4.0, editor.y + editor.h / 2.0);
-    app.file_hover_tick(Instant::now());
-    assert_eq!(app.file_hover().cloned(), open(None));
-
-    // 贴近编辑区的右边：松手是在右边拆出的窗格里打开，底色铺在右半边。
-    app.on_mouse_move(editor.right() - 20.0, editor.y + editor.h / 2.0);
-    app.file_hover_tick(Instant::now());
-    assert_eq!(app.file_hover().cloned(), open(Some((Axis::Row, false))));
-
-    // 拖出窗口，或者松了手：不再标出。
-    app.end_file_hover();
-    assert_eq!(app.file_hover(), None);
-    assert_eq!(app.file_hover_tick(Instant::now()), None);
-    app.hover_file();
-    app.drop_file(&dir.join("notes.md"));
-    assert_eq!(app.file_hover(), None);
-    std::fs::remove_dir_all(&dir).unwrap();
 }

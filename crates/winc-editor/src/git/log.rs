@@ -40,6 +40,9 @@ pub struct LogView {
     pub error: Option<String>,
     /// 选中的提交（`commits` 的下标）。
     pub selected: Option<usize>,
+    /// 按住 `Shift` 选中一段提交时，这一段的另一端（`commits` 的下标）；与 `selected` 之间的
+    /// 提交（含两端）都选中。只选中一个提交时为 `None`。
+    pub anchor: Option<usize>,
     /// 选中的提交的详情；取回来之前只有提交号。
     pub details: Option<Details>,
     /// 换选中项之前已经取齐的详情。
@@ -124,6 +127,19 @@ pub enum Arrival {
     Dropped,
 }
 
+/// 分支比较的两方：看的是一方自与另一方分叉以来的改动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSides {
+    /// 当前分支的名称。
+    pub current: String,
+    /// 另一方（分支或标签）的完整引用名。
+    pub other: String,
+    /// 另一方显示的名称。
+    pub label: String,
+    /// 为真时看的是另一方的改动，否则是当前分支的。
+    pub reversed: bool,
+}
+
 /// 比较两个版本：从 `from`（旧的）到 `to`（新的）改了哪些文件。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compare {
@@ -135,6 +151,8 @@ pub struct Compare {
     pub from_name: Option<String>,
     /// `to` 由输入的分支名或标签名解析而来时的那个名称，显示时代替提交号。
     pub to_name: Option<String>,
+    /// 分支比较的两方：`from` 是两者的分叉点，`to` 是改动所属一方的提交。
+    pub branches: Option<BranchSides>,
     /// 改了的文件；取回来之前为 `None`。
     pub files: Option<Vec<CommitFile>>,
     /// 取文件列表失败的原因。
@@ -264,6 +282,8 @@ impl LogView {
         self.stale = !self.commits.is_empty();
         self.complete = false;
         self.error = None;
+        // 重取后各提交的下标会变，选中的一段只按选中的提交重新选上。
+        self.anchor = None;
         if self.selected.is_none() {
             self.details = None;
         }
@@ -306,6 +326,7 @@ impl LogView {
         self.head = None;
         self.lanes = Graph::default();
         self.selected = None;
+        self.anchor = None;
     }
 
     /// 下一批从第几个提交继续取；重取时从头。
@@ -375,6 +396,12 @@ impl LogView {
             }
         }
         Some(reached[rows.len() - 1])
+    }
+
+    /// 选中的一段提交的首尾两行（`commits` 的下标，上面的在前）；只选中一个提交时为 `None`。
+    pub fn selected_range(&self) -> Option<(usize, usize)> {
+        let (anchor, selected) = (self.anchor?, self.selected?);
+        (anchor != selected).then(|| (anchor.min(selected), anchor.max(selected)))
     }
 
     /// 选中的提交号。

@@ -63,7 +63,7 @@ impl App {
             return Vec::new();
         };
         let card = self.terminal_whole_card();
-        let column = self.terminal_right();
+        let column = self.terminal_group_right();
         let cards = pane_cards(card, &tab.pane_shares(), column);
         let header = header_height(card);
         (cards.windows(2))
@@ -75,12 +75,12 @@ impl App {
     }
 
     /// 当前标签中 `(x, y)` 所在的分隔线：第几条（第 `n` 个与第 `n + 1` 个终端之间）。可拖动的范围
-    /// 是分隔线两侧各放宽 [`GRIP`]；被浮层遮住时为 `None`。
+    /// 是分隔线两侧各放宽 [`GRIP`]；被浮层遮住或该处未显示当前终端时为 `None`。
     pub(in crate::app) fn terminal_split_at(&self, x: f32, y: f32) -> Option<usize> {
-        if self.overlay_covers(x, y) {
+        if !self.terminal_shown_at(x, y) {
             return None;
         }
-        let column = self.terminal_right();
+        let column = self.terminal_group_right();
         self.terminal_pane_dividers().iter().position(|line| {
             let grip = match column {
                 false => Rect::new(line.x - GRIP, line.y, line.w + 2.0 * GRIP, line.h),
@@ -108,7 +108,7 @@ impl App {
         if index + 1 >= shares.len() {
             return;
         }
-        let (card, column) = (self.terminal_whole_card(), self.terminal_right());
+        let (card, column) = (self.terminal_whole_card(), self.terminal_group_right());
         let cards = pane_cards(card, &shares, column);
         let (start, end, at) = match column {
             false => (cards[index].x, cards[index + 1].right(), x),
@@ -157,14 +157,15 @@ impl App {
         self.request_redraw();
     }
 
-    /// 当前标签中 `(x, y)` 所在的、不在前台的终端的位置；被浮层遮住时为 `None`。
+    /// 当前标签中 `(x, y)` 所在的、不在前台的终端的位置；被浮层遮住或该处未显示当前终端时为
+    /// `None`。
     pub(in crate::app) fn terminal_pane_at(&self, x: f32, y: f32) -> Option<usize> {
-        if self.overlay_covers(x, y) {
+        if !self.terminal_shown_at(x, y) {
             return None;
         }
         let tab = self.terminal.tab().filter(|t| t.pane_count() > 1)?;
         let card = self.terminal_whole_card();
-        let cards = pane_cards(card, &tab.pane_shares(), self.terminal_right());
+        let cards = pane_cards(card, &tab.pane_shares(), self.terminal_group_right());
         let inside = |c: &Rect| {
             let header = header_height(*c);
             let body = Rect::new(c.x, c.y + header, c.w, c.h - header);

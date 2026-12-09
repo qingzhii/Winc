@@ -449,9 +449,9 @@ pub fn out_dir(cache: &Path, root: &Path) -> PathBuf {
     cache.join("latex").join(format!("{stem}-{hash:016x}"))
 }
 
-/// 编译没有任何输出多久后停下。
+/// 编译没有任何输出多久后停下。测试中取 1 秒，要明显长于机器繁忙时启动脚本的时间
+/// 和测试脚本两次输出的间隔。
 const STALL: std::time::Duration = if cfg!(test) {
-    // 测试里等不了五分钟。
     std::time::Duration::from_secs(1)
 } else {
     std::time::Duration::from_secs(300)
@@ -582,11 +582,13 @@ pub fn compile(
         std::thread::spawn(move || {
             let step = std::time::Duration::from_millis(200);
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wake.recv_timeout(step) {
-                let quiet = heard.lock().is_ok_and(|at| at.elapsed() > STALL);
-                if quiet {
-                    stalled.store(true, Ordering::Relaxed);
+                // 先看调用方是否取消：看守线程醒得晚时，取消不会被当作没有输出。
+                if outer.is_cancelled() {
+                    inner.cancel();
+                    return;
                 }
-                if quiet || outer.is_cancelled() {
+                if heard.lock().is_ok_and(|at| at.elapsed() > STALL) {
+                    stalled.store(true, Ordering::Relaxed);
                     inner.cancel();
                     return;
                 }
@@ -598,7 +600,10 @@ pub fn compile(
     let _ = watchdog.join();
     let output = match run {
         Ok(output) => output,
-        Err(RunError::Cancelled) if !stalled.load(Ordering::Relaxed) => return None,
+        // 调用方已取消时不报告结果，即使同时超过了没有输出的上限。
+        Err(RunError::Cancelled) if cancel.is_cancelled() || !stalled.load(Ordering::Relaxed) => {
+            return None;
+        }
         Err(RunError::Cancelled) => {
             let minutes = STALL.as_secs() / 60;
             return Some(Compiled {

@@ -29,15 +29,77 @@ fn graphemes_on_long_line() {
 #[test]
 fn words() {
     let text = Rope::from_str("let foo_bar = baz(1);");
-    assert_eq!(next_word(&text, 0), 4);
-    assert_eq!(next_word(&text, 4), 12);
-    assert_eq!(next_word(&text, 12), 14);
+    assert_eq!(next_word(&text, 0), 3);
+    assert_eq!(next_word(&text, 3), 11);
+    assert_eq!(next_word(&text, 11), 13);
+    assert_eq!(next_word(&text, 17), 18);
+    assert_eq!(next_word(&text, 19), 21);
     assert_eq!(prev_word(&text, 12), 4);
     assert_eq!(prev_word(&text, 4), 0);
     assert_eq!(prev_word(&text, 17), 14);
     assert_eq!(word_at(&text, 6), (4, 11));
     assert_eq!(word_at(&text, 11), (4, 11));
     assert_eq!(word_at(&text, 21), (19, 21));
+}
+
+#[test]
+fn next_word_stops_at_word_end_before_trailing_spaces() {
+    // 词后只有空白时停在词尾，再次移动停在行末，之后到下一行行首。
+    let text = Rope::from_str("第294期    \nx");
+    assert_eq!(next_word(&text, 0), 1);
+    assert_eq!(next_word(&text, 1), 4);
+    assert_eq!(next_word(&text, 4), 5);
+    assert_eq!(next_word(&text, 5), 9);
+    assert_eq!(next_word(&text, 9), 10);
+    assert_eq!(prev_word(&text, 9), 4);
+}
+
+#[test]
+fn words_split_cjk_latin_and_full_width_punctuation() {
+    // 位置：使 0、V 2、编 8、， 10、问 11、空格 13、a 14、。 17，行长 18。
+    let text = Rope::from_str("使用VSCode编辑，问题 abc。");
+    let mut stops = vec![0];
+    while let Some(&last) = stops.last().filter(|&&p| p < 18) {
+        stops.push(next_word(&text, last));
+    }
+    assert_eq!(stops, [0, 2, 8, 10, 11, 13, 17, 18]);
+
+    let mut stops = vec![18];
+    while let Some(&last) = stops.last().filter(|&&p| p > 0) {
+        stops.push(prev_word(&text, last));
+    }
+    assert_eq!(stops, [18, 17, 14, 11, 10, 8, 2, 0]);
+
+    assert_eq!(word_at(&text, 3), (2, 8));
+    assert_eq!(word_at(&text, 9), (8, 10));
+    // 光标紧跟在词之后、右侧是全角标点或空白时选中左侧的词。
+    assert_eq!(word_at(&text, 10), (8, 10));
+    assert_eq!(word_at(&text, 13), (11, 13));
+}
+
+#[test]
+fn word_classes_of_scripts_and_punctuation() {
+    let classes = |s: &str| s.chars().map(word_class).collect::<Vec<_>>();
+    use WordClass::*;
+    assert_eq!(
+        classes("a1_ä字々〇かカーｶ한 ，。「」！？、：；（）…·"),
+        [
+            Word, Word, Word, Word, Han, Han, Han, Hiragana, Katakana, Katakana, Katakana, Hangul,
+            Space, Punct, Punct, Punct, Punct, Punct, Punct, Punct, Punct, Punct, Punct, Punct,
+            Punct, Punct,
+        ]
+    );
+
+    // 日文按文字类别分段：日本語｜を｜勉強｜します；韩文与拉丁字母分开。
+    let text = Rope::from_str("日本語を勉強します");
+    assert_eq!(next_word(&text, 0), 3);
+    assert_eq!(next_word(&text, 3), 4);
+    assert_eq!(next_word(&text, 4), 6);
+    assert_eq!(next_word(&text, 6), 9);
+    let text = Rope::from_str("한국어API를");
+    assert_eq!(next_word(&text, 0), 3);
+    assert_eq!(next_word(&text, 3), 6);
+    assert_eq!(prev_word(&text, 7), 6);
 }
 
 #[test]

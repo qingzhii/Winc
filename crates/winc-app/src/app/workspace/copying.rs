@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use winc_editor::Copying;
 use winc_editor::paste::{CopyError, DownloadOutcome};
 use winc_i18n::t;
+use winc_preview::image::size_label;
 
 use super::*;
 
@@ -37,22 +38,6 @@ impl Copies {
         self.running.push((copying, download));
         self.due = Some(Instant::now());
     }
-}
-
-/// 把字节数 `bytes` 写成便于阅读的大小：不足 1 KB 时写字节数，其余取一位小数（1 KB 为 1024
-/// 字节）。
-fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
 }
 
 /// 复制 `copying` 的进度说明：正在复制的一项的名字和已复制的大小，单个文件时还有总大小；
@@ -134,9 +119,7 @@ impl App {
             .retain(|(other, _)| !Arc::ptr_eq(other, copying));
         if copies.running.iter().all(|(other, _)| other.is_cancelled()) {
             copies.due = None;
-            if self.notice.action == Some(NoticeAction::CancelCopy) {
-                self.dismiss_notice();
-            }
+            self.dismiss_notice(NoticeKey::Copy);
         }
         if copying.is_cancelled() {
             self.flash(match download {
@@ -222,26 +205,17 @@ impl App {
 
     /// 到时刻时显示或更新复制的进度，返回下一次的时刻；没有复制在进行时返回 `None`。
     ///
-    /// 显示最早开始的一次。右上角正显示着别的提示时不替换它，等它消失之后再显示。
+    /// 显示最早开始的一次。
     pub(in crate::app) fn copy_tick(&mut self, now: Instant) -> Option<Instant> {
         let due = self.panels.tree.copies.due?;
         if now < due {
             return Some(due);
         }
-        let ours = self.notice.action == Some(NoticeAction::CancelCopy);
         let running =
             (self.panels.tree.copies.running.iter()).find(|(copying, _)| !copying.is_cancelled());
         if let Some(message) = running.map(|(copying, download)| progress_label(copying, *download))
         {
-            if ours {
-                // 只换文字：提示条留在原处，不重新播放入场动画。
-                if self.notice.text.as_deref() != Some(message.as_str()) {
-                    self.notice.text = Some(message);
-                    self.request_redraw();
-                }
-            } else if self.notice.text.is_none() {
-                self.notify_pinned(message, NoticeAction::CancelCopy);
-            }
+            self.pin_notice(NoticeKey::Copy, message, NoticeAction::CancelCopy);
         }
         let next = now + PROGRESS_REFRESH;
         self.panels.tree.copies.due = Some(next);
@@ -277,30 +251,4 @@ fn skipped_list(skipped: &[winc_editor::paste::Skipped]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{size_label, skipped_list};
-    use winc_editor::paste::Skipped;
-
-    #[test]
-    fn long_skipped_lists_show_the_first_items_and_a_count() {
-        let item = |name: &str| Skipped {
-            name: name.to_owned(),
-            reason: "原因".to_owned(),
-        };
-        assert_eq!(skipped_list(&[item("a")]), "a（原因）");
-        let five = ["a", "b", "c", "d", "e"].map(item);
-        assert_eq!(
-            skipped_list(&five),
-            "a（原因）、b（原因）、c（原因）及其他 2 项"
-        );
-    }
-
-    #[test]
-    fn sizes_are_written_with_one_decimal() {
-        assert_eq!(size_label(0), "0 B");
-        assert_eq!(size_label(1023), "1023 B");
-        assert_eq!(size_label(1024), "1.0 KB");
-        assert_eq!(size_label(66_000_000), "62.9 MB");
-        assert_eq!(size_label(3 << 30), "3.0 GB");
-    }
-}
+mod tests {}

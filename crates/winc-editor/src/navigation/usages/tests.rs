@@ -33,6 +33,16 @@ fn comments_strings_and_other_definitions_are_not_usages() {
 }
 
 #[test]
+fn c_macro_invocations_with_blocks_are_usages() {
+    let text = "#define each_index(i, n) for (int i = 0; i < (n); ++i)\n\
+                int sum_indexes(void) {\n    each_index(i, 3) { }\n}\n";
+    assert_eq!(
+        judge("loop.h", "main.c", "each_index", text),
+        [(0, 8, false), (2, 4, true)]
+    );
+}
+
+#[test]
 fn unrelated_languages_are_skipped() {
     let filter = Filter::new("helper", winc_syntax::detect("a.ts")).unwrap();
     let rope = Rope::from_str("x = helper() + 1\n");

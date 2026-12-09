@@ -24,6 +24,7 @@ use winc_core::{Lines, Selection};
 
 use crate::document::Document;
 use crate::document::content::Content;
+use crate::document::lsp::Inlays;
 use crate::editing::long_lines::{Limits, WholeLines};
 use crate::editing::modal::Marks;
 use crate::editing::scopes::{self, FoldRange};
@@ -109,11 +110,12 @@ impl Wrap {
         &mut self,
         text: &impl Lines,
         (first, old_last, new_last): (usize, usize, usize),
-        whole: &WholeLines,
+        (whole, inlays): (&WholeLines, Option<&Inlays>),
     ) -> bool {
         let limits = Limits {
             base: self.limit,
             whole: Some(whole),
+            inlays,
         };
         let delta = new_last as isize - old_last as isize;
         let from = self.extra.partition_point(|&(l, _)| l < first);
@@ -121,7 +123,8 @@ impl Wrap {
         let mut fresh = WrapRows::default();
         for line in first..=new_last.min(text.line_count().saturating_sub(1)) {
             let limit = limits.of(line);
-            let (breaks, len) = measure_line(text, line, self.width, self.tab_width, limit);
+            let size = (self.width, self.tab_width);
+            let (breaks, len) = measure_line(text, line, size, limit, limits.gaps(line));
             fresh.push(line, len, &breaks, limit == usize::MAX);
         }
         let long_from = self.long.partition_point(|l| l.line < first);
@@ -634,17 +637,40 @@ impl Folds {
         self.wrap.as_mut()
     }
 
-    /// 第 `line` 行改为显示整行或不再显示整行后，重新断开该行。
-    pub(crate) fn rewrap(&mut self, text: &impl Lines, line: usize, whole: &WholeLines) {
-        self.edit_wrap(text, (line, line, line), whole);
+    /// 第 `line` 行改为显示整行或不再显示整行后，重新断开该行；`inlays` 是文档的内联提示。
+    pub(crate) fn rewrap(
+        &mut self,
+        text: &impl Lines,
+        line: usize,
+        whole: &WholeLines,
+        inlays: Option<&Inlays>,
+    ) {
+        self.rewrap_lines(text, line..line + 1, whole, inlays);
+    }
+
+    /// 内联提示或显示方式变化后，重新断开 `lines` 范围（行号从 0 起，末端不含）内的行。
+    pub(crate) fn rewrap_lines(
+        &mut self,
+        text: &impl Lines,
+        lines: std::ops::Range<usize>,
+        whole: &WholeLines,
+        inlays: Option<&Inlays>,
+    ) {
+        let last = lines.end.saturating_sub(1).max(lines.start);
+        self.edit_wrap(text, (lines.start, last, last), (whole, inlays));
         self.refresh();
     }
 
     /// 按改动重新计算断行：`lines` 是（第一行，改动前的最后一行，改动后的最后一行）；`whole` 是
-    /// 显示整行的行，行号已是改动后的。
-    fn edit_wrap(&mut self, text: &impl Lines, lines: (usize, usize, usize), whole: &WholeLines) {
+    /// 显示整行的行，行号已是改动后的；`inlays` 是改动后的内联提示。
+    fn edit_wrap(
+        &mut self,
+        text: &impl Lines,
+        lines: (usize, usize, usize),
+        layout: (&WholeLines, Option<&Inlays>),
+    ) {
         if let Some(wrap) = &mut self.wrap
-            && wrap.edit(text, lines, whole)
+            && wrap.edit(text, lines, layout)
         {
             self.wrapped_stale = true;
         }
@@ -698,7 +724,7 @@ impl Folds {
     }
 }
 
-/// 修改文本时一并移动折叠块、书签和显示整行的行的位置。
+/// 修改文本时一并移动折叠块、书签和显示整行的行的位置，并跟踪语言服务器所需的改动。
 pub(crate) struct Tracked<'a> {
     /// 被修改的文本。
     pub text: &'a mut Content,
@@ -712,10 +738,43 @@ pub(crate) struct Tracked<'a> {
     pub marks: &'a mut Marks,
     /// 需要随修改移动的、其他窗格里的视图状态。
     pub parked: &'a mut crate::document::Parked,
+    /// 随修改记录同步范围并移动诊断的状态。文档未接入语言服务器时为 `None`。
+    pub lsp: &'a mut Option<Box<crate::document::lsp::Attached>>,
+}
+
+impl Drop for Tracked<'_> {
+    /// 一批修改结束：重建内联提示的索引，补断有提示的行。修改期间提示的索引待重建，各行按没有
+    /// 提示断开。
+    fn drop(&mut self) {
+        let Some(lsp) = self.lsp.as_deref_mut().filter(|lsp| lsp.inlays.stale()) else {
+            return;
+        };
+        let Some(rope) = self.text.rope() else { return };
+        lsp.inlays.reindex(rope);
+        let Some(lines) = lsp.inlays.lines(rope) else {
+            return;
+        };
+        let last = lines.end - 1;
+        let inlays = Some(&lsp.inlays);
+        (self.folds).edit_wrap(
+            &*self.text,
+            (lines.start, last, last),
+            (&*self.whole, inlays),
+        );
+        (self.parked).edit_wraps(
+            &*self.text,
+            (lines.start, last, last),
+            (&*self.whole, inlays),
+        );
+    }
 }
 
 impl EditBuffer for Tracked<'_> {
+    /// 替换文本并更新跟踪的位置。接入语言服务器时，先按修改前的文本记录同步范围。
     fn replace(&mut self, start: usize, removed: usize, inserted: &str) {
+        if let Some(lsp) = self.lsp {
+            lsp.edit(self.text.rope(), start, removed, inserted);
+        }
         let before = self.text.line_count();
         // 书签和显示整行的行需要修改所在的行范围，该范围必须在修改之前计算。
         let marked = !self.bookmarks.is_empty() || self.whole.tracks();
@@ -765,20 +824,29 @@ impl EditBuffer for Tracked<'_> {
         if let Some((first, old_last)) = wrap_lines {
             let new_last = old_last.saturating_add_signed(delta);
             let lines = (first, old_last, new_last);
-            self.folds.edit_wrap(&*self.text, lines, &*self.whole);
+            let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+            self.folds
+                .edit_wrap(&*self.text, lines, (&*self.whole, inlays));
         }
         if let Some((first, old_last)) = parked_lines {
             let lines = (first, old_last, old_last.saturating_add_signed(delta));
-            self.parked.edit_wraps(&*self.text, lines, &*self.whole);
+            let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+            self.parked
+                .edit_wraps(&*self.text, lines, (&*self.whole, inlays));
         }
     }
 
-    /// 没有需要随之移动的折叠、自动换行和书签时，整批修改交给文本一次完成（大文件的片段表一次
-    /// 处理）；否则逐处修改，每处先计算其所在的行范围。
+    /// 没有折叠、自动换行、行标记、其他窗格状态或语言服务器时，整批修改交给文本处理
+    /// （大文件的片段表可一次完成）。其余情况逐处计算范围再修改。
     fn replace_each(&mut self, changes: &[(usize, usize, &str)]) {
         let marked = !self.bookmarks.is_empty() || !self.whole.lines.is_empty();
         let parked = !self.parked.is_empty();
-        if self.folds.is_empty() && self.folds.wrap.is_none() && !marked && !parked {
+        if self.lsp.is_none()
+            && self.folds.is_empty()
+            && self.folds.wrap.is_none()
+            && !marked
+            && !parked
+        {
             // 整批修改不逐处调整列索引，全部丢弃。
             self.whole.forget();
             self.text.replace_each(changes);
@@ -809,6 +877,56 @@ pub enum FoldCommand {
     UnfoldAll,
     /// 折叠第 `n` 层（从 1 起）的所有块，光标所在的块除外（⌘K ⌘1 到 ⌘K ⌘7）。
     FoldLevel(usize),
+}
+
+impl FoldCommand {
+    /// 光标在第 `line` 行时，命令要收起和要展开的块：（收起，展开）。
+    ///
+    /// `ranges` 是全部可折叠的块，按开头行排序；`folded` 判断以某行开头的块是否已收起。
+    /// [`FoldCommand::UnfoldAll`] 与已收起的块有关而与 `ranges` 无关，由调用方处理。
+    pub(crate) fn plan(
+        self,
+        ranges: &[crate::editing::scopes::FoldRange],
+        line: usize,
+        folded: impl Fn(usize) -> bool,
+    ) -> (
+        Vec<crate::editing::scopes::FoldRange>,
+        Vec<crate::editing::scopes::FoldRange>,
+    ) {
+        // 包住光标所在行的块，从内层到外层。
+        let around: Vec<_> = (ranges.iter().rev())
+            .filter(|r| r.start <= line && line <= r.end)
+            .copied()
+            .collect();
+        let inside = |outer: &crate::editing::scopes::FoldRange| {
+            (ranges.iter())
+                .filter(|r| outer.start <= r.start && r.end <= outer.end)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        let (mut fold, mut unfold) = (Vec::new(), Vec::new());
+        match self {
+            FoldCommand::Fold => fold.extend(around.iter().find(|r| !folded(r.start))),
+            FoldCommand::Unfold => unfold.extend(around.iter().find(|r| folded(r.start))),
+            FoldCommand::Toggle => match around.first() {
+                Some(r) if folded(r.start) => unfold.push(*r),
+                Some(r) => fold.push(*r),
+                None => {}
+            },
+            FoldCommand::FoldRecursively => {
+                fold.extend(around.first().map(inside).unwrap_or_default())
+            }
+            FoldCommand::UnfoldRecursively => {
+                unfold.extend(around.first().map(inside).unwrap_or_default());
+            }
+            FoldCommand::FoldAll => fold.extend_from_slice(ranges),
+            FoldCommand::FoldLevel(level) => fold.extend(
+                (ranges.iter()).filter(|r| r.level == level && !(r.start <= line && line <= r.end)),
+            ),
+            FoldCommand::UnfoldAll => {}
+        }
+        (fold, unfold)
+    }
 }
 
 impl Document {}

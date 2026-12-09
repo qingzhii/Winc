@@ -50,7 +50,7 @@ impl RowBox<'_> {
         if self.staging {
             return;
         }
-        let p = app.palette;
+        let p = &*app.palette;
         let border = p.text_dim.alpha(0.55);
         let list = self.cx.list;
         icons::checkbox(
@@ -78,9 +78,9 @@ impl RowBox<'_> {
         if self.spill.is_some() || wide {
             let r = RADIUS_ROW;
             let wide = Rect::new(shade.x, shade.y, list.right() - shade.x, shade.h);
-            frame.rect_corners(wide, color, [r, 0.0, 0.0, r], list);
+            frame.rect_corners(wide, [r, 0.0, 0.0, r], color, list);
         } else {
-            frame.rect_clipped(shade, color, RADIUS_ROW, list);
+            frame.rect_clipped(shade, RADIUS_ROW, color, list);
         }
     }
 }
@@ -96,7 +96,7 @@ pub(super) fn draw_row(
 ) {
     let list = cx.list;
     let band = Rect::new(list.x + 8.0, y, list.w - 16.0, COMMIT_ROW);
-    // 鼠标停着的这一行名字放不下：写全名，状态字母让开；伸出侧栏时底色铺到侧栏边缘。
+    // 展开名称时隐藏按钮、状态字母和增删行数，伸出侧栏时底色铺到侧栏边缘。
     let full = (app.git.commit.overflow).filter(|o| o.row == i && (o.y - y).abs() < 0.5);
     let wanted = app.git.commit.overflow.is_some_and(|o| o.row == i);
     let r = RowBox {
@@ -125,7 +125,7 @@ pub(super) fn draw_row(
         for level in 1..=*depth {
             let x = r.arrow_x(level).round();
             let guide = Rect::new(x, y, 1.0, COMMIT_ROW);
-            frame.rect_clipped(guide, app.palette.indent_guide, 0.0, list);
+            frame.rect_clipped(guide, 0.0, app.palette.indent_guide, list);
         }
     }
     match row {
@@ -149,7 +149,7 @@ fn draw_group_row(
     group: CommitGroup,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let ListContext {
         list, status, rows, ..
     } = *r.cx;
@@ -167,7 +167,7 @@ fn draw_group_row(
         ) if g == group
     );
     if hovered {
-        frame.rect_clipped(shade, p.hover, RADIUS_ROW, list);
+        frame.rect_clipped(shade, RADIUS_ROW, p.hover, list);
     }
     let open = !app.git.commit.group_collapsed(group);
     chevron(app, frame, (r.arrow_x(0), cy), (i, open), p.text_dim, list);
@@ -178,21 +178,36 @@ fn draw_group_row(
         app.git.commit.members_state(status, members)
     });
     r.checkbox(app, frame, group_check, cy, state);
-    // 组标题：小一号的次要色字，右端一个写文件数的小圆角徽标。
+    // 组标题：小一号的次要色字，右端一个写文件数的小圆角徽标；常态下徽标左侧汇总该组的 `+A −D`。
+    let title = group.title();
+    let title_x = group_check + ICON;
     label(
         frame,
         app,
         app.fonts.ui_small,
-        (group_check + ICON, band),
-        group.title(),
+        (title_x, band),
+        title,
         p.text_muted,
         list,
     );
     let count = members.len().to_string();
+    let tail = count_tail(app, frame, &count);
     draw_count_pill(app, frame, band, &count, list);
     if let Some(actions) = group_row_actions(group, r.staging).filter(|_| hovered) {
-        let strip = actions_home(band, actions.len(), count_tail(app, frame, &count));
-        draw_row_actions(app, frame, (strip, actions), (list, false), Some(hits));
+        let strip = actions_home(band, actions.len(), tail);
+        draw_row_actions(app, frame, (strip, actions), list, hits);
+    } else if group != CommitGroup::Conflicts {
+        let entries = members.iter().filter_map(|&idx| status.entries.get(idx));
+        let stats = group_line_stats(status, entries, r.staging, group == CommitGroup::Staged);
+        let title_w = frame.measure(Font::ui(app.fonts.ui_small), title);
+        if let Some(stat) = LineStatLayout::place(
+            app,
+            frame,
+            stats,
+            (title_x, title_w, stat_right(band, tail)),
+        ) {
+            stat.draw(app, frame, band, 1.0, list);
+        }
     }
     let check = Rect::new(group_check - 8.0, y + 4.0, 16.0, 16.0);
     r.check_hit(hits, check, CommitTarget::GroupCheck(group));
@@ -207,7 +222,7 @@ fn draw_dir_row(
     (group, dir, name, depth): (CommitGroup, &Path, &str, usize),
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let ListContext {
         list,
         status,
@@ -230,22 +245,21 @@ fn draw_dir_row(
     let cy = y + COMMIT_ROW / 2.0;
     // 组标题已经写了文件数，展开后每个文件都看得见，每层再写一遍是重复信息。
     let level = depth + 1;
-    let hovered = matches!(
-        app.pointer.hover,
-        Hover::Commit(
-            CommitTarget::Dir(r)
-                | CommitTarget::DirCheck(r)
-                | CommitTarget::DirStage(r, _)
-                | CommitTarget::DirRevert(r)
-        ) if r == i
-    );
-    // 悬停时行尾是回滚、暂存等按钮（见 `dir_row_actions`）；名字放不下而显示全名时，按钮跟在
-    // 全名之后（见 `commit_overflow`）。
+    let hovered = (y..y + COMMIT_ROW).contains(&app.mouse().1)
+        && matches!(
+            app.pointer.hover,
+            Hover::Commit(
+                CommitTarget::Dir(r)
+                    | CommitTarget::DirCheck(r)
+                    | CommitTarget::DirStage(r, _)
+                    | CommitTarget::DirRevert(r)
+                    | CommitTarget::Sticky(r, _)
+            ) if r == i
+        );
     let targets = dir_row_actions(app, group, i);
-    let actions = targets.and_then(|t| match full {
-        Some(overflow) => overflow.actions,
-        None => hovered.then(|| actions_home(band, t.len(), 0.0)),
-    });
+    let actions = targets
+        .filter(|_| hovered && !wanted)
+        .map(|t| actions_home(band, t.len(), 0.0));
     // 多选时下面的文件都选中了：画成选中状态。
     let members = rows.dir(group, dir);
     // 选中的文件比目录下面的少时不可能都选中，不必逐个查。
@@ -254,7 +268,7 @@ fn draw_dir_row(
         && app.commit_marked_count() >= members.len()
         && members
             .iter()
-            .all(|&m| app.commit_is_selected(&status.entries[m].path));
+            .all(|&m| app.commit_dir_member_selected(rows, group, m, &status.entries[m]));
     let icon_x = r.check_x(app, level) + ICON;
     let text_x = icon_x + icons::FOLDER_WIDTH + LABEL_GAP;
     let text_end = actions.map_or(text_clip.right(), |strip| {
@@ -264,16 +278,13 @@ fn draw_dir_row(
     let parts = dir_parts(app, frame, name, room);
     let width = parts_width(app, frame, &parts, true);
     let key = CommitName::Dir(group, dir.to_path_buf());
-    let view = app
-        .git
-        .commit
-        .names
-        .sync(&key, cause, &parts, shown_width(width, room));
-    let lag = match actions {
-        Some(strip) if wanted => actions_lag(app, i, band, strip, width - view.width),
-        _ => 0.0,
-    };
-    let strip = actions.map(|strip| strip.moved(-lag));
+    let view = app.git.commit.names.sync_with_motion(
+        &key,
+        cause,
+        &parts,
+        shown_width(width, room),
+        actions.is_none(),
+    );
     let retracting = !wanted && view.progress < 1.0 && text_x + view.width > text_end;
     let color = if retracting {
         retracting_color(p, is_selected, focused, view.progress)
@@ -308,7 +319,6 @@ fn draw_dir_row(
     } else {
         text_end
     };
-    let name_end = strip.map_or(name_end, |b| name_end.min(b.first.x - 4.0));
     let name_clip = Rect::new(list.x, y, (name_end - list.x).max(0.0), COMMIT_ROW).intersect(list);
     draw_name(
         app,
@@ -317,9 +327,8 @@ fn draw_dir_row(
         (&parts, &view),
         name_clip,
     );
-    if let (Some(strip), Some(targets)) = (strip, targets) {
-        let spill = full.is_some();
-        draw_row_actions(app, frame, (strip, targets), (list, spill), Some(hits));
+    if let (Some(strip), Some(targets)) = (actions, targets) {
+        draw_row_actions(app, frame, (strip, targets), list, hits);
     }
     if let Some(spill) = spill {
         // 显示全名的这一行覆盖列表右边的滚动条（见 `draw_commit_overflow`）：行底色右边到
@@ -341,7 +350,7 @@ fn draw_file_row(
     (index, depth): (usize, usize),
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let ListContext {
         list, status, root, ..
     } = *r.cx;
@@ -359,25 +368,21 @@ fn draw_file_row(
     } = *r;
     let cy = y + COMMIT_ROW / 2.0;
     let entry = &status.entries[index];
-    let is_selected = app.commit_is_selected(&entry.path);
-    let hovered = matches!(
-        app.pointer.hover,
-        Hover::Commit(
-            CommitTarget::File(i)
-                | CommitTarget::Check(i)
-                | CommitTarget::OpenFile(i)
-                | CommitTarget::RevertFile(i)
-                | CommitTarget::StageFile(i, _)
-        ) if i == index
-    );
+    let is_selected = app.commit_file_row_selected(r.cx.rows, i, index, entry);
+    let hovered = (y..y + COMMIT_ROW).contains(&app.mouse().1)
+        && matches!(
+            app.pointer.hover,
+            Hover::Commit(
+                CommitTarget::File(i)
+                    | CommitTarget::Check(i)
+                    | CommitTarget::OpenFile(i)
+                    | CommitTarget::RevertFile(i)
+                    | CommitTarget::StageFile(i, _)
+            ) if i == index
+        );
     let group = r.cx.rows.group_of(i);
     let targets = file_row_actions(app, group, index);
-    // 悬停时状态字母的左边是回滚、打开、暂存等按钮（见 `file_row_actions`）；文件名放不下而
-    // 显示全名时，按钮跟在全名之后，状态字母让开（见 `commit_overflow`）。
-    let actions = match full {
-        Some(overflow) => overflow.actions,
-        None => hovered.then(|| actions_home(band, targets.len(), 0.0)),
-    };
+    let actions = (hovered && !wanted).then(|| actions_home(band, targets.len(), 0.0));
     // 文件没有箭头：勾选框和同一层目录的勾选框对齐；平铺时没有层级，和组标题的勾选框
     // 对齐。
     let file_check = r.check_x(app, file_column(app, depth));
@@ -401,24 +406,35 @@ fn draw_file_row(
         _ => entry.shown(),
     };
     let letter = change.letter().to_string();
-    let letter_w = frame.measure(FontKind::Ui, app.fonts.ui_small, &letter);
+    let letter_w = frame.measure(Font::ui(app.fonts.ui_small), &letter);
     let letter_x = band.right() - END_CENTER - letter_w / 2.0;
-    // 文件名及平铺时的目录截短到 `text_end` 为止。写全名时按钮跟着名字展开的宽度移动。
-    let text_end = actions.map_or(letter_x - 8.0, |strip| strip.first.x - 4.0);
+    let stat = (actions.is_none() && !wanted)
+        .then(|| {
+            let stats =
+                file_line_stats(status, entry, r.staging, group == Some(CommitGroup::Staged));
+            let min_room = frame
+                .measure(Font::ui(app.fonts.ui), &name)
+                .min(STAT_NAME_MIN);
+            LineStatLayout::place(app, frame, stats, (text_x, min_room, stat_right(band, 0.0)))
+        })
+        .flatten();
+    // 截短时，文件名和平铺的目录路径都绘制到 `text_end` 为止。
+    let text_end = match (actions, &stat) {
+        (Some(strip), _) => strip.first.x - 4.0,
+        (None, Some(stat)) => stat.text_end(),
+        (None, None) => letter_x - 8.0,
+    };
     let room = (!wanted).then(|| (text_end - text_x).max(0.0));
     let parts = file_parts(app, frame, (&name, dir.as_deref()), room);
     let width = parts_width(app, frame, &parts, false);
-    let key = CommitName::File(entry.path.clone());
-    let view = app
-        .git
-        .commit
-        .names
-        .sync(&key, cause, &parts, shown_width(width, room));
-    let lag = match actions {
-        Some(strip) if wanted => actions_lag(app, i, band, strip, width - view.width),
-        _ => 0.0,
-    };
-    let actions = actions.map(|strip| strip.moved(-lag));
+    let key = CommitName::File(group, entry.path.clone());
+    let view = app.git.commit.names.sync_with_motion(
+        &key,
+        cause,
+        &parts,
+        shown_width(width, room),
+        actions.is_none(),
+    );
     let retracting = !wanted && view.progress < 1.0 && text_x + view.width > text_end;
     let shade_color = if retracting {
         retracting_color(p, is_selected, focused, view.progress)
@@ -441,27 +457,24 @@ fn draw_file_row(
         draw_file_icon(frame, p, (icon_x + inset, cy), &name, list);
     }
     if let Some(strip) = actions {
-        let spill = full.is_some();
-        draw_row_actions(app, frame, (strip, targets), (list, spill), Some(hits));
+        draw_row_actions(app, frame, (strip, targets), list, hits);
     }
     if full.is_none() {
-        // 收回途中名字还盖着状态字母那一块：字母随过渡淡入，不和名字叠在一起。
+        // 收回途中名字还盖着状态字母和行数那一块：随过渡淡入，不和名字叠在一起。
+        let opacity = if retracting { view.progress } else { 1.0 };
+        if let Some(stat) = &stat {
+            stat.draw(app, frame, band, opacity, list);
+        }
         let ink = git_color(p, change);
-        let ink = if retracting {
-            ink.alpha(ink.a * view.progress)
-        } else {
-            ink
-        };
+        let ink = ink.alpha(ink.a * opacity);
         ui_text_small(frame, app, letter_x, band, &letter, ink, list);
     }
     let color = file_color(change, p);
-    // 名字先于按钮绘制：按钮滑向名字后面的过程中，名字随按钮移开而逐渐显示。
     let name_end = if wanted || retracting {
         text_x + view.width
     } else {
         text_end
     };
-    let name_end = actions.map_or(name_end, |strip| name_end.min(strip.first.x - 4.0));
     let name_clip = Rect::new(list.x, y, (name_end - list.x).max(0.0), COMMIT_ROW).intersect(list);
     draw_name(
         app,

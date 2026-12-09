@@ -476,6 +476,71 @@ pub fn os_version() -> Option<String> {
     })
 }
 
+/// 返回系统窗口四角的圆角半径（`AppKit` 的点，顺序为左上、右上、右下、左下）；无法读取时为 0。
+///
+/// macOS 27 起读取窗口边框视图（内容视图的父视图）的 `effectiveCornerRadii`。更早的系统没有
+/// 公开的接口，读取 `NSWindow` 的私有方法 `_cornerRadius`；系统不提供该方法时返回 0。
+pub fn window_corner_radii(window: &Window) -> [f32; 4] {
+    let Some(ns_window) = ns_window(window) else {
+        return [0.0; 4];
+    };
+    let radii =
+        frame_corner_radii(ns_window).unwrap_or_else(|| [private_corner_radius(ns_window); 4]);
+    radii.map(|radius| {
+        if radius.is_finite() && radius > 0.0 {
+            radius as f32
+        } else {
+            0.0
+        }
+    })
+}
+
+/// 返回窗口边框视图的 `effectiveCornerRadii`（顺序为左上、右上、右下、左下）；系统早于
+/// macOS 27 或该视图没有圆角配置时为 `None`。
+fn frame_corner_radii(ns_window: &AnyObject) -> Option<[f64; 4]> {
+    // SAFETY: `ns_window` 来自主线程上仍然存活的 winit 窗口。`contentView`、`superview` 返回
+    // 视图或空指针；`respondsToSelector:` 是 NSObject 的公开方法；确认响应后调用的
+    // `effectiveCornerRadii` 返回 `NSViewCornerRadii` 或空指针，其四个属性均为 `CGFloat`。
+    unsafe {
+        let content: *mut AnyObject = msg_send![ns_window, contentView];
+        if content.is_null() {
+            return None;
+        }
+        let frame: *mut AnyObject = msg_send![content, superview];
+        if frame.is_null() {
+            return None;
+        }
+        let responds: bool = msg_send![frame, respondsToSelector: sel!(effectiveCornerRadii)];
+        if !responds {
+            return None;
+        }
+        let radii: *mut AnyObject = msg_send![frame, effectiveCornerRadii];
+        if radii.is_null() {
+            return None;
+        }
+        Some([
+            msg_send![radii, topLeft],
+            msg_send![radii, topRight],
+            msg_send![radii, bottomRight],
+            msg_send![radii, bottomLeft],
+        ])
+    }
+}
+
+/// 返回 `NSWindow` 的私有方法 `_cornerRadius` 的结果；系统不提供该方法时为 0。
+fn private_corner_radius(ns_window: &AnyObject) -> f64 {
+    // SAFETY: `ns_window` 来自主线程上仍然存活的 winit 窗口；`respondsToSelector:` 是 NSObject 的
+    // 公开方法。确认响应后调用的 `_cornerRadius` 不带参数，返回 `CGFloat`（64 位上为 `f64`）。
+    unsafe {
+        let responds: bool = msg_send![ns_window, respondsToSelector: sel!(_cornerRadius)];
+        if responds {
+            msg_send![ns_window, _cornerRadius]
+        } else {
+            0.0
+        }
+    }
+}
+
 /// 读取字符串类型的内核参数 `name`；不存在或不是 UTF-8 时返回 `None`。
 fn sysctl_string(name: &std::ffi::CStr) -> Option<String> {
     let mut size = 0;

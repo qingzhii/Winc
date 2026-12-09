@@ -46,7 +46,7 @@ impl App {
     fn diff_spot(&self, index: usize) -> Option<(usize, usize, f32)> {
         let doc = self.editor.documents.get(index)?;
         let view = doc.diff.as_deref()?;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         let visible = f64::from(parts.body.h / self.fonts.line_height).max(1.0);
         let pos = doc.scroll_line.max(0.0);
         let top = view.side_scroll(RIGHT, pos, visible).floor().max(0.0) as usize;

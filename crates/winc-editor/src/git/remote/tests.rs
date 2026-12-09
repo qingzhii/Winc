@@ -1,5 +1,7 @@
 //! `remote` 的测试：目录名的推导、远程列表的解析，以及在真实仓库中的初始化、克隆和远程管理。
 
+use super::super::tests::fixtures::{Template, copy_template, remove_repo};
+use super::super::tests::{git_with_shell, real_git};
 use super::*;
 
 #[test]
@@ -17,6 +19,8 @@ fn dir_names_come_from_the_last_part_of_the_address() {
     }
 }
 
+/// 目录名必须是本机上单独的一个名称：克隆时拼接到所选的位置后，不能指向该位置之外，也不能
+/// 被 `git` 当作选项。
 #[test]
 fn addresses_without_a_usable_name_give_none() {
     for url in [
@@ -28,30 +32,57 @@ fn addresses_without_a_usable_name_give_none() {
     ] {
         assert_eq!(repository_dir_name(url), None, "{url}");
     }
+    // Windows 上 `C:foo` 是驱动器上的相对路径；末尾的点和空格会被系统去掉。
+    for (name, unix, windows) in [
+        ("repo", true, true),
+        ("a/b", false, false),
+        (r"a\b", false, false),
+        ("..", false, false),
+        ("-x", false, false),
+        ("C:foo", true, false),
+        ("a<b", true, false),
+        ("repo.", true, false),
+        ("repo ", true, false),
+    ] {
+        let valid = if cfg!(windows) { windows } else { unix };
+        assert_eq!(valid_dir_name(name), valid, "{name}");
+    }
 }
 
+/// 各阶段按出现的先后合成总进度，只增不减；远端主机上的阶段不计入，截在多字节字符中间的
+/// 输出等下一段读到后再解码。
 #[test]
-fn remotes_keep_only_fetch_addresses() {
-    let text = "origin\thttps://a (fetch)\norigin\thttps://b (push)\nup\tgit@c:d (fetch)\n";
-    assert_eq!(
-        parse_remotes(text),
-        [
-            Remote {
-                name: "origin".into(),
-                url: "https://a".into(),
-            },
-            Remote {
-                name: "up".into(),
-                url: "git@c:d".into(),
-            },
-        ]
-    );
+fn clone_progress_combines_the_phases() {
+    let mut progress = CloneProgress::default();
+    assert!(!progress.feed(b"remote: Counting objects: 100% (5/5), done.\n"));
+    assert_eq!(progress.percent(), None);
+    // 接收对象占 80 个百分点。
+    assert!(progress.feed(b"Receiving objects:  50% (1/2)\r"));
+    assert_eq!(progress.percent(), Some(40));
+    assert!(!progress.feed(b"Receiving objects:  50% (1/2), 1.00 MiB | 2.00 MiB/s\r"));
+    progress.feed(b"Receiving objects: 100% (2/2), done.\n");
+    assert_eq!(progress.percent(), Some(80));
+    // 第二个阶段从 80 开始，按用户的语言输出时同样识别。
+    let text = "解析差异中:  40% (2/5)\r".as_bytes();
+    assert!(!progress.feed(&text[..4]));
+    assert!(progress.feed(&text[4..]));
+    assert_eq!(progress.percent(), Some(86));
+    progress.feed(b"Updating files: 100% (3/3), done.\n");
+    assert_eq!(progress.percent(), Some(100));
+}
+
+/// 进度以回车改写的行只按最后的内容计：结论和失败原因都不夹带中途的进度。
+#[test]
+fn progress_lines_count_only_their_last_part() {
+    let done = b"Receiving objects:  50% (1/2)\rReceiving objects: 100% (2/2), done.\n";
+    assert_eq!(summary(done), "Receiving objects: 100% (2/2), done.");
+    let failed = b"Receiving objects:  10%\rReceiving objects:  20%\r\nfatal: early EOF\n";
+    assert_eq!(failure(failed), "early EOF");
 }
 
 #[test]
 fn a_repository_can_be_created_cloned_and_given_remotes() {
-    let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
     let dir = crate::test_util::scratch("remote");
@@ -60,37 +91,39 @@ fn a_repository_can_be_created_cloned_and_given_remotes() {
     std::fs::create_dir(&source).unwrap();
     git.init(&source).unwrap();
     assert!(source.join(".git").exists());
-    git.operate(
-        &source,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "first",
-        ],
-    )
-    .unwrap();
+    commit_first(&git, &source);
 
     // 克隆后配置了指向来源的 `origin`。
-    git.clone_repository(&root, source.to_str().unwrap(), "copy")
+    let cancel = Cancel::default();
+    git.clone_repository(&root, source.to_str().unwrap(), "copy", &cancel, |_| {})
         .unwrap();
     let copy = root.join("copy");
-    let cancel = Cancel::default();
     let remotes = git.remote_list(&copy, &cancel).unwrap();
     assert_eq!(remotes[0].name, "origin");
     assert_eq!(git.default_remote(&copy).unwrap(), "origin");
 
     // 目标目录不为空时由 `git` 报错，不覆盖其中的内容。
+    let url = source.to_str().unwrap();
     assert!(
-        git.clone_repository(&root, source.to_str().unwrap(), "copy")
+        git.clone_repository(&root, url, "copy", &cancel, |_| {})
             .is_err()
     );
+    assert!(copy.join(".git").exists());
+
+    // 取消时删除写了一部分的目录：原本不存在的整个删除，原本为空的保留为空目录。
+    let cancelled = Cancel::default();
+    cancelled.cancel();
+    assert!(
+        git.clone_repository(&root, url, "gone", &cancelled, |_| {})
+            .is_err()
+    );
+    assert!(!root.join("gone").exists());
+    std::fs::create_dir(root.join("empty")).unwrap();
+    assert!(
+        git.clone_repository(&root, url, "empty", &cancelled, |_| {})
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(root.join("empty")).unwrap().count(), 0);
 
     // 只有其他名称的远程时使用第一个；没有远程时报错。
     git.operate(&copy, &["remote", "rename", "--", "origin", "up"])
@@ -98,49 +131,38 @@ fn a_repository_can_be_created_cloned_and_given_remotes() {
     assert_eq!(git.default_remote(&copy).unwrap(), "up");
     git.operate(&copy, &["remote", "remove", "up"]).unwrap();
     assert!(git.default_remote(&copy).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// `ext` 协议能运行任意命令，克隆时必须被拒绝。
 #[test]
 fn cloning_refuses_the_ext_protocol() {
-    let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
     let dir = crate::test_util::scratch("remote-ext");
     let root = winc_config::files::canonicalize(&dir).unwrap();
     let marker = root.join("ran");
     let url = format!("ext::sh -c touch% {}", marker.display());
-    assert!(git.clone_repository(&root, &url, "copy").is_err());
+    let cancel = Cancel::default();
+    assert!(
+        git.clone_repository(&root, &url, "copy", &cancel, |_| {})
+            .is_err()
+    );
     assert!(!marker.exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：远程名来自仓库配置，以 `-` 开头时不能被当成 `git push` 的选项，否则能运行任意命令。
 #[cfg(unix)]
 #[test]
 fn a_remote_name_is_never_parsed_as_an_option() {
-    let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
     let dir = crate::test_util::scratch("remote-option");
     let root = winc_config::files::canonicalize(&dir).unwrap();
-    git.init(&root).unwrap();
-    let commit = [
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "first",
-    ];
-    git.operate(&root, &commit).unwrap();
+    first_commit(&root);
     git.operate(&root, &["tag", "x"]).unwrap();
 
     // `--receive-pack` 被当成选项时，`refs/tags/x` 成了要推送到的本地仓库，脚本随之运行。
@@ -156,33 +178,19 @@ fn a_remote_name_is_never_parsed_as_an_option() {
     assert!(git.push_tag(&root, "x").is_err());
     assert!(git.delete_remote_tag(&root, "x").is_err());
     assert!(!root.join("ran").exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 #[test]
 fn a_tag_can_be_pushed_and_deleted_from_the_remote() {
-    let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
     let dir = crate::test_util::scratch("remote-tag");
     let root = winc_config::files::canonicalize(&dir).unwrap();
     let source = root.join("source");
     std::fs::create_dir(&source).unwrap();
-    git.init(&source).unwrap();
-    let commit = [
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@t",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "first",
-    ];
-    git.operate(&source, &commit).unwrap();
+    first_commit(&source);
     git.operate(&source, &["tag", "x"]).unwrap();
     git.operate(&root, &["init", "--bare", "bare"]).unwrap();
     let bare = root.join("bare");
@@ -199,5 +207,33 @@ fn a_tag_can_be_pushed_and_deleted_from_the_remote() {
     assert!(exists());
     git.delete_remote_tag(&source, "x").unwrap();
     assert!(!exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
+}
+
+fn first_commit(root: &Path) {
+    copy_template(root, Template::FirstCommit, |dir| {
+        let git = real_git().unwrap();
+        git.init(dir).unwrap();
+        commit_first(&git, dir);
+    });
+}
+
+fn commit_first(git: &Git, root: &Path) {
+    let commit = [
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "first",
+    ];
+    git.operate(root, &commit).unwrap();
 }

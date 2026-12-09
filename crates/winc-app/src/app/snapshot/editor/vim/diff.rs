@@ -13,7 +13,8 @@ fn history_diff(name: &str, old: &str, new: &str) -> (App, PathBuf) {
         DiffSide::new("old", old, None, language),
         DiffSide::new("new", new, None, language),
     );
-    app.editor.show_diff_in(None, "vim.txt (history)", view);
+    app.editor
+        .show_diff_in(None, "vim.txt (history)", view, None);
     app.focus = Focus::Editor;
     paint(&mut app);
     (app, dir)
@@ -72,11 +73,8 @@ fn a_read_only_side_takes_motions_selections_yanks_searches_and_marks() {
     keys(&mut app, "j\"+yy");
     assert_eq!(app.clipboard.copied.as_deref(), Some("THREE\n"));
 
-    // 查找：输入条、`n` 与 `*`。
-    keys(&mut app, "gg/");
-    assert_eq!(app.focus, Focus::Prompt);
-    app.edit_field(|field| field.insert("two"));
-    app.submit_prompt();
+    // 查找：查找条、`n` 与 `*`。
+    find(&mut app, "gg/", "two");
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(read(&mut app), Some((RIGHT, 4, 4)));
     keys(&mut app, "n");
@@ -141,33 +139,6 @@ fn the_left_side_keeps_its_own_cursor_and_marks_and_follows_the_mouse() {
 }
 
 #[test]
-fn the_caret_in_a_diff_follows_the_mode() {
-    let (mut app, dir) = history_diff("vim-diff-caret", OLD, NEW);
-    assert_eq!(caret(&app), None);
-    point(&mut app, LEFT, (0, 0));
-    assert_eq!(caret(&app), Some((LEFT, 0, CaretShape::Block)));
-    // 块覆盖一个字符格，横线高 2 逻辑像素、宽一个字符格。
-    let scale = (SCALE * SCALE) as usize;
-    let cell = app.metrics.cell.round() as usize;
-    let line = app.fonts.line_height as usize;
-    let block = caret_pixels(&mut app);
-    assert!(block > cell * (line - 4) * scale, "{block}");
-    keys(&mut app, "d");
-    assert_eq!(caret(&app), Some((LEFT, 0, CaretShape::Underline)));
-    assert_eq!(caret_pixels(&mut app), cell * 2 * scale);
-    keys(&mut app, "<Esc>");
-    // 可视模式的光标在选区的光标一端所含的字符上。
-    keys(&mut app, "ve");
-    assert_eq!(caret(&app), Some((LEFT, 2, CaretShape::Block)));
-    keys(&mut app, "<Esc>");
-    // 编辑区没有焦点时是空心的块，不闪烁。
-    app.focus = Focus::Tree;
-    assert_eq!(caret(&app), Some((LEFT, 2, CaretShape::Hollow)));
-    assert_eq!(caret_pixels(&mut app), 0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn the_editable_side_shows_the_modal_caret_and_saves_its_document() {
     let (mut app, dir) = vim_app("vim-diff-edit", "one\ntwo\nthree\n");
     let path = app.editor.active().unwrap().path.clone().unwrap();
@@ -182,23 +153,39 @@ fn the_editable_side_shows_the_modal_caret_and_saves_its_document() {
         ),
     );
     diff.editing = true;
-    app.editor.show_diff_in(None, "vim.txt (worktree)", diff);
+    app.editor
+        .show_diff_in(None, "vim.txt (worktree)", diff, None);
     app.focus = Focus::Editor;
     paint(&mut app);
+    // 按键作用于可编辑一侧对应的文档，差异随之更新。
+    let source = |app: &App| {
+        (app.editor.documents.iter())
+            .find(|doc| doc.path.as_deref() == Some(path.as_path()))
+            .and_then(|doc| doc.text_range(0, doc.text().end_pos()))
+    };
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+    keys(&mut app, "ggjdd");
+    assert_eq!(source(&app).as_deref(), Some("one\nthree\n"));
+    assert!(app.editor.active().unwrap().diff.is_some());
+    keys(&mut app, "u");
+    assert_eq!(source(&app).as_deref(), Some("one\ntwo\nthree\n"));
     keys(&mut app, "ggj");
     assert_eq!(caret(&app), Some((RIGHT, 4, CaretShape::Block)));
-    // 插入模式用竖线光标。
+    // 插入模式用竖线光标，重绘之后仍是插入模式。
     keys(&mut app, "cw");
     assert!(app.diff_edit_text("TWO"));
     assert_eq!(caret(&app), None);
+    paint(&mut app);
+    assert_eq!(app.vim_mode(), Some(Mode::Insert));
     keys(&mut app, "<Esc>");
     assert_eq!(caret(&app), Some((RIGHT, 6, CaretShape::Block)));
     // `:w` 保存的是可编辑一侧对应的文档。
     ex(&mut app, "w");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\nTWO\nthree\n");
 
-    // 光标移到只读的左侧：修改被拒绝，提示来自该侧。
+    // 离开可编辑的一侧之后不再处理；光标移到只读的左侧：修改被拒绝，提示来自该侧。
     view(&mut app).editing = false;
+    assert_eq!(app.vim_mode(), None);
     point(&mut app, LEFT, (0, 0));
     keys(&mut app, "x");
     assert_eq!(app.status.message.as_deref(), Some("差异的此侧为只读"));
@@ -213,41 +200,5 @@ fn the_editable_side_shows_the_modal_caret_and_saves_its_document() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "ne\nTWO\nthree\n");
     let open = &app.editor.documents;
     assert_eq!((open.len(), open[0].diff.is_none()), (1, true));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_diff_scrolls_with_the_read_only_cursor() {
-    let old: String = (0..300).map(|line| format!("line {line}\n")).collect();
-    let new = old.replace("line 150\n", "LINE 150\n");
-    let (mut app, dir) = history_diff("vim-diff-scroll", &old, &new);
-    let scroll = |app: &App| app.editor.active().unwrap().scroll_line;
-    let line = |app: &mut App| {
-        let (side, _, head) = read(app).unwrap();
-        view(app).side(side).text.char_to_line(head)
-    };
-    // 窗口顶部是折叠的未改动内容：光标放在其后的第一行上。
-    assert!(app.place_read_caret());
-    assert!((140..150).contains(&line(&mut app)));
-    // 光标移进折叠的内容时该段展开；移出窗口时差异随之滚动。
-    keys(&mut app, "gg");
-    assert_eq!((line(&mut app), scroll(&app)), (0, 0.0));
-    keys(&mut app, "100j");
-    assert_eq!(line(&mut app), 100);
-    assert!(scroll(&app) > 0.0);
-    keys(&mut app, "gg");
-    assert_eq!((line(&mut app), scroll(&app)), (0, 0.0));
-    // 滚动命令滚动差异，光标留在窗口之内。
-    keys(&mut app, "<C-e><C-e>");
-    assert_eq!(scroll(&app), 2.0);
-    assert!(line(&mut app) >= 2);
-    keys(&mut app, "<C-d>");
-    assert!(scroll(&app) > 2.0);
-    // 放上的光标在窗口顶部的一行。
-    view(&mut app).read_selection = None;
-    paint(&mut app);
-    let top = scroll(&app);
-    assert!(app.place_read_caret());
-    assert!((line(&mut app) as f64 - top).abs() <= 1.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

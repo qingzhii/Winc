@@ -12,7 +12,13 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(all(unix, not(target_os = "macos")))]
+mod browser;
 pub(crate) mod info;
+#[cfg(windows)]
+mod registry;
+#[cfg(windows)]
+pub(crate) use registry::git_for_windows_installs;
 
 /// 返回「显示文件所在位置」按钮上的文字（按当前界面语言）。
 ///
@@ -52,20 +58,45 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
 
 /// 用默认浏览器打开本地网页 `path`。
 ///
-/// macOS 上交给系统中负责打开 `https` 链接的应用，因为 `.html` 文件的默认应用可能是编辑器；
-/// 其他平台上 `.html` 的默认应用通常是浏览器，因此按默认应用打开。
+/// 交给系统中负责打开 `https` 链接的应用，因为 `.html` 文件的默认应用可能是编辑器或本程序。
+/// 找不到这样的应用（Linux 上还包括启动失败）时退回文件的默认应用。查询关联、等待启动工具
+/// 都可能阻塞，应在后台线程调用。
 ///
 /// # Errors
 ///
-/// 无法启动系统的打开命令时返回 `io::Error`。
+/// 路径不在本机、无法启动应用，或者只能退回的默认应用正是本程序时返回 `io::Error`。
 pub fn open_in_browser(path: &Path) -> io::Result<()> {
     // 交给本机的程序，只接受本机路径：远端主机上的文件无法由本机的程序打开。
     winc_backend::ensure_local(path)?;
-    #[cfg(target_os = "macos")]
-    if let Some(browser) = crate::macos::default_browser() {
-        return spawn(Command::new("open").arg("-a").arg(browser).arg(path));
+    if cfg!(test) {
+        return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(browser) = objc2::rc::autoreleasepool(|_| crate::macos::default_browser()) {
+            return spawn(Command::new("open").arg("-a").arg(browser).arg(path));
+        }
+        open_with_default_app(path)
+    }
+    #[cfg(windows)]
+    {
+        crate::windows::open_in_browser(path)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        browser::open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     open_with_default_app(path)
+}
+
+/// 没有可用的浏览器、只能退回的文件默认应用又是本程序时的错误。
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn no_browser() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        winc_i18n::t!("preview-browser-none"),
+    )
 }
 
 /// 可以交给系统打开的链接协议。
@@ -245,7 +276,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
 pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
     // 交给本机的程序，只接受本机路径：远端主机上的文件无法由本机的程序打开。
     winc_backend::ensure_local(path)?;
-    if !path.exists() {
+    if path.symlink_metadata().is_err() {
         let folder = path.parent().unwrap_or(path);
         return open_with_default_app(folder);
     }
@@ -384,15 +415,23 @@ fn spawn(command: &mut Command) -> io::Result<()> {
 }
 
 /// 返回当前本地时间：年、月、日、时、分、秒。
+pub fn local_time() -> (i32, i32, i32, i32, i32, i32) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    local_time_at(
+        now.map_or(0, |d| d.as_secs())
+            .try_into()
+            .unwrap_or(i64::MAX),
+    )
+}
+
+/// 返回 Unix 秒 `secs` 在本机时区的时间：年、月、日、时、分、秒。夏令时按那一刻的规则算。
 #[cfg(unix)]
 #[allow(unsafe_code)] // localtime_r
-pub fn local_time() -> (i32, i32, i32, i32, i32, i32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs()) as libc::time_t;
+pub fn local_time_at(secs: i64) -> (i32, i32, i32, i32, i32, i32) {
+    let time = secs as libc::time_t;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: `localtime_r` 只读 `now`、只写传入的结构体，失败时返回空指针。
-    if unsafe { libc::localtime_r(&now, tm.as_mut_ptr()).is_null() } {
+    // SAFETY: `localtime_r` 只读 `time`、只写传入的结构体，失败时返回空指针。
+    if unsafe { libc::localtime_r(&time, tm.as_mut_ptr()).is_null() } {
         return (1970, 1, 1, 0, 0, 0);
     }
     // SAFETY: 调用成功时结构体已初始化。
@@ -401,15 +440,38 @@ pub fn local_time() -> (i32, i32, i32, i32, i32, i32) {
     (y, mo, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-/// 返回当前本地时间：年、月、日、时、分、秒。
+/// 返回 Unix 秒 `secs` 在本机时区的时间：年、月、日、时、分、秒。夏令时按那一刻的规则算。
 #[cfg(windows)]
-#[allow(unsafe_code)] // GetLocalTime
-pub fn local_time() -> (i32, i32, i32, i32, i32, i32) {
-    let mut t = std::mem::MaybeUninit::zeroed();
-    // SAFETY: `GetLocalTime` 只写传入的结构体，不会失败。
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(t.as_mut_ptr()) };
-    // SAFETY: 调用后结构体已初始化。
-    let t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { t.assume_init() };
+#[allow(unsafe_code)] // FileTimeToSystemTime、SystemTimeToTzSpecificLocalTime
+pub fn local_time_at(secs: i64) -> (i32, i32, i32, i32, i32, i32) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // FILETIME 从 1601 年起，以 100 纳秒为单位。
+    let Some(ticks) = (secs.checked_add(11_644_473_600))
+        .and_then(|s| u64::try_from(s).ok())
+        .and_then(|s| s.checked_mul(10_000_000))
+    else {
+        return (1970, 1, 1, 0, 0, 0);
+    };
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (
+        std::mem::MaybeUninit::<SYSTEMTIME>::zeroed(),
+        std::mem::MaybeUninit::<SYSTEMTIME>::zeroed(),
+    );
+    // SAFETY: 两个函数只读、写传入的结构体，失败时返回 0；第一个参数为空指针时按当前时区换算。
+    let ok = unsafe {
+        FileTimeToSystemTime(&file, utc.as_mut_ptr()) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), utc.as_ptr(), local.as_mut_ptr())
+                != 0
+    };
+    if !ok {
+        return (1970, 1, 1, 0, 0, 0);
+    }
+    // SAFETY: 调用成功时结构体已初始化。
+    let t = unsafe { local.assume_init() };
     let field = i32::from;
     let (y, mo, d) = (field(t.wYear), field(t.wMonth), field(t.wDay));
     (y, mo, d, field(t.wHour), field(t.wMinute), field(t.wSecond))

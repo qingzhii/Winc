@@ -1,5 +1,5 @@
-//! 设置页中的数值设置：字号、字重、不透明度、制表符长度、查找仓库的层数、等待模型响应的时间的
-//! 显示值和逐档调整。
+//! 设置页中的数值设置：字号、行高、字重、不透明度、制表符长度、查找仓库的层数、等待模型响应的
+//! 时间的显示值和逐档调整。
 
 use std::ops::RangeInclusive;
 
@@ -10,6 +10,9 @@ const OPACITY_STEP: f32 = 5.0;
 
 /// 设置页中字重每次调整的量。
 const FONT_WEIGHT_STEP: u16 = 100;
+
+/// 设置页中行高与字号之比每 1 倍分成的档数：每档 0.1 倍，12 号字下约 1 像素。
+const LINE_HEIGHT_DIVISIONS: f32 = 10.0;
 
 /// 设置页中等待模型响应的时间每次调整的量（秒）：取自调参，逐秒调整过细。
 const AI_TIMEOUT_STEP: u64 = 10;
@@ -32,6 +35,32 @@ fn step_weight(current: u16, up: bool, range: RangeInclusive<f32>) -> u16 {
     next.clamp(*range.start() as u16, *range.end() as u16)
 }
 
+/// 把行高与字号之比 `current` 调大（`up` 为 `true`）或调小一档，限制在
+/// [`Config::LINE_HEIGHT_RANGE`] 内。
+///
+/// 不在档位上的值（默认的 20/13、配置中写的 1.55）移到该方向上最近的一档。
+fn step_line_height(current: f32, up: bool) -> f32 {
+    // 按档位序号计算，结果与直接写出的小数相同（1.6 而非 1.6000001）；序号的浮点误差在
+    // 0.001 档以内时视为已在档位上。
+    let index = current * LINE_HEIGHT_DIVISIONS;
+    let next = if up {
+        (index + 1e-3).floor() + 1.0
+    } else {
+        (index - 1e-3).ceil() - 1.0
+    };
+    let range = Config::LINE_HEIGHT_RANGE;
+    (next / LINE_HEIGHT_DIVISIONS).clamp(*range.start(), *range.end())
+}
+
+/// 返回行高与字号之比的显示文字：保留两位小数，第二位为 0 时省去（`1.54`、`1.6`、`2.0`）。
+fn line_height_text(ratio: f32) -> String {
+    let mut text = format!("{ratio:.2}");
+    if text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
 impl App {
     /// 返回数值设置当前的显示值，以及是否已到范围的下限、上限（到限的一侧按钮变淡）。
     pub(crate) fn setting_value(&self, setting: Setting) -> (String, bool, bool) {
@@ -40,13 +69,20 @@ impl App {
                 self.config.editor_size.unwrap_or(CODE_FONT),
                 Config::EDITOR_SIZE_RANGE,
             ),
+            Setting::EditorLineHeight => (
+                self.config.editor_line_height.unwrap_or(LINE_HEIGHT_RATIO),
+                Config::LINE_HEIGHT_RANGE,
+            ),
             Setting::UiSize => (
                 self.config.ui_size.unwrap_or(UI_FONT),
                 Config::UI_SIZE_RANGE,
             ),
-            Setting::FontWeight => (f32::from(self.font_weight()), Config::FONT_WEIGHT_RANGE),
+            Setting::FontWeight => (
+                f32::from(ui_font_weight(&self.config)),
+                Config::FONT_WEIGHT_RANGE,
+            ),
             Setting::EditorFontWeight => (
-                f32::from(self.editor_font_weight()),
+                f32::from(editor_font_weight(&self.config)),
                 Config::FONT_WEIGHT_RANGE,
             ),
             Setting::BackgroundOpacity => (
@@ -58,7 +94,7 @@ impl App {
                 Config::EDITOR_SIZE_RANGE,
             ),
             Setting::TerminalFontWeight => (
-                f32::from(self.terminal_font_weight()),
+                f32::from(terminal_font_weight(&self.config)),
                 Config::FONT_WEIGHT_RANGE,
             ),
             Setting::MarkdownSize => (
@@ -80,20 +116,26 @@ impl App {
             _ => return (String::new(), true, true),
         };
 
-        (
-            format!("{value:.0}"),
-            value <= *range.start(),
-            value >= *range.end(),
-        )
+        let text = match setting {
+            Setting::EditorLineHeight => line_height_text(value),
+            _ => format!("{value:.0}"),
+        };
+        (text, value <= *range.start(), value >= *range.end())
     }
 
-    /// 对字号、Tab 宽度这类数值设置加一（`up` 为 `true`）或减一，并写回配置。
+    /// 把字号、行高、制表符长度这类数值设置调大（`up` 为 `true`）或调小一档，并写回配置。
     pub(in crate::app) fn settings_adjust(&mut self, setting: Setting, up: bool) {
         match setting {
             Setting::EditorSize => {
                 let current = self.config.editor_size.unwrap_or(CODE_FONT);
                 self.config.editor_size = Some(step(current, up, Config::EDITOR_SIZE_RANGE));
                 self.apply_fonts().ok();
+            }
+            // 只改行高，无需重新加载字体。
+            Setting::EditorLineHeight => {
+                let current = self.config.editor_line_height.unwrap_or(LINE_HEIGHT_RATIO);
+                self.config.editor_line_height = Some(step_line_height(current, up));
+                self.apply_font_sizes();
             }
             Setting::UiSize => {
                 let current = self.config.ui_size.unwrap_or(UI_FONT);
@@ -102,20 +144,20 @@ impl App {
             }
             // 配置中的值不在档位上时，移到该方向上最近的一档。
             Setting::FontWeight => {
-                let current = self.font_weight();
+                let current = ui_font_weight(&self.config);
                 let next = step_weight(current, up, Config::FONT_WEIGHT_RANGE);
                 self.config.ui_font_weight = (next != Config::FONT_WEIGHT).then_some(next);
                 self.apply_fonts().ok();
             }
             Setting::EditorFontWeight => {
-                let current = self.editor_font_weight();
+                let current = editor_font_weight(&self.config);
                 let next = step_weight(current, up, Config::FONT_WEIGHT_RANGE);
                 self.config.editor_font_weight = (next != Config::FONT_WEIGHT).then_some(next);
                 self.apply_fonts().ok();
             }
             // 与终端字号相同：调整后写入配置，不再随编辑区字重变化。
             Setting::TerminalFontWeight => {
-                let current = self.terminal_font_weight();
+                let current = terminal_font_weight(&self.config);
                 let next = step_weight(current, up, Config::FONT_WEIGHT_RANGE);
                 self.config.terminal_font_weight = Some(next);
                 self.apply_fonts().ok();

@@ -256,7 +256,7 @@ impl App {
             .frame
             .renderer
             .as_ref()
-            .map_or(1.0, Renderer::scale_factor);
+            .map_or(1.0, |renderer| renderer.scale());
         let point = (
             touch.location.x as f32 / scale,
             touch.location.y as f32 / scale,
@@ -321,10 +321,16 @@ impl App {
     }
 
     fn start_touch_window(&mut self, (x, y): Point, operation: WindowTouch) {
-        if operation == WindowTouch::Move
-            && self.title_bar_pressed(x, y)
-            && self.title_bar_zooms_at(x)
-        {
+        // 开启设置时双击标签区的空白处新建未命名文件，全屏时同样可用。
+        let double = operation == WindowTouch::Move && self.title_bar_pressed(x, y);
+        if double && self.title_bar_new_file(x, y) {
+            return;
+        }
+        // 全屏的窗口不能移动、改变大小，也不响应顶栏的双击。
+        if self.window.fullscreen {
+            return;
+        }
+        if double && self.title_bar_zooms_at(x) {
             self.title_bar_double_click();
             return;
         }
@@ -389,7 +395,7 @@ impl App {
                     .frame
                     .renderer
                     .as_ref()
-                    .map_or(1.0, Renderer::scale_factor);
+                    .map_or(1.0, |renderer| renderer.scale());
                 self.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
                     f64::from(delta.0 * scale),
                     f64::from(delta.1 * scale),

@@ -11,8 +11,6 @@ use crate::app::{AlertPart, AlertParts, InAppAlert};
 const PAD: f32 = SETTINGS_PAD;
 /// 按钮的高度（逻辑像素）。
 const BUTTON_H: f32 = SETTINGS_CONTROL_H;
-/// 按钮文字两边的留白（逻辑像素）；按钮至少与对话框的按钮一样宽（`DIALOG_BUTTON_W`）。
-const BUTTON_PAD: f32 = 14.0;
 /// 相邻两个按钮的间距（逻辑像素）。
 const BUTTON_GAP: f32 = 8.0;
 /// 主句、说明一行的高度（逻辑像素）。
@@ -32,7 +30,7 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         draw_card_ghost(app, frame, Card::Alert);
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let window = app.layout.window;
     let (size, small) = (app.fonts.ui, app.fonts.ui_small);
     let width = (natural_width(frame, (size, small), alert) + 2.0 * PAD)
@@ -82,7 +80,7 @@ fn draw_contents(
     let Some(alert) = app.overlays.alert.as_ref() else {
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let size = app.fonts.ui;
     let text_w = card.w - 2.0 * PAD;
     draw_card(frame, p, card, RADIUS_CARD, p.editor_bg);
@@ -108,8 +106,7 @@ fn draw_contents(
     let mut right = card.right() - PAD;
     let mut buttons = Vec::with_capacity(alert.buttons.len());
     for (i, button) in alert.buttons.iter().enumerate() {
-        let w = (frame.measure(FontKind::Ui, size, &button.title) + 2.0 * BUTTON_PAD)
-            .max(DIALOG_BUTTON_W);
+        let w = fitted_button_w(frame, size, &button.title);
         let rect = Rect::new(right - w, row_y, w, BUTTON_H);
         right = rect.x - BUTTON_GAP;
         let hovered = alert.hover == Some(AlertPart::Button(i));
@@ -126,7 +123,7 @@ fn draw_contents(
 
     // 勾选框在按钮那一行的左边。
     let checkbox = alert.suppression.as_ref().map(|text| {
-        let w = frame.measure(FontKind::Ui, size, text);
+        let w = frame.measure(Font::ui(size), text);
         let row = Rect::new(
             card.x + PAD,
             row_y,
@@ -146,18 +143,16 @@ fn draw_contents(
 fn natural_width(frame: &mut Frame<'_>, (size, small): (f32, f32), alert: &InAppAlert) -> f32 {
     let mut widest = |size: f32, text: &str| {
         (text.split('\n'))
-            .map(|line| frame.measure(FontKind::Ui, size, line))
+            .map(|line| frame.measure(Font::ui(size), line))
             .fold(0.0, f32::max)
     };
     let text = widest(size, &alert.message).max(widest(small, &alert.detail));
     let buttons: f32 = (alert.buttons.iter())
-        .map(|b| {
-            (frame.measure(FontKind::Ui, size, &b.title) + 2.0 * BUTTON_PAD).max(DIALOG_BUTTON_W)
-        })
+        .map(|b| fitted_button_w(frame, size, &b.title))
         .sum::<f32>()
         + BUTTON_GAP * alert.buttons.len().saturating_sub(1) as f32;
     let checkbox = (alert.suppression.as_deref()).map_or(0.0, |text| {
-        frame.measure(FontKind::Ui, size, text) + 20.0 + 2.0 * BUTTON_GAP
+        frame.measure(Font::ui(size), text) + 20.0 + 2.0 * BUTTON_GAP
     });
     text.max(buttons + checkbox)
 }

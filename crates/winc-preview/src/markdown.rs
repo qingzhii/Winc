@@ -9,9 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 
-use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd,
-};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Tag, TagEnd};
 
 /// 行内图片在 [`Inline::text`] 里占的字符；第 n 个此字符对应 [`Inline::images`] 的第 n 项。
 pub const IMAGE_MARK: char = '\u{FFFC}';
@@ -44,6 +42,16 @@ pub struct LeafRange {
     pub table: bool,
 }
 
+/// 段落和列表项中单个换行（软换行）的显示方式；标题、表格中总是按空格连接。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SoftBreaks {
+    /// 显示为换行，与原文的行对应。
+    #[default]
+    Lines,
+    /// 按空格连接，中日韩文字之间不加空格；行尾两个空格或反斜杠才换行（严格换行）。
+    Joined,
+}
+
 /// 解析完成的 Markdown 文档。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Markdown {
@@ -73,6 +81,8 @@ pub struct Markdown {
     has_toc: bool,
     /// 是否已通过 [`Markdown::with_blank_lines`] 插入块间空行段落。
     blank_lines: bool,
+    /// 解析时软换行的显示方式，局部重解析沿用。
+    soft_breaks: SoftBreaks,
 }
 
 /// 文字与原文的对照：文字中的字节偏移对应原文中的哪个字节偏移。
@@ -565,16 +575,20 @@ impl Inline {
     }
 }
 
-/// 解析 `text`。
+/// 解析 `text`，软换行显示为换行。
 pub fn parse(text: &str) -> Markdown {
-    let options = options();
+    parse_with(text, SoftBreaks::Lines)
+}
+
+/// 解析 `text`，软换行按 `soft_breaks` 显示。
+pub fn parse_with(text: &str, soft_breaks: SoftBreaks) -> Markdown {
     let mut builder = Builder {
         source: text,
+        soft_breaks,
         ..Builder::default()
     };
-    // `\(…\)`、`\[…\]` 和公式环境换成等长的 `$$` 后解析，位置仍按原文。
-    let masked = delims::mask(text);
-    for (event, range) in Parser::new_ext(&masked, options).into_offset_iter() {
+    let input = emphasis::Input::new(text);
+    for (event, range) in input.events() {
         // 顶层段落开头的 1–3 个空格不属于段落（CommonMark 4.8）；段落的范围从行首算起，段首
         // 输入的空格仍属于该段落，光标在其中有位置。
         let block_start =
@@ -602,9 +616,10 @@ pub fn parse(text: &str) -> Markdown {
         {
             builder.start_at = block_start;
         }
+        let is_task_marker = matches!(event, Event::TaskListMarker(_));
         (builder.start, builder.cursor, builder.end) = (block_start, range.start, range.end);
         builder.event(event);
-        if builder.inline.is_some() {
+        if builder.inline.is_some() && !is_task_marker {
             let leaf = builder.leaf.get_or_insert(block_start..range.end);
             *leaf = leaf.start.min(block_start)..leaf.end.max(range.end);
         }
@@ -650,6 +665,8 @@ struct Builder<'s> {
     end: usize,
     /// 最近一个软换行在原文中的位置：换成的换行或空格对应这里。
     soft_at: usize,
+    /// 段落、列表项中软换行的显示方式。
+    soft_breaks: SoftBreaks,
     /// 正在收集的代码块与原文的对照。
     code_map: SourceMap,
     root: Vec<Block>,
@@ -763,7 +780,8 @@ impl Builder<'_> {
         }
         let style = self.style();
         let soft_at = self.soft_at;
-        let lines = matches!(self.inline, Some((Leaf::Paragraph | Leaf::Loose, _)));
+        let lines = self.soft_breaks == SoftBreaks::Lines
+            && matches!(self.inline, Some((Leaf::Paragraph | Leaf::Loose, _)));
         let inline = self.inline();
         let joined =
             inline.text.chars().next_back().is_some_and(is_cjk) && next.is_some_and(is_cjk);
@@ -835,32 +853,6 @@ impl Builder<'_> {
         if !self.in_html {
             self.leaves.pop();
         }
-    }
-
-    /// 只有记号的列表项（`- `、`1. `、`- [ ] `）中放一个空段落，位于记号所在行的末尾；返回该项
-    /// 是否为记号之后没有空格的空项（见 [`Item::bare`]）。
-    ///
-    /// 可编辑的预览中光标需要落在某个叶子块里：回车续出的新项在输入文字之前是空项，没有这个
-    /// 空段落时光标只能归到下一项，该项改为显示原文，新项和下一项的原文混在一起。
-    fn empty_item(&mut self) -> bool {
-        let Some(Container::Item(task, blocks)) = self.stack.last() else {
-            return false;
-        };
-        if !blocks.is_empty() || self.in_html {
-            return false;
-        }
-        let task = task.is_some();
-        let item = &self.source[self.start..self.end.max(self.start)];
-        let line = item.find('\n').unwrap_or(item.len());
-        let text = item[..line].trim_end_matches('\r');
-        let at = self.start + text.len();
-        let marker = text.trim_start();
-        if !task && !marker.is_empty() && !marker.ends_with([' ', '\t']) {
-            self.literal(at - marker.len()..at);
-            return true;
-        }
-        self.anchor(at);
-        false
     }
 
     /// 在当前容器中放一个空段落，原文位置为 `at`：没有内容的列表项、引用中光标据此定位。
@@ -1026,6 +1018,9 @@ impl Builder<'_> {
                 if let Some(Container::Item(task, _)) = self.stack.last_mut() {
                     *task = Some((checked, self.start));
                 }
+                // 松散任务列表会先产生包含 `[ ]` 的段落事件，重置叶子范围，使其与紧凑列表一致
+                // 从任务正文开始，避免实时编辑时重复显示 `[ ]`。
+                self.leaf = None;
             }
         }
     }
@@ -1162,11 +1157,14 @@ impl Builder<'_> {
                         Some(table) => table,
                         // 语言为 math 的围栏代码块是单独成行的公式。
                         None if lang.eq_ignore_ascii_case("math") => Block::Math(text, self.start),
-                        None => Block::Code {
-                            lang,
-                            text,
-                            map: std::mem::take(&mut self.code_map),
-                        },
+                        None => {
+                            let mut map = std::mem::take(&mut self.code_map);
+                            // 空围栏代码块没有代码行，仍记下围栏起点以便定位其后的空行与光标。
+                            if map.is_empty() && !self.in_html {
+                                map.push(0, self.start, 0);
+                            }
+                            Block::Code { lang, text, map }
+                        }
                     };
                     self.push_block(block);
                 }
@@ -1319,12 +1317,7 @@ impl Builder<'_> {
             .root
             .iter()
             .zip(&self.ranges)
-            .map(|(block, range)| {
-                let mut hasher = DefaultHasher::new();
-                block.hash(&mut hasher);
-                source.get(range.clone()).hash(&mut hasher);
-                hasher.finish()
-            })
+            .map(|(block, range)| block_hash(block, source.get(range.clone())))
             .collect();
         // 按起点排好，去掉落在前一个里面的（HTML 块里写的 Markdown 段落）。
         self.leaves
@@ -1348,6 +1341,7 @@ impl Builder<'_> {
             has_link_defs: incremental::has_link_ref_defs(source),
             has_toc,
             blank_lines: false,
+            soft_breaks: self.soft_breaks,
         }
     }
 
@@ -1363,6 +1357,15 @@ impl Builder<'_> {
         };
         self.end(tag);
     }
+}
+
+/// 计算顶层块及其对应原文的哈希：只改了标记（列表记号、缩进）时内容不变，块里记下的
+/// 原文位置却变了，因此将原文一并计入。
+pub(super) fn block_hash(block: &Block, source: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    block.hash(&mut hasher);
+    source.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 给标题生成锚点的规则：转成小写，空格换成 `-`，去掉其他标点（保留 `-`、`_`）。
@@ -1457,15 +1460,19 @@ mod blank;
 pub mod cells;
 mod delims;
 mod emoji;
+mod emphasis;
 pub mod enter;
 pub mod format;
 pub mod from_html;
 mod front;
 mod html;
 mod incremental;
+mod item;
+mod list;
 mod mark;
 mod shrink;
 pub mod syntax;
+mod table_math;
 mod toc;
 pub(crate) use html::named_entity;
 use syntax::{link_url, options};
@@ -1474,6 +1481,7 @@ pub mod mermaid;
 pub mod paragraph;
 pub mod resize;
 mod sections;
+pub use list::{ListItems, OrderedList, split_list_items};
 pub use sections::Section;
 #[cfg(test)]
 mod corpus;

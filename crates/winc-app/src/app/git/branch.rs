@@ -1,9 +1,9 @@
 //! Git 的分支操作：点提交视图的分支行、状态栏的分支名打开分支选择器（见 `picker`）。
 //!
 //! 提交视图标题行的「⋯」里有获取、拉取、推送、新建分支、新建工作树和储藏；每个分支另有操作菜单：
-//! 签出、在新工作树中签出、从这里新建分支、合并到当前分支、变基、删除。操作都在后台运行，同一时刻
-//! 只做一件，运行期间状态栏的分支名后面显示在做什么；做完在状态栏说结论（失败时右上角说原因）、
-//! 刷新仓库状态，并重新读被改动过的文件。
+//! 签出、在新工作树中签出、从这里新建分支、拉取、推送、合并到当前分支、变基、删除。操作都在
+//! 后台运行，同一时刻只做一件，运行期间状态栏的分支名后面显示在做什么；做完在状态栏说结论（失败
+//! 时右上角说原因）、刷新仓库状态，并重新读被改动过的文件。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,15 +42,29 @@ pub enum BranchOp {
     CopyName,
     /// 删除（先确认；未合并的再确认一次才强制删除）。
     Delete,
-    /// 和当前分支比较：打开日志，列出从当前分支到它改了的文件。
+    /// 和当前分支比较：打开日志，列出一方自分叉以来的改动（见 `App::git_compare_branch`）。
     Compare,
+    /// 拉取：当前分支按设置拉取，其他分支快进到上游。
+    Pull,
+    /// 推送到上游，没有上游时发布。
+    Push,
+    /// 在浏览器中打开远程仓库里的这个分支（本地分支是它的上游）。
+    OpenInBrowser,
+    /// 复制远程仓库里这个分支的网页链接。
+    CopyWebLink,
 }
 
 impl BranchOp {
-    /// 操作菜单的各组，顺序就是菜单里的顺序：切换和新建、比较、合到当前分支、重命名和复制、删除。
-    const GROUPS: [&[BranchOp]; 4] = [
+    /// 操作菜单的各组，顺序就是菜单里的顺序：切换和新建、比较和网页、拉取和推送、合到当前
+    /// 分支、重命名和复制、删除。
+    const GROUPS: [&[BranchOp]; 5] = [
         &[BranchOp::Checkout, BranchOp::NewWorktree, BranchOp::NewFrom],
-        &[BranchOp::Compare],
+        &[
+            BranchOp::Compare,
+            BranchOp::OpenInBrowser,
+            BranchOp::CopyWebLink,
+        ],
+        &[BranchOp::Pull, BranchOp::Push],
         &[BranchOp::Merge, BranchOp::Rebase],
         &[BranchOp::Rename, BranchOp::CopyName, BranchOp::Delete],
     ];
@@ -67,6 +81,10 @@ impl BranchOp {
             BranchOp::CopyName => t!("git-branch-copy-name"),
             BranchOp::Delete => t!("git-branch-delete"),
             BranchOp::Compare => t!("git-branch-compare-with-current"),
+            BranchOp::Pull => t!("menu-git-pull"),
+            BranchOp::Push => t!("menu-git-push"),
+            BranchOp::OpenInBrowser => t!("git-open-in-browser"),
+            BranchOp::CopyWebLink => t!("git-copy-web-link"),
         }
     }
 }
@@ -218,6 +236,8 @@ pub(crate) struct BranchState {
     pub(in crate::app) remember: Option<Arc<AtomicBool>>,
     /// 用户是否取消了当前操作的输入请求；为真时该操作的失败不按错误提示。
     pub(in crate::app) declined: bool,
+    /// 可以取消的操作（克隆）的编号及其取消标记；操作结束时清除。
+    pub(in crate::app) cancel: Option<(u64, winc_editor::format::Cancel)>,
     /// 登录对话框中填写的密码、提问的来源及其远程地址，用于答复同一来源随后的密码请求，
     /// 该来源结束时清除。
     pub(in crate::app) password: Option<(super::question::Asker, String, String)>,
@@ -234,6 +254,7 @@ impl Default for BranchState {
             asking: None,
             remember: None,
             declined: false,
+            cancel: None,
             password: None,
         }
     }
@@ -322,22 +343,33 @@ pub(crate) fn stash_ops(index: usize, busy: bool) -> Vec<MenuEntry> {
 
 /// 全部储藏的菜单，每条一个子菜单（见 [`stash_ops`]）：提交视图里储藏多到列不下时弹出。
 pub(crate) fn stash_menu(stashes: &[Stash], busy: bool) -> Vec<MenuEntry> {
-    (stashes.iter().enumerate())
+    let mut menu: Vec<_> = stashes
+        .iter()
+        .enumerate()
         .map(|(i, stash)| MenuEntry::Submenu(stash_title(stash), stash_ops(i, busy)))
-        .collect()
+        .collect();
+    if !stashes.is_empty() {
+        menu.push(MenuEntry::Separator);
+        menu.push(MenuEntry::Item(MenuCommand::GitDropAllStashes, !busy));
+    }
+    menu
 }
 
 /// 分支选择器里第 `index` 个分支的操作菜单：按 `BranchOp::GROUPS` 分组，组之间有分隔线。
 ///
-/// `branches` 是本地分支在前、远程分支在后的列表，当前分支只能从它新建分支、重命名和
-/// 复制名字；`held` 是被别的工作树签出的本地分支，它们的「签出」是切到那个工作树，不能
-/// 删除；`stale` 是被目录已经不在的工作树占着的分支，git 仍然不允许签出、删除，要先清理。
+/// `branches` 是本地分支在前、远程分支在后的列表，当前分支只能从它新建分支、拉取、推送、
+/// 重命名和复制名字；`held` 是被别的工作树签出的本地分支，它们的「签出」是切到那个工作树，
+/// 不能删除、拉取；`stale` 是被目录已经不在的工作树占着的分支，git 仍然不允许签出、删除，要先
+/// 清理。仓库没有远程（`has_remotes` 为假）时没有「拉取」；远程仓库没有网页（`web` 为假）时
+/// 没有「在浏览器中打开」和「复制网页链接」。
 pub(crate) fn branch_ops(
     index: usize,
     branches: &[Branch],
     held: &[&str],
     stale: &[&str],
     busy: bool,
+    has_remotes: bool,
+    web: bool,
 ) -> Vec<MenuEntry> {
     use MenuCommand::GitBranch;
     let Some(branch) = branches.get(index) else {
@@ -349,11 +381,22 @@ pub(crate) fn branch_ops(
             .iter()
             .copied()
             .filter(|op| match op {
-                // 当前分支只能从它新建分支、重命名和复制名字，不能签出、合并、变基、删除自己。
+                BranchOp::Pull if !has_remotes => false,
+                // 远程仓库有网页、分支在远程仓库里（远程分支，或有上游的本地分支）时才有网页。
+                BranchOp::OpenInBrowser | BranchOp::CopyWebLink => {
+                    web && (branch.remote || branch.upstream.is_some())
+                }
+                // 当前分支不能签出、合并、变基、删除自己。
                 _ if branch.current => matches!(
                     op,
-                    BranchOp::NewFrom | BranchOp::Rename | BranchOp::CopyName
+                    BranchOp::NewFrom
+                        | BranchOp::Pull
+                        | BranchOp::Push
+                        | BranchOp::Rename
+                        | BranchOp::CopyName
                 ),
+                // 远程分支不在这里拉取、推送。
+                BranchOp::Pull | BranchOp::Push => !branch.remote,
                 // 已经在其他工作树里签出着、又是当前分支（`origin/main` 在 `main` 上）：
                 // 不能再签出该分支。
                 BranchOp::NewWorktree => {
@@ -372,9 +415,11 @@ pub(crate) fn branch_ops(
                 let enabled = match op {
                     BranchOp::Delete => !busy && !elsewhere && !gone,
                     // 复制名字不改仓库，忙的时候也能点。
-                    BranchOp::CopyName => true,
+                    BranchOp::CopyName | BranchOp::OpenInBrowser | BranchOp::CopyWebLink => true,
                     BranchOp::Checkout if elsewhere => true,
                     BranchOp::Checkout if gone => false,
+                    // 没有上游（含上游已被删除）时无从拉取；在其他工作树签出的分支 git 不允许更新。
+                    BranchOp::Pull => !busy && branch.upstream.is_some() && !elsewhere,
                     _ => !busy,
                 };
                 MenuEntry::Item(GitBranch(op, index), enabled)
@@ -402,6 +447,18 @@ pub(crate) fn local_name(branch: &Branch) -> &str {
     } else {
         &branch.name
     }
+}
+
+/// 把上游「远程名/分支名」拆成（远程，分支）；远程名可含 `/`，按已知远程名匹配最长的一个。
+pub(crate) fn split_upstream<'a>(
+    upstream: &'a str,
+    remotes: &'a [String],
+) -> Option<(&'a str, &'a str)> {
+    remotes
+        .iter()
+        .filter(|r| upstream.starts_with(&format!("{r}/")))
+        .max_by_key(|r| r.len())
+        .map(|r| (r.as_str(), &upstream[r.len() + 1..]))
 }
 
 /// 储藏在菜单里的名字：git 记下的说明去掉「On main: 」这样的开头。
@@ -583,8 +640,30 @@ impl App {
                 self.set_clipboard(name, false);
             }
             BranchOp::Delete => self.confirm_delete_branch(name),
-            BranchOp::Compare => self.git_compare_branch(&name),
+            BranchOp::Compare => {
+                let kind = if branch.remote { "remotes" } else { "heads" };
+                self.git_compare_branch(format!("refs/{kind}/{name}"), name, false);
+            }
+            BranchOp::OpenInBrowser | BranchOp::CopyWebLink => {
+                if let Some(url) = self.branch_web_link(&branch) {
+                    self.open_web_link(url, op == BranchOp::CopyWebLink);
+                }
+            }
+            BranchOp::Pull => self.pull_branch(branch),
+            BranchOp::Push => self.ask_push_branch(branch),
         }
+    }
+
+    /// 拉取本地分支 `branch`：当前分支与提交视图「⋯」里的「拉取」相同，其他分支快进到上游
+    /// （见 `Git::fast_forward`），不能快进时说明原因。
+    fn pull_branch(&mut self, branch: Branch) {
+        if branch.current {
+            self.run_branch_command(MenuCommand::GitPull);
+            return;
+        }
+        let name = branch.name;
+        let what = t!("git-op-pull-branch", name = name.as_str());
+        self.git_operate(what, move |git, root| git.fast_forward(root, &name));
     }
 
     /// 储藏工作区和暂存区里的改动（含未跟踪的文件），再切换到 `branch`。
@@ -853,6 +932,15 @@ impl App {
     pub(in crate::app) fn poll_branch_ops(&mut self) {
         while let Ok(done) = self.git.branch.results.1.try_recv() {
             self.end_git_questions(done.id);
+            if self
+                .git
+                .branch
+                .cancel
+                .as_ref()
+                .is_some_and(|(id, _)| *id == done.id)
+            {
+                self.git.branch.cancel = None;
+            }
             // 做的时候换了目录（换的时候 `running` 已经清掉，见 `git_folder_changed`）：只说一声在
             // 哪个仓库里做完了；新建的工作树仍然打开，检查完的不再移除。换回原来的目录、又起了新
             // 操作时根目录对得上但不是正在做的这个，同样按旧结果处理，不清掉新操作的 `running`。

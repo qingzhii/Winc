@@ -125,3 +125,20 @@ fn the_composition_caret_follows_the_input_method() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回归：Wayland 上窗口重新获得键盘焦点后，输入法的候选窗不再出现在光标处。
+#[test]
+fn the_candidate_area_is_sent_again_once_the_input_method_is_enabled() {
+    use winit::event::Ime;
+
+    let dir = sample_folder("ime-enabled");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    paint(&mut app);
+    assert!(app.ime.cursor.is_some());
+    app.ime.last_area = app.ime.cursor;
+
+    app.on_ime(Ime::Enabled);
+    assert_eq!(app.ime.last_area, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

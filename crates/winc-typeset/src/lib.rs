@@ -9,9 +9,9 @@ use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use cpui_render::{Color, Font, FontKind, Frame, Rect, Stroke};
 use winc_preview::image::{Picture, Pixels};
 use winc_preview::markdown::{Alert, Align, Block, Inline, Item as ListItem, SourceMap, Style};
-use winc_render::{Color, Faux, FontKind, Frame, Rect, Stroke};
 use winc_syntax::TokenKind;
 
 /// 一张图片的状态。
@@ -45,10 +45,14 @@ mod inline;
 mod math;
 mod memo;
 mod raw;
+mod slice;
 mod table;
+mod words;
 
+pub use code::runs_in_terminal;
 pub use memo::Memo;
 pub use memo::{key as memo_key, shift};
+pub use slice::TextSlice;
 
 /// 一个排好版的顶层块：要画的项，坐标相对块的左上角。
 #[derive(Default)]
@@ -189,7 +193,7 @@ impl LaidBlock {
             _ => None,
         });
         let links = self.items.iter().filter_map(|item| match item {
-            Item::Link { rect, url } => Some((Arc::clone(url), rect.y, rect.h)),
+            Item::Link { rect, url, .. } => Some((Arc::clone(url), rect.y, rect.h)),
             _ => None,
         });
         LaidBlock {
@@ -215,7 +219,7 @@ impl LaidBlock {
         let kept = self.shed.iter().flat_map(|shed| shed.links.iter());
         let kept = kept.map(|(u, y, h)| (&**u, *y, *h));
         let drawn = self.items.iter().filter_map(|item| match item {
-            Item::Link { rect, url } => Some((&**url, rect.y, rect.h)),
+            Item::Link { rect, url, .. } => Some((&**url, rect.y, rect.h)),
             _ => None,
         });
         let mut links = kept.chain(drawn);
@@ -269,7 +273,9 @@ impl Item {
     /// 上下边缘（块里的坐标）；文字算上选中时铺底色的范围。
     pub fn span_y(&self) -> (f32, f32) {
         match self {
-            Item::Text { baseline, size, .. } => (baseline - size * 1.2, baseline + size * 0.5),
+            Item::Text { baseline, font, .. } => {
+                (baseline - font.size * 1.2, baseline + font.size * 0.5)
+            }
             Item::Fill { rect, .. }
             | Item::Corners { rect, .. }
             | Item::Image { rect, .. }
@@ -395,14 +401,10 @@ pub enum Item {
         x: f32,
         /// 基线相对顶层块左上角的纵坐标。
         baseline: f32,
-        /// 文字内容。
-        text: Arc<str>,
-        /// 字体。
-        font: FontKind,
-        /// 模拟的粗体与斜体。
-        faux: Faux,
-        /// 字号（逻辑像素）。
-        size: f32,
+        /// 文字内容：段落中的文字共享整段，绘制时用 [`TextSlice::draw`]。
+        text: TextSlice,
+        /// 字体：种类、字号（逻辑像素）与粗体、斜体。
+        font: Font,
         /// 颜色。
         color: Color,
         /// 能选中时在块文字里的位置；列表记号这类不算文字的为 `None`。
@@ -443,6 +445,8 @@ pub enum Item {
         rect: Rect,
         /// 链接的地址。
         url: Arc<str>,
+        /// 跨越所有折行的链接文字。预览控件为 `None`。
+        text: Option<Arc<str>>,
     },
     /// 点击时光标移到原文 `at` 处的范围，不画：单独成行的公式中没有可定位的文字。
     ///
@@ -464,7 +468,8 @@ pub enum Item {
     },
     /// 代码块的范围和内容：鼠标悬停时右上角显示复制按钮。
     ///
-    /// `diagram` 为真时表示 mermaid 图的范围和源码，复制按钮左侧另显示全屏按钮。
+    /// `diagram` 为真时表示 mermaid 图的范围和源码，复制按钮左侧另显示全屏按钮；`command` 为真时
+    /// 复制按钮左侧另显示「在终端中运行」按钮。
     Code {
         /// 范围。
         rect: Rect,
@@ -472,6 +477,8 @@ pub enum Item {
         text: Arc<str>,
         /// 是否为 mermaid 图。
         diagram: bool,
+        /// 是否为在终端里运行的命令（见 [`runs_in_terminal`]）。
+        command: bool,
     },
     /// 表格的范围和单元格。
     ///
@@ -483,6 +490,8 @@ pub enum Item {
         rect: Rect,
         /// 光标所在列的对齐方式。
         align: Option<Align>,
+        /// 光标位于隐藏的单元格前缀时的原文位置和内容起点，均为相对顶层块的字节偏移。
+        caret_prefix: Option<(usize, usize)>,
         /// 各列的宽度。
         cols: Arc<[f32]>,
         /// 各行的高度。
@@ -525,6 +534,8 @@ impl Item {
                     grow(bx, by, 0.0);
                 }
                 Stroke::Circle(cx, cy, r) | Stroke::Arc(cx, cy, r, ..) => grow(cx, cy, r),
+                // 排版只产生上面三种线。
+                _ => {}
             }
         }
         let half = width / 2.0;
@@ -637,6 +648,8 @@ pub struct Cx<'a, 'f> {
     pub frame: &'a mut Frame<'f>,
     /// 正文字号（逻辑像素），标题、代码按它缩放。
     pub base: f32,
+    /// 正文的字体种类：应用用 `FontSet::add` 注册的正文字体。
+    pub prose: FontKind,
     /// 返回语法标记对应的颜色，用于代码的高亮。
     pub token: &'a dyn Fn(TokenKind) -> Color,
     /// 编辑区的底色，图的填充色由它与强调色混合得到。
@@ -677,7 +690,7 @@ pub struct Cx<'a, 'f> {
     pub toggles: HashMap<u64, u32>,
     /// 比正文一栏宽的表格可以占用的两侧留白（左，右）（逻辑像素），不占用时为 0。
     ///
-    /// 列宽不受影响，只决定表格摆在哪里、超出多少才横向滚动；左侧只用于不缩进的表格。
+    /// 留白计入列宽分配及横向滚动的显示区域。左侧只用于不缩进的表格。
     pub bleed: (f32, f32),
 }
 
@@ -1117,17 +1130,15 @@ impl Cx<'_, '_> {
     ) {
         let size = self.base;
         let baseline = baseline.unwrap_or_else(|| {
-            let m = self.frame.metrics(FontKind::Prose, size);
+            let m = self.frame.metrics(Font::new(self.prose, size));
             y + (size * 1.5 - m.ascent - m.descent) / 2.0 + m.ascent
         });
-        let w = self.frame.measure(FontKind::Prose, size, marker);
+        let w = self.frame.measure(Font::new(self.prose, size), marker);
         out.push(Item::Text {
             x: content_x - size * 0.4 - w,
             baseline,
             text: marker.into(),
-            font: FontKind::Prose,
-            faux: Faux::default(),
-            size,
+            font: Font::new(self.prose, size),
             color,
             span: None,
         });
@@ -1202,8 +1213,10 @@ impl Cx<'_, '_> {
             if i > 0 {
                 top += base * LIST_GAP;
             }
-            // 记号之后没有空格的空项：记号按文字排在列表的左边缘，不画圆点和序号。
-            let (item_x, item_room) = if item.bare {
+            // 记号后面没有空格的空项，或光标在记号上、记号随正文显示为原文时：按文字排在列表的
+            // 左边缘，不画圆点、序号和勾选框。
+            let raw_marker = item.bare || self.shows_list_marker(item);
+            let (item_x, item_room) = if raw_marker {
                 (x, width)
             } else {
                 (content_x, room)
@@ -1212,7 +1225,7 @@ impl Cx<'_, '_> {
             first_baseline = first_baseline.or(flow.first_baseline);
             let baseline = flow.first_baseline;
             match (item.task, start) {
-                _ if item.bare => {}
+                _ if raw_marker => {}
                 (Some(checked), _) => {
                     let size = (base * 0.85).round();
                     let line_mid = baseline.map_or(top + base * 0.75, |b| b - base * 0.35);
@@ -1254,7 +1267,7 @@ impl Cx<'_, '_> {
     /// 文字后新段落的位置相同，输入第一个字时内容不移动。
     fn blank_lines(&mut self, blanks: &[usize], x: f32, y: f32, width: f32, out: &mut Out) -> f32 {
         let size = self.base;
-        let m = self.frame.metrics(FontKind::Prose, size);
+        let m = self.frame.metrics(Font::new(self.prose, size));
         let row = Row {
             room: width.max(size),
             size,
@@ -1262,14 +1275,12 @@ impl Cx<'_, '_> {
             ascent: m.ascent,
             descent: m.descent,
         };
-        let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
         let Some((&source, before)) = blanks.split_last() else {
             return 0.0;
         };
         let gap = if before.is_empty() { 0.0 } else { size };
         let source = u32::try_from(source).unwrap_or(0);
-        let piece = self.code_piece("", source, "markdown", language, &mut state, row);
+        let piece = self.code_piece("", source, &[], row);
         self.paste(&piece, x, y + gap, source, &mut out.items);
         gap + piece.height
     }

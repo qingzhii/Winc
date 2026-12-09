@@ -1,19 +1,14 @@
-//! 临时打开模式的测试：标准输入标签的读取、读完后的编辑和另存为。
+//! 临时打开模式的测试：标准输入标签的读取、读完后的编辑和另存为，`--wait` 对 `--diff` 的等待。
 
 use super::*;
-use crate::bench::Bench;
+use crate::cli::Diff;
 
 /// 测试中标准输入标签的标题：测试以源语言运行，与 [`stdin_title`] 的结果相同。
 const STDIN_TITLE: &str = "标准输入";
 
 /// 返回打开了空的标准输入标签、正在接收的应用，以及标签和向它发送内容的通道。
 fn reading_app() -> (App, DocumentId, mpsc::Sender<Piece>) {
-    let mut app = App::new(
-        Editor::default(),
-        None,
-        Bench::from_env(),
-        Config::default(),
-    );
+    let mut app = App::for_test(Editor::default(), Config::default());
     let index = app.editor.show_output(STDIN_TITLE, "");
     let id = app.editor.documents[index].id;
     let (send, receive) = mpsc::channel();
@@ -88,5 +83,87 @@ fn saving_stdin_while_reading_turns_the_tab_into_the_file() {
     assert!(!app.reading_stdin(id));
     assert!(send.send(Piece::Text("three\n".to_owned())).is_err());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 返回放有 `files`（文件名与内容）的临时目录，目录名含 `name`。
+fn folder_with(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("winc-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, content) in files {
+        std::fs::write(dir.join(file), content).unwrap();
+    }
+    dir
+}
+
+/// 返回 `winc --wait` 加上 `diffs` 的参数。
+fn wait_for(diffs: Vec<Diff>) -> Args {
+    Args {
+        wait: true,
+        diffs,
+        ..Args::default()
+    }
+}
+
+/// `--wait --diff`：比较结果送达之前关掉其他标签不结束等待；差异标签打开后加入等待，关闭后才
+/// 退出。
+#[test]
+fn wait_lasts_until_the_diff_tab_closes() {
+    let files: [(&str, &[u8]); 3] = [("old.txt", b"a\n"), ("new.txt", b"b\n"), ("note.txt", b"")];
+    let dir = folder_with("wait-diff", &files);
+    let mut app = App::for_test(Editor::default(), Config::default());
+    let index = app.editor.open_tab_or_new(&dir.join("note.txt"));
+    let note = app.editor.documents[index].id;
+    let args = wait_for(vec![Diff {
+        left: dir.join("old.txt"),
+        right: dir.join("new.txt"),
+    }]);
+    app.start_one_off(&args);
+
+    app.remove_tabs(&[note]);
+    assert!(!app.one_off.waited);
+
+    // 测试中后台任务在当前线程上执行：此处相当于比较结果在标签关闭之后送达。
+    app.open_diffs(&args.diffs);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.title.as_deref(), Some("old.txt ↔ new.txt"));
+    let diff = doc.id;
+    assert!(!app.one_off.waited);
+    app.remove_tabs(&[diff]);
+    assert!(app.one_off.waited);
+    assert!(!app.link.shared.fails_on_exit());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--wait --diff` 的文件读不了：说明原因；没有其他标签可等时以失败状态退出，有时继续等待。
+#[test]
+fn wait_fails_when_no_diff_opens() {
+    let files: [(&str, &[u8]); 3] = [
+        ("old.txt", b"a\n"),
+        ("binary.bin", &[0, 1, 0]),
+        ("note.txt", b""),
+    ];
+    let dir = folder_with("wait-diff-failed", &files);
+    let args = wait_for(vec![Diff {
+        left: dir.join("old.txt"),
+        right: dir.join("binary.bin"),
+    }]);
+
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.start_one_off(&args);
+    app.open_diffs(&args.diffs);
+    assert!(app.editor.documents.is_empty());
+    let notice = app.notices.take_text().unwrap_or_default();
+    assert!(notice.contains("binary.bin"), "{notice}");
+    assert!(app.one_off.waited);
+    assert!(app.link.shared.fails_on_exit());
+
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.editor.open_tab_or_new(&dir.join("note.txt"));
+    app.start_one_off(&args);
+    app.open_diffs(&args.diffs);
+    assert_eq!(app.editor.documents.len(), 1);
+    assert!(!app.one_off.waited);
+    assert!(!app.link.shared.fails_on_exit());
     let _ = std::fs::remove_dir_all(&dir);
 }

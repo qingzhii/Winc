@@ -6,6 +6,7 @@
 mod click;
 mod drag;
 mod regions;
+mod shortcut;
 mod target;
 mod text_drag;
 
@@ -17,7 +18,6 @@ use winit::event::{MouseButton, MouseScrollDelta, TouchPhase};
 use winit::window::CursorIcon;
 
 use winc_core::{Lines, Selection, movement};
-use winc_render::Renderer;
 
 use crate::app::{
     App, Click, DOUBLE_CLICK, Drag, Focus, Hover, MenuCommand, TreeDrag, WindowControl,
@@ -40,8 +40,13 @@ impl App {
     /// 左键按在关闭按钮上、或中键按在标签上之后，松开时鼠标仍在同一个标签上才关闭该标签；
     /// 左键按在窗口按钮上之后，松开时鼠标仍在同一个按钮上才执行该按钮。
     pub(in crate::app) fn on_mouse_up(&mut self, button: MouseButton) {
+        if button == MouseButton::Left && self.lsp_tip_mouse_up() {
+            self.update_cursor_icon();
+            return;
+        }
         // 「未提交的更改」中按下时交给了某一段：松开也交给它。
         if self.combined_mouse_up(button) {
+            self.finish_press(button);
             return;
         }
         // 拖动标签时悬停目标被清除，松开后重新判断鼠标下方的部件。
@@ -73,7 +78,28 @@ impl App {
 
         self.terminal_mouse_up();
         self.release_terminal_tab();
+        if let Drag::AuxTab { tab, moving, .. } = self.pointer.drag {
+            self.pointer.drag = Drag::None;
+            let (x, y) = self.pointer.mouse;
+            match self.aux_drop_at(tab, x, y).filter(|_| moving) {
+                Some((drop, _)) => self.drop_aux_tab(tab, drop),
+                // 没有拖动：按在文件树下方大纲的标题行上是展开或收起。
+                None if !moving && tab == crate::app::AuxTab::Outline && !self.outline_docked() => {
+                    self.toggle_outline_section();
+                }
+                None => {}
+            }
+            self.request_redraw();
+        }
+        // 拖动块时松开左键放下；松开其他按键时取消拖动，不改写原文。
+        let was_block = matches!(self.pointer.drag, Drag::MarkdownBlock);
+        if was_block && button == MouseButton::Left {
+            self.finish_markdown_block_drag();
+        } else if was_block {
+            self.cancel_markdown_block_drag();
+        }
         let was_scrollbar = matches!(self.pointer.drag, Drag::Scrollbar { .. });
+        let was_diff_split = matches!(self.pointer.drag, Drag::DiffSplit { .. });
         let was_divider = matches!(
             self.pointer.drag,
             Drag::Splitter { .. }
@@ -97,7 +123,8 @@ impl App {
         if button == MouseButton::Left && matches!(self.pointer.drag, Drag::MarkdownText) {
             self.offer_selection_toolbar();
         }
-        // 拖动文字时放下的位置按拖动状态计算，在结束拖动之前取得。
+        // 拖动文字时放下的位置按拖动状态计算，在结束拖动之前取得；文档在拖动期间改变时不放下。
+        self.end_stale_text_drag();
         let (text_drag, dropped) = (self.pointer.drag, self.text_drop());
         self.pointer.drag = Drag::None;
         if let Drag::MoveText { at, .. } = text_drag {
@@ -107,10 +134,15 @@ impl App {
         if was_divider {
             self.request_redraw();
         }
-        if was_scrollbar || was_tab {
+        // 松开连接带后重绘，去掉拖动时的强调色竖线。
+        if was_diff_split {
+            self.request_redraw();
+        }
+        if was_scrollbar || was_tab || was_block || was_diff_split {
             self.refresh_pointer_hover();
         }
         self.update_cursor_icon();
+        self.finish_press(button);
     }
 
     /// (`x`, `y`) 处是否盖着浮在编辑区和面板上面的东西：提示框、菜单、表单对话框、设置和命令
@@ -129,19 +161,41 @@ impl App {
     pub(in crate::app) fn on_wheel_event(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
         let fresh = self.note_wheel_gesture(delta, phase);
         let (x, y) = self.pointer.mouse;
-        // 在文件中查找的对话框（或底部面板的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
+        // 可以滚动的语言提示卡片在鼠标下：滚动卡片，卡片保持显示。触控板的手势只在开始于卡片上时
+        // 滚动卡片：开始于别处的手势（含惯性滚动）途中，卡片可能出现在指针下。
+        let pixels = matches!(delta, MouseScrollDelta::PixelDelta(_));
+        let over_tip = !self.covered_by_overlay(x, y) && self.lsp_tip_scrolls_at(x, y);
+        if fresh {
+            self.scroll.wheel.on_tip = over_tip;
+        }
+        if over_tip && (!pixels || self.scroll.wheel.on_tip) && self.lsp_tip_wheel(delta) {
+            return;
+        }
+        self.dismiss_lsp_tooltip();
+        // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。
         let search =
             self.search_dialog_part_at(x, y).is_some() || self.docked_part_at(x, y).is_some();
         if search && !self.covered_by_overlay(x, y) {
-            let dy = match delta {
-                MouseScrollDelta::LineDelta(_, lines) => -lines * 3.0 * crate::app::PICKER_ROW,
+            let (dx, dy) = match delta {
+                MouseScrollDelta::LineDelta(cols, lines) => {
+                    let line = 3.0 * crate::app::PICKER_ROW;
+                    (cols * line, -lines * line)
+                }
                 MouseScrollDelta::PixelDelta(p) => {
-                    let scale = (self.frame.renderer.as_ref()).map_or(1.0, Renderer::scale_factor);
-                    -(p.y as f32) / scale
+                    let scale =
+                        (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
+                    (p.x as f32 / scale, -(p.y as f32) / scale)
                 }
             };
-            self.scroll_search_dialog(dy);
+            // 预览的代码上横向滚动（鼠标滚轮按住 `Shift`）滚动代码，其余滚动结果列表。
+            let on_code = (self.hits.search_preview).is_some_and(|p| p.area.contains(x, y));
+            let line = matches!(delta, MouseScrollDelta::LineDelta(..));
+            let shifted = on_code && self.pointer.modifiers.shift_key() && line && dx == 0.0;
+            let (dx, dy) = if shifted { (-dy, 0.0) } else { (dx, dy) };
+            if !(on_code && dx.abs() > dy.abs() && self.scroll_search_preview(dx)) {
+                self.scroll_search_dialog(dy);
+            }
             return;
         }
         let wheel = move |app: &mut App| {
@@ -215,7 +269,7 @@ impl App {
                     .frame
                     .renderer
                     .as_ref()
-                    .map_or(1.0, Renderer::scale_factor);
+                    .map_or(1.0, |renderer| renderer.scale());
                 delta.y as f32 / scale / ZOOM_WHEEL_PIXELS
             }
         };

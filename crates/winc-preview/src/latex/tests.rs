@@ -44,50 +44,6 @@ fn preamble_gives_the_title_block_and_body_follows() {
 }
 
 #[test]
-fn styles_quotes_dashes_and_escapes() {
-    assert_eq!(
-        tidy(&md(
-            "\\textbf{粗} \\emph{斜} \\texttt{a\\_b} \\underline{线}"
-        )),
-        "**粗** *斜* `a_b` <u>线</u>"
-    );
-    assert_eq!(
-        tidy(&md("``引号'' 和 `单' 1--2 a---b")),
-        "“引号” 和 ‘单’ 1–2 a—b"
-    );
-    // Markdown 的记号字符转义，方括号写成字符引用，不会成为 `\[` 公式。
-    assert_eq!(
-        tidy(&md("a*b* [1] 50\\% \\& \\$5")),
-        "a\\*b\\* &#91;1&#93; 50% \\& \\$5"
-    );
-    // 行首的数字加句点不成编号列表。
-    assert_eq!(tidy(&md("2026. 年")), "2026\\. 年");
-    assert_eq!(tidy(&md("caf\\'e na\\\"{\\i}ve \\c{c}")), "café naïve ç");
-    assert_eq!(tidy(&md("\\LaTeX{} 与 \\TeX")), "LaTeX 与 TeX");
-}
-
-#[test]
-fn math_keeps_its_source_with_bracket_delimiters() {
-    assert_eq!(
-        tidy(&md("设 $ x + y $ 与 $$a=b$$")),
-        "设 \\( x + y \\) 与 \\[a=b\\]"
-    );
-    assert_eq!(
-        tidy(&md(
-            "\\begin{align*}\na &= b \\\\ % 注释\nc &= d\n\\end{align*}"
-        )),
-        "\\begin{align*}\na &= b \\\\\nc &= d\n\\end{align*}"
-    );
-    assert_eq!(tidy(&md("\\[ \\frac{1}{2} \\]")), "\\[ \\frac{1}{2} \\]");
-    // 转换出的公式经 Markdown 预览解析后是公式。
-    let doc = crate::markdown::parse(&md("\\begin{equation}\nE = mc^2\n\\end{equation}"));
-    assert!(matches!(
-        doc.blocks.as_slice(),
-        [crate::markdown::Block::Math(..)]
-    ));
-}
-
-#[test]
 fn lists_nest_inside_their_items() {
     let text = r"\begin{itemize}
   \item 一
@@ -104,22 +60,6 @@ fn lists_nest_inside_their_items() {
     );
     let text = "\\begin{description}\n\\item[术语] 解释\n\\end{description}";
     assert_eq!(tidy(&md(text)), "- **术语** 解释");
-}
-
-#[test]
-fn tables_become_pipe_tables() {
-    let text = r"\begin{tabular}{|l|c|r|}
-\hline
-名 & 值 & 备注 \\
-\hline
-a & $1$ & \multicolumn{1}{c}{x} \\
-b & 2 \\
-\hline
-\end{tabular}";
-    assert_eq!(
-        tidy(&md(text)),
-        "| 名 | 值 | 备注 |\n| :-- | :-: | --: |\n| a | \\(1\\) | x |\n| b | 2 |  |"
-    );
 }
 
 #[test]

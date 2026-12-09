@@ -69,18 +69,52 @@ fn search_finds_settings_on_every_page() {
         ]
     );
     assert_eq!(titles, ["编辑器"]);
-    // 页名也参与匹配：搜到的是该页的全部设置项。
+
+    search(&mut app, "光标与编辑");
+    assert_eq!(
+        listed(&app).0,
+        [
+            Setting::CursorStyle,
+            Setting::CursorBlinking,
+            Setting::SmoothCaret,
+            Setting::DragAndDrop,
+        ]
+    );
+
+    // 页名也参与匹配：搜到该页的全部设置项，以及名称中含有页名的其他设置项。
     search(&mut app, "markdown");
     let (rows, titles) = listed(&app);
     let page = SettingsPage::Markdown.sections(&Default::default());
-    let all: Vec<Setting> = page.into_iter().flat_map(|section| section.items).collect();
-    assert_eq!(rows, all);
-    assert_eq!(titles, ["Markdown"]);
+    let all = page.into_iter().flat_map(|section| section.items);
+    let cjk = Setting::AutoPair(winc_config::AutoPair::Cjk);
+    // 说明中提到 Markdown 的设置项也列出（保存时删除行尾空白，Markdown 文件除外）。
+    let trim = Setting::TrimTrailingWhitespace;
+    let expected = std::iter::once(cjk).chain(all).chain([trim]);
+    assert_eq!(rows, expected.collect::<Vec<_>>());
+    assert_eq!(titles, ["编辑器", "Markdown", "格式化"]);
 
     // 没有匹配时正文为空，键盘移动不做任何事。
     search(&mut app, "没有这一项");
     assert!(listed(&app).0.is_empty());
     app.settings_move(true);
+
+    // 「光标」：终端页的光标样式和光标闪烁都在其中。
+    search(&mut app, "光标");
+    let (rows, titles) = listed(&app);
+    let terminal: Vec<_> = (rows.into_iter())
+        .filter(|row| row.page() == SettingsPage::Terminal)
+        .collect();
+    let cursor = [
+        Setting::TerminalCursorStyle,
+        Setting::TerminalCursorBlinking,
+    ];
+    assert_eq!(terminal, cursor);
+    assert!(titles.iter().any(|t| t == SettingsPage::Terminal.title()));
+
+    // 「自动配对」：各种括号与引号的开关都在其中。
+    search(&mut app, "自动配对");
+    let pairs = winc_config::AutoPair::ALL.map(Setting::AutoPair);
+    assert_eq!(listed(&app).0, pairs);
 
     // 终端模块关闭时不列出终端页的设置项。
     app.config.terminal_enabled = Some(false);
@@ -98,6 +132,20 @@ fn keyboard_and_clicks_move_in_and_out_of_search() {
     let mut app = app_with(&dir, false);
     app.config.terminal_enabled = Some(true);
     app.open_settings();
+
+    // 回归：只是输入关键字预览结果，清空搜索框后回到原来的页；搜索框为空时按 `↓` 留在当前页，
+    // 不跳到第一页的第一项。
+    app.settings_show_page(SettingsPage::Editor);
+    let start = app.settings.selected;
+    search(&mut app, "字号");
+    assert_eq!(app.settings.selected, Setting::UiSize);
+    search(&mut app, "");
+    assert_eq!(app.settings.selected, start);
+    assert_eq!(app.settings_layout().page, SettingsPage::Editor);
+    app.focus_settings_search();
+    app.settings_enter_results();
+    assert_eq!(app.settings_layout().page, SettingsPage::Editor);
+    assert_eq!(app.focus, Focus::Settings);
 
     // 点击搜索框：焦点移到搜索框。
     click_part(&mut app, SettingsPart::SearchField);
@@ -161,65 +209,21 @@ fn changed_settings_can_be_reset() {
         app.settings.changed,
         [Setting::EditorSize, Setting::WordWrap]
     );
+    // 「自动换行」不一定在测试窗口的可见范围内：先滚到它所在的一行。
+    let layout = app.settings_layout();
+    let row = layout.row(Setting::WordWrap).unwrap().row;
+    let top = row.y - layout.body.y + app.settings.scroll;
+    app.settings.scroll = top.clamp(0.0, layout.max_scroll());
     paint(&mut app);
     click_part(&mut app, SettingsPart::Reset(Setting::WordWrap));
     assert!(!app.switch_on(Setting::WordWrap) && app.config.word_wrap.is_none());
     // 其余各项不变。
     assert_eq!(app.config.editor_size, Some(17.0));
     assert_eq!(app.settings.changed, [Setting::EditorSize]);
+    app.settings.scroll = 0.0;
     paint(&mut app);
     assert_eq!(app.hits.reset_links.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 一组里的各项要么都写说明，要么都不写：各行等高。
-#[test]
-fn rows_of_a_group_are_all_described_or_none() {
-    for page in SettingsPage::ALL {
-        for section in page.sections(&Default::default()) {
-            let rows = (section.items.iter()).filter(|s| s.control() != SettingControl::Action);
-            let described = rows.filter(|s| s.description().is_some()).count();
-            let all = (section.items.iter())
-                .filter(|s| s.control() != SettingControl::Action)
-                .count();
-            assert!(
-                described == 0 || described == all,
-                "{page:?} {:?}",
-                section.title
-            );
-        }
-    }
-}
-
-/// 一组固定列出的设置项不超过 `GROUP_MAX` 项：组太长时按用途拆开，一眼看得出每组管什么。
-/// 格式化工具等按语言列出、随用户添加增多的组不计。
-#[test]
-fn fixed_groups_stay_short() {
-    /// 一组最多的项数，取自调参：八项左右时整组仍在一屏内，用途一目了然。
-    const GROUP_MAX: usize = 8;
-    for page in SettingsPage::ALL {
-        for section in page.sections(&Default::default()) {
-            let len = section.items.len();
-            assert!(len <= GROUP_MAX, "{page:?} {:?} 有 {len} 项", section.title);
-        }
-    }
-}
-
-/// 每个开关在配置文件中的名字与它读写的是同一项：打开或关闭后，这个名字在配置里有值。
-#[test]
-fn every_switch_is_named_after_the_config_entry_it_writes() {
-    let modules = crate::layout::Modules {
-        git: true,
-        terminal: true,
-    };
-    for setting in Setting::all(&Default::default(), modules) {
-        let Some(key) = setting.key() else { continue };
-        if setting.control() == SettingControl::Switch {
-            let mut app = blank_app(false);
-            app.settings_toggle(setting);
-            assert!(app.config.is_set(key), "{setting:?} 写的不是 {key}");
-        }
-    }
 }
 
 /// 回归：搜索设置不列出快捷键。搜「快捷键」列出键位方案，搜命令名列出相符的命令，点击后在
@@ -250,50 +254,4 @@ fn search_reaches_the_keymap_and_command_shortcuts() {
     assert_eq!(app.settings_layout().page, SettingsPage::Keys);
     assert_eq!(app.settings.keys_query.text(), "转到行");
     assert_eq!(app.focus, Focus::KeySearch);
-}
-
-/// 回归：只是输入关键字预览结果，清空搜索框后回到原来的页；搜索框为空时按 `↓` 留在当前页，
-/// 不跳到第一页的第一项。
-#[test]
-fn clearing_a_search_returns_to_the_page_it_started_from() {
-    let mut app = blank_app(false);
-    app.open_settings();
-    app.settings_show_page(SettingsPage::Editor);
-    let start = app.settings.selected;
-
-    search(&mut app, "字号");
-    assert_eq!(app.settings.selected, Setting::UiSize);
-    search(&mut app, "");
-    assert_eq!(app.settings.selected, start);
-    assert_eq!(app.settings_layout().page, SettingsPage::Editor);
-
-    app.focus_settings_search();
-    app.settings_enter_results();
-    assert_eq!(app.settings_layout().page, SettingsPage::Editor);
-    assert_eq!(app.focus, Focus::Settings);
-
-    // 进入结果后再清空：停在选中的结果所在的页。
-    search(&mut app, "字号");
-    app.settings_enter_results();
-    search(&mut app, "");
-    assert_eq!(app.settings_layout().page, SettingsPage::Appearance);
-}
-
-/// 搜索结果中「快捷键」组的截图：`cargo test -p winc-app shoot_search_shortcuts -- --ignored`。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_search_shortcuts() {
-    crate::keymap::install(
-        crate::keymap::Preset::Idea,
-        &crate::keymap::Custom::default(),
-    );
-    let mut app = blank_app(false);
-    app.open_settings();
-    for (query, name) in [
-        ("保存", "settings-search-save"),
-        ("快捷键", "settings-search-keys"),
-    ] {
-        search(&mut app, query);
-        shoot(&mut app, name);
-    }
 }

@@ -28,8 +28,11 @@ impl Session {
         // 终端标签的空路径表示打开的目录，不必改。
         paths.extend(self.terminal.iter_mut().flat_map(|t| t.tabs.iter_mut()));
         paths.extend(self.folders.iter_mut());
+        paths.extend(self.run_folder.iter_mut());
         paths.extend(self.project.iter_mut());
         paths.extend(self.readonly.iter_mut());
+        paths.extend(self.languages.iter_mut().map(|(path, _)| path));
+        paths.extend(self.encodings.iter_mut().map(|(path, _)| path));
         paths.extend(self.repositories.added.iter_mut());
         paths.extend(self.repositories.removed.iter_mut());
         for path in paths {
@@ -63,6 +66,7 @@ impl State {
         if self.last.as_deref() == Some(from) {
             self.last = Some(to.to_path_buf());
         }
+        self.rename_recent_details(from, to);
         // 两种写法都在列表中时去掉了 `from`：它的徽章颜色随之释放。
         self.assign_badges();
     }

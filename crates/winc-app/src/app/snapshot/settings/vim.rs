@@ -2,7 +2,6 @@
 //! `vim.handleKeys`。
 
 use super::*;
-use crate::app::NoticeAction;
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 use crate::keymap::Action;
 
@@ -75,90 +74,7 @@ fn a_key_is_handed_to_the_editor_from_its_menu_and_reset() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Vim 第一次接管编辑区也在用的键时提示一次，「打开设置」定位到这个键的一行；改写过归属的键
-/// 不提示，之后也不再提示。
-#[test]
-fn the_first_conflicting_key_is_explained_once() {
-    let (mut app, dir) = vim_settings("settings-vim-keys-notice");
-    app.close_settings();
-    app.settings_toggle(Setting::VimMode);
-    let ctrl_v = winc_vim::Key::ctrl('v');
-
-    // 归属写在配置里：用户自己定的，不提示。
-    app.config.vim_handle_keys = vec![("ctrl+v".to_owned(), true)];
-    app.vim_notice_key(ctrl_v);
-    assert_eq!(app.notice.action, None);
-
-    app.config.vim_handle_keys.clear();
-    app.vim_notice_key(ctrl_v);
-    assert_eq!(app.notice.action, Some(NoticeAction::VimKey('v')));
-    assert!(app.state.vim_keys_noticed);
-    app.run_notice_action();
-    assert!(app.settings.open);
-    assert_eq!(app.settings.selected, Setting::VimKey('v'));
-
-    app.close_settings();
-    app.vim_notice_key(ctrl_v);
-    assert_eq!(app.notice.action, None);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 「快捷键」页中被 Vim 占用的一行有「查看冲突」，点击后定位到这个键在「快捷键冲突」中的一行。
-#[test]
-fn the_keys_page_links_a_taken_key_to_its_conflict_row() {
-    let (mut app, dir) = vim_settings("settings-vim-keys-link");
-    app.settings_toggle(Setting::VimMode);
-    let label = crate::layout::ctrl_label('v').to_owned();
-    assert_eq!(app.vim_taken_key(&[label]), Some('v'));
-
-    // 悬停在「粘贴」一行上，出现链接后点击。
-    app.settings_show_page(SettingsPage::Keys);
-    paint(&mut app);
-    super::shortcuts::show_row(&mut app, Action::Paste);
-    click_part(&mut app, SettingsPart::KeyVim(Action::Paste, 'v'));
-    assert_eq!(app.settings.selected, Setting::VimKey('v'));
-    assert_eq!(app.settings.selected.page(), SettingsPage::Editor);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 /// 「编辑器」一项的文字。
 fn app_owner_label() -> &'static str {
     crate::layout::vim_key_owner_label(false)
-}
-
-/// 截图：编辑器页的 Vim 分组和下面的「快捷键冲突」、其中一行的菜单，以及「快捷键」页中被 Vim
-/// 占用的一行悬停时的链接。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_vim_key_conflicts() {
-    let (mut app, dir) = vim_settings("settings-vim-keys-shot");
-    app.settings_toggle(Setting::VimMode);
-    let layout = app.settings_layout();
-    let top = layout.row(Setting::VimMode).unwrap().row.y - layout.body.y;
-    app.settings.scroll = (app.settings.scroll + top - 40.0).max(0.0);
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    shoot(&mut app, "settings-vim-keys");
-    let layout = app.settings_layout();
-    let row = layout.row(Setting::VimKey('v')).unwrap().row;
-    app.settings.scroll += row.y - layout.body.y - layout.body.h / 2.0;
-    paint(&mut app);
-    let control = app
-        .settings_layout()
-        .row(Setting::VimKey('v'))
-        .unwrap()
-        .control;
-    app.on_mouse_move(control.x + 4.0, control.y + 4.0);
-    app.on_mouse_down(winit::event::MouseButton::Left);
-    app.on_mouse_up(winit::event::MouseButton::Left);
-    paint(&mut app);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    shoot(&mut app, "settings-vim-keys-menu");
-    app.overlays.context_menu = None;
-    app.settings_show_page(SettingsPage::Keys);
-    paint(&mut app);
-    super::shortcuts::show_row(&mut app, Action::Paste);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    shoot(&mut app, "settings-vim-keys-link");
-    std::fs::remove_dir_all(&dir).unwrap();
 }

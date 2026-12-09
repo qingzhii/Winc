@@ -98,8 +98,10 @@ impl Custom {
     /// 返回方案 `preset` 在 `os` 上的绑定表合入改过的键之后的结果，生效范围小的绑定在前。
     ///
     /// 改过的命令在方案中的各生效范围内使用新键；方案中没有该命令时取另一套方案中的范围，
-    /// 都没有时在所有区域生效。范围重叠的同一个键，以及与新键的第一段相同的单键或组合键，
-    /// 都从其他命令上去掉；两个改过的命令抢同一个键时，排在后面的命令得到该键。
+    /// 都没有时使用该命令的默认范围。方案中会挡住新键的同一个键（见 [`Binding::yields_to`]），
+    /// 包括与新键的第一段相同的单键或组合键，都从其他命令上去掉。两个改过的命令用同一个键时，
+    /// 只在互相挡住时由排在后面的命令得到该键：只有一方挡住另一方时（终端专用的绑定与其他范围），
+    /// 两者是保存时有意保留的，都不去掉。
     pub fn apply(&self, preset: Preset, os: Os) -> Vec<Binding> {
         let base = preset.bindings(os);
         let mut others: Option<Vec<Vec<Binding>>> = None;
@@ -112,17 +114,16 @@ impl Custom {
             table.retain(|b| b.action != *action);
             for &(first, second) in keys {
                 for &when in &scopes {
-                    let taken = |b: &Binding| {
-                        b.when.overlaps(when) && clashes((b.first, b.second), (first, second))
-                    };
-                    table.retain(|b| !taken(b));
-                    added.retain(|b| b.action == *action || !taken(b));
-                    added.push(Binding {
+                    let new = Binding {
                         action: *action,
                         first,
                         second,
                         when,
-                    });
+                    };
+                    table.retain(|b| !b.yields_to(&new));
+                    let both = |b: &Binding| b.yields_to(&new) && new.yields_to(b);
+                    added.retain(|b| b.action == *action || !both(b));
+                    added.push(new);
                 }
             }
         }
@@ -148,7 +149,7 @@ pub fn clashes(a: Keys, b: Keys) -> bool {
 }
 
 /// 返回命令 `action` 的生效范围：取自 `table`，其中没有时取自 `presets` 返回的各方案的表，
-/// 都没有时为所有区域。
+/// 都没有时使用该命令的默认范围。
 fn scopes<'a>(
     action: Action,
     table: &[Binding],
@@ -170,5 +171,5 @@ fn scopes<'a>(
     (presets().iter())
         .map(|table| collect(table))
         .find(|scopes| !scopes.is_empty())
-        .unwrap_or_else(|| vec![When::Global])
+        .unwrap_or_else(|| vec![action.unbound_scope()])
 }

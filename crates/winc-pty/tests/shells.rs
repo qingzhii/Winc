@@ -9,11 +9,12 @@ mod common;
 #[path = "shells/python.rs"]
 mod python;
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{Client, write_script};
-use winc_pty::protocol::{Block, FromHelper, Marks, ToHelper};
+use winc_pty::protocol::{Block, Event, FromHelper, Marks, Size, ToHelper};
 
 /// 测试用的临时目录，删除实例时连同内容一起删掉。
 struct Temp(PathBuf);
@@ -98,6 +99,7 @@ fn env(home: &Path, extra: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
 struct Shell {
     client: Client,
     blocks: Vec<Block>,
+    opens: Vec<Event>,
 }
 
 impl Shell {
@@ -107,6 +109,7 @@ impl Shell {
         Shell {
             client,
             blocks: Vec::new(),
+            opens: Vec::new(),
         }
     }
 
@@ -127,8 +130,15 @@ impl Shell {
         }
         let mut blocks = std::mem::take(&mut self.blocks);
         self.client.until(|c, m| {
-            if let FromHelper::Blocks { blocks: b, .. } = m {
-                blocks.clone_from(b);
+            match m {
+                FromHelper::Blocks { blocks: b, .. } => blocks.clone_from(b),
+                FromHelper::Event {
+                    event: event @ Event::Open { .. },
+                    ..
+                } => {
+                    self.opens.push(event.clone());
+                }
+                _ => {}
             }
             done(c, &blocks)
         });
@@ -318,44 +328,172 @@ fn fish_reports_blocks() {
     sh.check("none");
 }
 
-/// 等到屏幕上最后一个 `❯` 所在的那一行以颜色 `color` 绘制。
-fn wait_arrow(sh: &mut Shell, color: winc_pty::protocol::Color) {
-    sh.until(|c, _| {
-        let Some(line) = c.screen.iter().rev().find(|l| l.text.contains('❯')) else {
-            return false;
-        };
-        let col: usize = line
-            .text
-            .chars()
-            .take_while(|&ch| ch != '❯')
-            .map(winc_pty::width::char_width)
-            .sum();
-        line.runs
-            .iter()
-            .rev()
-            .find(|r| usize::from(r.start) <= col)
-            .is_some_and(|r| r.style.fg == color)
-    });
-}
-
 #[test]
-fn zsh_without_a_prompt_of_its_own_gets_a_clear_one() {
-    use winc_pty::protocol::Color;
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-prompt");
-    // 一个仓库：分支名从 `.git/HEAD` 读取。
-    t.write("home/repo/.git/HEAD", "ref: refs/heads/feature-x\n");
-    let mut sh = Shell::start(&zsh, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("❯");
-    sh.check("none");
-    let colors = sh.run("echo $CLICOLOR");
-    assert_eq!(sh.output(&colors), "1", "ls 带颜色");
-    sh.run("cd ~/repo");
-    sh.until(|c, _| c.text().contains("feature-x"));
-    wait_arrow(&mut sh, Color::Indexed(2));
-    sh.run("false");
-    // 命令失败后提示符变为红色（新提示符的绘制可能晚于块的消息）。
-    wait_arrow(&mut sh, Color::Indexed(1));
+fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
+    use winc_pty::scripts::{REMOTE_DIR, REMOTE_NONCE, remote, remote_command, single_quoted};
+
+    for (shell, has_function) in [
+        ("bash", "declare -F winc >/dev/null"),
+        ("zsh", "(( $+functions[winc] ))"),
+        ("fish", "functions -q winc"),
+    ] {
+        let Some(program) = find(shell) else { continue };
+        let t = Temp::new(&format!("open-{shell}"));
+        t.write("home/.bash_profile", "PS1='winc-test> '\n");
+        t.write("home/.zshrc", "PS1='winc-test> '\n");
+        t.write("home/.config/fish/config.fish", "set fish_greeting\n");
+        t.write("work/dir/a.rs", "");
+        t.write("work/b.rs", "");
+        t.write("work/中文 空格;%.rs", "");
+        t.write("work/existing.rs:42:5", "");
+        std::os::unix::fs::symlink("dir", t.0.join("work/link")).unwrap();
+
+        // 1. 本机集成没有 winc；为共享的 WSL 启动脚本准备同样的环境，再启动真实 shell。
+        let mut local = Shell::start(&program, false, env(&t.home(), &[]), &t.0.join("shell"));
+        assert_eq!(local.run(has_function).exit, Some(1), "本机 {shell}");
+        drop(local);
+
+        let deployed = t.home().join(REMOTE_DIR);
+        for (name, content) in remote() {
+            t.write(&format!("home/{REMOTE_DIR}/{name}"), &content);
+        }
+        let ssh = t.0.join("ssh");
+        // 只替换 SSH 的传输：辅助进程仍生成 nonce，真实的启动命令和 shell 仍在伪终端中执行。
+        write_script(&ssh, "#!/bin/sh\nexec sh -c \"$1\"\n");
+        let work = t.0.join("work");
+        let start = |command: String| {
+            let mut client = Client::start();
+            client.send(ToHelper::Spawn {
+                tab: 1,
+                program: Some(ssh.as_os_str().as_bytes().to_vec()),
+                args: vec![command.into_bytes()],
+                login: false,
+                cwd: work.as_os_str().as_bytes().to_vec(),
+                env: env(&t.home(), &[]),
+                scrollback: 1000,
+                size: Size {
+                    cols: 160,
+                    rows: 100,
+                    width: 1280,
+                    height: 1600,
+                },
+                integration: None,
+                banner: Vec::new(),
+                replay: Vec::new(),
+                record: None,
+            });
+            Shell {
+                client,
+                blocks: Vec::new(),
+                opens: Vec::new(),
+            }
+        };
+        let dir = single_quoted(deployed.to_str().unwrap());
+        let program_quoted = single_quoted(&program);
+        let mut wsl = start(format!(
+            "SHELL={program_quoted} WINC_NONCE={REMOTE_NONCE} WINC_PROMPT=0 WINC_PYTHON=0 exec sh {dir}/wsl.sh {dir}"
+        ));
+        assert_eq!(wsl.run(has_function).exit, Some(1), "WSL 启动脚本 {shell}");
+        drop(wsl);
+
+        let mut ssh_without_open = start(remote_command(false, false, Some(&program), false));
+        assert_eq!(
+            ssh_without_open.run(has_function).exit,
+            Some(1),
+            "SSH 未启用打开命令 {shell}"
+        );
+        drop(ssh_without_open);
+
+        // 2. 远端函数依次发送目录、原文件、行列号、特殊文件名和新文件。
+        let mut ssh = start(remote_command(false, false, Some(&program), true));
+        assert_eq!(ssh.run(has_function).exit, Some(0), "SSH {shell}");
+        let usage = ssh.run("winc");
+        assert_eq!(usage.exit, Some(0));
+        assert_eq!(ssh.output(&usage), "Usage: winc <path[:line[:col]]> ...");
+        assert!(ssh.opens.is_empty());
+        let open = |path: PathBuf, directory, line, col| Event::Open {
+            path: path.as_os_str().as_bytes().to_vec(),
+            directory,
+            line,
+            col,
+        };
+        if shell == "zsh" {
+            ssh.run("hook_log=$PWD/hook.log; chpwd() { print -r -- \"$PATH\" >> \"$hook_log\"; }; before=$PATH");
+            assert_eq!(
+                ssh.run("winc dir && [[ $PATH == $before && ! -e $hook_log ]]")
+                    .exit,
+                Some(0)
+            );
+            assert_eq!(
+                std::mem::take(&mut ssh.opens),
+                [open(work.join("dir"), true, 0, 0)]
+            );
+        }
+        let command = "winc . dir:5 b.rs dir/a.rs:42 dir/a.rs:42:5 '中文 空格;%.rs' existing.rs:42:5 link/fresh.rs > log";
+        assert_eq!(ssh.run(command).exit, Some(0), "{shell}");
+        assert_eq!(
+            std::mem::take(&mut ssh.opens),
+            [
+                open(work.clone(), true, 0, 0),
+                open(work.join("dir"), true, 0, 0),
+                open(work.join("b.rs"), false, 0, 0),
+                open(work.join("dir/a.rs"), false, 42, 0),
+                open(work.join("dir/a.rs"), false, 42, 5),
+                open(work.join("中文 空格;%.rs"), false, 0, 0),
+                open(work.join("existing.rs:42:5"), false, 0, 0),
+                open(work.join("dir/fresh.rs"), false, 0, 0),
+            ],
+            "{shell}"
+        );
+        assert!(
+            std::fs::read(work.join("log")).unwrap().is_empty(),
+            "{shell}"
+        );
+        let after = ssh.run("pwd; printenv WINC_REMOTE_OPEN || true; printenv WINC_NONCE || true");
+        assert_eq!(ssh.output(&after), work.display().to_string());
+
+        // 3. 目录错误走 stderr，后续参数仍照常发送；检查只含位置后缀的边界情况。
+        let missing = ssh.run("winc missing/ > log 2> err");
+        assert_eq!(missing.exit, Some(1));
+        assert!(ssh.opens.is_empty());
+        assert!(std::fs::read(work.join("log")).unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(work.join("err")).unwrap(),
+            "winc: no such directory: missing/\n"
+        );
+        assert_eq!(
+            ssh.run(
+                "winc missing/ 'nonexistent/../new:010' 'a:0:5' 'a:10:0' 'a:18446744073709551616'"
+            )
+            .exit,
+            Some(1)
+        );
+        assert_eq!(
+            std::mem::take(&mut ssh.opens),
+            [
+                open(work.join("new"), false, 10, 0),
+                open(work.join("a:0"), false, 5, 0),
+                open(work.join("a:10:0"), false, 0, 0),
+                open(work.join("a:18446744073709551616"), false, 0, 0),
+            ],
+            "{shell}"
+        );
+        assert_eq!(ssh.run("winc '~' '~/new.rs'").exit, Some(0));
+        assert_eq!(
+            std::mem::take(&mut ssh.opens),
+            [
+                open(t.home(), true, 0, 0),
+                open(t.home().join("new.rs"), false, 0, 0)
+            ]
+        );
+        let bad = if shell == "fish" {
+            r"winc name\n"
+        } else {
+            r"winc $'name\n'"
+        };
+        assert_eq!(ssh.run(bad).exit, Some(1), "{shell}");
+        assert!(ssh.opens.is_empty(), "{shell}");
+    }
 }
 
 #[test]
@@ -372,20 +510,6 @@ fn the_prompt_is_left_alone_when_turned_off() {
     let block = sh.run("echo $CLICOLOR-${WINC_PROMPT-unset}");
     assert_eq!(sh.output(&block), "-unset");
     assert!(!sh.client.text().contains('❯'));
-}
-
-#[test]
-fn bash_without_a_prompt_of_its_own_gets_a_clear_one() {
-    let Some(bash) = find("bash") else { return };
-    let t = Temp::new("bash-prompt");
-    t.write("home/repo/.git/HEAD", "0123456789abcdef\n");
-    let mut sh = Shell::start(&bash, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("❯");
-    sh.check("none");
-    sh.run("cd ~/repo");
-    sh.until(|c, _| c.text().contains("0123456"));
-    sh.run("false");
-    wait_arrow(&mut sh, winc_pty::protocol::Color::Indexed(1));
 }
 
 /// 两行的提示符（第一行用点填满整行宽）在改窄后由终端重排成两行，zsh 只上退一行重画。

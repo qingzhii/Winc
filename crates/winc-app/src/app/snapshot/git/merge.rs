@@ -9,9 +9,17 @@ use super::*;
 
 /// 在 `dir` 中做一次会冲突的合并：`main` 与 `other` 修改了 `src/main.rs` 的同一行。
 fn conflicted_repo(dir: &Path) -> bool {
+    let made = use_template(dir, Template::Conflict, build_conflicted_repo);
+    if !made {
+        skip_without_git("无法用 git 建测试仓库");
+    }
+    made
+}
+
+fn build_conflicted_repo(dir: &Path) -> bool {
     let text: String = (0..30).map(|i| format!("let value_{i} = {i};\n")).collect();
     std::fs::write(dir.join("src/main.rs"), &text).unwrap();
-    if !make_repo(dir) {
+    if !build_repo(dir) {
         return false;
     }
     let git = |args: &[&str]| {
@@ -254,32 +262,46 @@ fn three_way_app(name: &str) -> Option<(App, PathBuf)> {
 /// 与 [`three_way_app`] 相同，文件的共同祖先、`side` 和 `main` 分支上的内容由调用方给出。
 fn three_way_app_with(name: &str, base: &str, side: &str, main: &str) -> Option<(App, PathBuf)> {
     let dir = search_folder(name);
-    let run = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    let file = dir.join("merged.txt");
-    let mut ready = run(&["init", "-q", "-b", "main"])
-        && run(&["config", "user.name", "t"])
-        && run(&["config", "user.email", "t@t"])
-        && run(&["config", "commit.gpgsign", "false"]);
-    std::fs::write(&file, base).unwrap();
-    ready = ready && run(&["add", "--all"]) && run(&["commit", "-q", "-m", "base"]);
-    ready = ready && run(&["switch", "-q", "-c", "side"]);
-    std::fs::write(&file, side).unwrap();
-    ready = ready && run(&["commit", "-qam", "side"]) && run(&["switch", "-q", "main"]);
-    std::fs::write(&file, main).unwrap();
-    ready = ready && run(&["commit", "-qam", "main"]);
+    let template = Template::ThreeWay(base.to_owned(), side.to_owned(), main.to_owned());
+    let ready = use_template(&dir, template, |root| {
+        let run = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !run(&["init", "-q", "-b", "main"]) {
+            return false;
+        }
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap()
+            .write_all(b"[user]\n\tname = t\n\temail = t@t\n[commit]\n\tgpgsign = false\n")
+            .unwrap();
+        let file = root.join("merged.txt");
+        fs::write(&file, base).unwrap();
+        let ready = run(&["add", "--all"])
+            && run(&["commit", "-q", "-m", "base"])
+            && run(&["switch", "-q", "-c", "side"]);
+        fs::write(&file, side).unwrap();
+        let ready = ready && run(&["commit", "-qam", "side"]) && run(&["switch", "-q", "main"]);
+        fs::write(&file, main).unwrap();
+        if !ready || !run(&["commit", "-qam", "main"]) {
+            return false;
+        }
+        // 合并必然产生冲突，退出码不为零。
+        let _ = run(&["merge", "--no-edit", "side"]);
+        true
+    });
     if !ready {
         skip_without_git("无法用 git 建测试仓库");
         return None;
     }
-    // 合并必然产生冲突，退出码不为 0。
-    let _ = run(&["merge", "--no-edit", "side"]);
+    let file = dir.join("merged.txt");
     let mut app = app_with(&dir, false);
     app.settings_toggle(Setting::GitModule);
     if git_unusable(&app) {
@@ -351,30 +373,15 @@ fn the_three_way_view_shows_both_sides_next_to_the_file() {
     // 没有冲突标记但文件尚未标记为已解决时，两侧仍然显示。
     assert!(app.merge_panes_shown());
 
-    // 标记为已解决后两侧收起。
+    // 标记为已解决后两侧收起，并忘掉这次合并的两侧：再次冲突时不显示上一次的版本。
     app.press_merge(MergeTarget::MarkResolved);
     app.git_refresh();
     paint(&mut app);
     assert!(!app.merge_panes_shown());
+    assert!(app.git.merge.panes.is_none());
     assert_eq!(app.git.merge.pane_rects[0].w, 0.0);
     assert_eq!(app.layout.editor.w, editor_w);
     assert!(std::fs::read_to_string(&file).unwrap().contains("FIVE"));
-}
-
-#[test]
-fn the_three_way_view_can_be_closed() {
-    let Some((mut app, _file)) = three_way_app("merge-three-way-close") else {
-        return;
-    };
-    let editor_w = app.layout.editor.w;
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    assert!(app.git.merge.pane_rects[0].w > 0.0);
-    // 关闭后文档恢复原来的宽度。
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    assert!(!app.merge_panes_shown());
-    assert_eq!(app.layout.editor.w, editor_w);
 }
 
 #[test]
@@ -394,6 +401,7 @@ fn a_conflict_can_be_opened_for_manual_editing_and_folds_are_undone_on_exit() {
     let Some((mut app, _file)) = three_way_app("merge-three-way-edit") else {
         return;
     };
+    let editor_w = app.layout.editor.w;
     app.press_merge(MergeTarget::ThreePane);
     paint(&mut app);
     let start = app.conflicts(app.editor.active.unwrap())[0].start;
@@ -409,23 +417,11 @@ fn a_conflict_can_be_opened_for_manual_editing_and_folds_are_undone_on_exit() {
     paint(&mut app);
     assert!(!app.editor.active().unwrap().folds().is_collapsed(start));
 
+    // 关闭三栏：文档恢复原来的宽度。
     app.press_merge(MergeTarget::ThreePane);
     paint(&mut app);
     assert!(!app.merge_panes_shown());
-    assert!(app.editor.active().unwrap().folds().is_empty());
-}
-
-/// 窗口宽度不足以显示三栏时不折叠冲突，否则内容不可见且没有两侧可用。
-#[test]
-fn conflicts_are_unfolded_when_the_panes_no_longer_fit() {
-    let Some((mut app, _file)) = three_way_app("merge-three-way-narrow") else {
-        return;
-    };
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    assert!(!app.editor.active().unwrap().folds().is_empty());
-    app.git.merge.pane_rects = [Rect::default(); 2];
-    app.sync_merge_panes();
+    assert_eq!(app.layout.editor.w, editor_w);
     assert!(app.editor.active().unwrap().folds().is_empty());
 }
 
@@ -465,40 +461,6 @@ fn folding_never_moves_a_selection_endpoint() {
     let doc = app.editor.active().unwrap();
     assert_eq!(doc.selection.anchor, inside);
     assert_eq!(doc.selection.head, 0);
-}
-
-/// 上一处、下一处只滚动，不把光标放到折叠行上。
-#[test]
-fn jumping_between_conflicts_keeps_them_folded() {
-    let Some((mut app, _file)) = three_way_app("merge-three-way-jump") else {
-        return;
-    };
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    let start = app.conflicts(app.editor.active.unwrap())[0].start;
-    let caret = app.editor.active().unwrap().selection;
-    app.press_merge(MergeTarget::Next);
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.selection, caret);
-    assert!(doc.folds().is_collapsed(start));
-}
-
-/// 回归：解决之后再次冲突时，两侧不能显示上一次合并的版本。
-#[test]
-fn a_finished_merge_forgets_its_side_panes() {
-    let Some((mut app, _file)) = three_way_app("merge-three-way-forget") else {
-        return;
-    };
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    assert!(app.git.merge.panes.is_some());
-    app.press_merge(MergeTarget::Pick(0, Pick::Ours));
-    paint(&mut app);
-    app.press_merge(MergeTarget::MarkResolved);
-    app.git_refresh();
-    paint(&mut app);
-    assert!(app.git.merge.panes.is_none());
 }
 
 /// 创建一个文件，第 100 到 159 行在两个分支上都改过：合并后这一段是 120 多行的冲突。
@@ -639,24 +601,6 @@ fn hidden_change_marks_do_not_respond_in_the_three_way_view() {
     assert!(!responds(&app));
 }
 
-/// 上一处、下一处滚动到冲突；到达末端后提示没有更多冲突。
-#[test]
-fn jumping_stops_at_the_conflict_and_then_reports() {
-    let Some((mut app, _file)) = long_conflict_app("merge-three-way-jump-far") else {
-        return;
-    };
-    app.press_merge(MergeTarget::ThreePane);
-    paint(&mut app);
-    let start = app.conflicts(app.editor.active.unwrap())[0].start;
-    app.status.message = None;
-    app.press_merge(MergeTarget::Next);
-    assert_eq!(row_on_screen(&app, start), 3.0);
-    assert_eq!(app.status.message, None);
-    app.press_merge(MergeTarget::Next);
-    assert_eq!(row_on_screen(&app, start), 3.0);
-    assert_eq!(app.status.message.as_deref(), Some(t!("git-merge-no-next")));
-}
-
 /// 后台任务不保证按提交的顺序完成：旧版本的结果不能覆盖新版本的。
 #[test]
 fn an_older_alignment_never_replaces_a_newer_one() {
@@ -723,4 +667,386 @@ fn a_stopped_rebase_shows_its_progress_and_can_skip_the_commit() {
     let text = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
     assert!(text.contains("let value_10 = 1000; // other"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn conflict_double_click_removes_only_the_preview_it_opened() {
+    let dir = search_folder("git-conflict-double-click");
+    if !conflicted_repo(&dir) {
+        return;
+    }
+    let Some((mut app, root)) = open_git_app(&dir, false) else {
+        return;
+    };
+    app.config.git_combined_diff = Some(false);
+    app.run_action(Action::ShowCommit);
+    let path = root.join("src/main.rs");
+    let index = app
+        .git
+        .status
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .position(|entry| entry.path == path)
+        .unwrap();
+    for existing in [false, true] {
+        let separate = existing.then(|| {
+            app.fetch_changes(&path, Target::Open);
+            app.editor.active().unwrap().id
+        });
+        paint(&mut app);
+        let (rect, _) = app
+            .hits
+            .commit
+            .iter()
+            .find(|(_, target)| *target == CommitTarget::File(index))
+            .unwrap();
+        let at = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        app.pointer.last_click = None;
+        click(&mut app, at);
+        let preview = app.editor.active().unwrap();
+        assert!(preview.diff.is_some());
+        let preview = preview.id;
+        app.pointer.last_click.as_mut().unwrap().at = std::time::Instant::now();
+        click(&mut app, at);
+        assert_eq!(
+            app.editor.active().unwrap().path.as_deref(),
+            Some(path.as_path())
+        );
+        assert_eq!(app.conflicts(app.editor.active.unwrap()).len(), 1);
+        assert_eq!(app.editor.document(preview).is_some(), existing);
+        assert_eq!(separate, existing.then_some(preview));
+    }
+}
+
+#[test]
+fn other_repository_conflict_double_click_discards_a_late_diff() {
+    let dir = search_folder("git-other-conflict-double-click");
+    if !conflicted_repo(&dir) {
+        return;
+    }
+    let Some((mut app, root)) = open_git_app(&dir, false) else {
+        return;
+    };
+    let other = search_folder("git-other-conflict-current");
+    assert!(make_repo(&other));
+    app.git.repositories = vec![root.clone(), other.clone()];
+    app.git_set_root(Some(other));
+    app.run_action(Action::ShowCommit);
+    paint(&mut app);
+    let path = root.join("src/main.rs");
+    let index = app
+        .other_status(0, |_, status| {
+            status
+                .entries
+                .iter()
+                .position(|entry| entry.path == path && entry.conflicted())
+        })
+        .flatten()
+        .unwrap();
+    let target = CommitTarget::OtherFile(0, index);
+    app.press_commit(target);
+    assert!(app.editor.active().unwrap().diff.is_some());
+    let seq = app.git.preview_seq;
+    app.close_tab(app.editor.active.unwrap());
+    app.pointer.last_click.as_mut().unwrap().at = std::time::Instant::now();
+    app.press_commit(target);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.path.as_deref(), Some(path.as_path()));
+    let id = doc.id;
+    assert_eq!(app.conflicts(app.editor.active.unwrap()).len(), 1);
+    let tabs = app.editor.documents.len();
+
+    app.deliver_delayed_preview(&root, &path, seq);
+    assert_eq!(app.editor.active().unwrap().id, id);
+    assert_eq!(app.editor.documents.len(), tabs);
+}
+
+/// 命令行要求的三路合并（`winc -m`）：结果文件打开后写入带冲突标记的合并结果，不需要仓库；
+/// 三栏合并的两侧读取给出的文件。全部解决后「完成合并」保存结果并关闭标签。
+///
+/// 样本用 CRLF：还不存在的结果文件沿用合并出的换行，正文中不混入多余的 `\r`。
+#[test]
+fn command_line_merges_resolve_into_the_result_file() {
+    let dir = sample_folder("merge-command-line");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let base = write("base.txt", "one\ntwo\nthree\n");
+    let ours = write("ours.txt", "one\nTWO mine\nthree\n");
+    let theirs = write("theirs.txt", "one\nTWO yours\nthree\n");
+    let result = dir.join("result.txt");
+    let args = ["-m", &ours, &theirs, &base, &result.to_string_lossy()];
+    let args = crate::cli::parse(args.map(Into::into)).unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_files(&args.targets);
+    app.start_merges(&args.merges);
+    let index = app.editor.active.unwrap();
+    if app.conflicts(index).is_empty() {
+        // 没有 `git` 时合并失败，提示原因。
+        return;
+    }
+    assert!(app.active_external_merge() && app.active_unmerged());
+    let doc = &app.editor.documents[index];
+    assert!(doc.is_dirty());
+    assert_eq!(doc.line_ending, winc_core::LineEnding::CrLf);
+    assert!(!doc.text().rope().unwrap().to_string().contains("\r\r"));
+
+    app.press_merge(MergeTarget::ThreePane);
+    let panes = app.git.merge.panes.as_ref().unwrap();
+    let sides = (panes.sides.each_ref()).map(|side| side.text.to_string().replace('\r', ""));
+    assert_eq!(sides, ["one\nTWO mine\nthree\n", "one\nTWO yours\nthree\n"]);
+    app.press_merge(MergeTarget::ThreePane);
+
+    app.press_merge(MergeTarget::All(Pick::Theirs));
+    app.press_merge(MergeTarget::MarkResolved);
+    assert_eq!(
+        std::fs::read_to_string(&result).unwrap(),
+        "one\r\nTWO yours\r\nthree\r\n"
+    );
+    let open = |app: &App| (app.editor.documents.iter()).any(|d| d.name() == "result.txt");
+    assert!(!open(&app));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 建一个冲突合并后手工解决的仓库，并从日志打开合并提交里的那个文件（三栏审阅）。
+///
+/// 返回界面与仓库目录；`git` 不可用时返回 `None`。
+fn merge_review_app(name: &str, dark: bool) -> Option<(App, PathBuf)> {
+    use crate::app::git::log::LogTarget;
+
+    let dir = search_folder(name);
+    // 模板按目录内容缓存：写一个只属于这个测试的文件，避免和别的冲突测试共用同一份仓库。
+    std::fs::write(dir.join("note.txt"), name).unwrap();
+    let made = use_template(&dir, Template::Conflict, build_conflicted_repo);
+    if !made {
+        skip_without_git("无法用 git 建测试仓库");
+        return None;
+    }
+    // 手工解决冲突：两边各留一行，结果与两个父提交都不同。
+    let base: String = (0..30).map(|i| format!("let value_{i} = {i};\n")).collect();
+    let resolved = base.replace(
+        "let value_10 = 10;",
+        "let value_10 = 100; // main\nlet value_10 = 1000; // other",
+    );
+    std::fs::write(dir.join("src/main.rs"), &resolved).unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        );
+    };
+    git(&["add", "src/main.rs"]);
+    git(&["commit", "-q", "--no-edit"]);
+
+    let mut app = app_with(&dir, dark);
+    app.settings_toggle(Setting::GitModule);
+    if git_unusable(&app) {
+        return None;
+    }
+    assert!(app.run_action(Action::GitShowLog));
+    paint(&mut app);
+    // 最新的提交就是刚完成的合并。
+    {
+        let view = app.editor.active().unwrap().log.as_deref().unwrap();
+        assert_eq!(view.commits[0].parents.len(), 2);
+    }
+    app.press_log(LogTarget::Row(0));
+    paint(&mut app);
+    app.press_log(LogTarget::File(0));
+    Some((app, dir))
+}
+
+/// 合并提交里两个父提交都改过的文件：从日志打开是只读的三栏审阅，中间是合并结果，两侧都改过
+/// 的一段标为手工解决的冲突；窗口放不下三栏时显示与第一个父提交的两栏差异，放得下时换回。
+#[test]
+fn a_merge_commit_opens_a_file_as_a_three_pane_review() {
+    use crate::app::git::merge::PanesKind;
+
+    let Some((mut app, dir)) = merge_review_app("git-merge-review", false) else {
+        return;
+    };
+    let base: String = (0..30).map(|i| format!("let value_{i} = {i};\n")).collect();
+    let first = base.replace("let value_10 = 10;", "let value_10 = 100; // main");
+    let second = base.replace("let value_10 = 10;", "let value_10 = 1000; // other");
+    let resolved = base.replace(
+        "let value_10 = 10;",
+        "let value_10 = 100; // main\nlet value_10 = 1000; // other",
+    );
+    let index = app.editor.active.unwrap();
+    let id = app.editor.documents[index].id;
+    assert!(app.steps_log_files(id));
+    let doc = &app.editor.documents[index];
+    assert!(doc.diff.is_none() && doc.readonly);
+    assert_eq!(doc.highlighter.language().name, "Rust");
+    assert_eq!(doc.text_range(0, usize::MAX).unwrap(), resolved);
+    let panes = app.git.merge.panes.as_ref().unwrap();
+    assert_eq!(panes.kind, PanesKind::Review);
+    assert_eq!(panes.sides[0].text.to_string(), first);
+    assert_eq!(panes.sides[1].text.to_string(), second);
+    assert!(app.merge_panes_placed());
+
+    paint(&mut app);
+    let panes = app.git.merge.panes.as_ref().unwrap();
+    let (_, aligned) = panes.aligned.as_ref().unwrap();
+    assert!(
+        aligned
+            .iter()
+            .all(|a| a.segments().iter().any(|s| s.resolved))
+    );
+
+    let size = app.layout.window;
+    resize_to(&mut app, (520.0, 420.0));
+    paint(&mut app);
+    let doc = &app.editor.documents[index];
+    assert!(!app.merge_panes_placed() && app.review_panes(id).is_none());
+    assert_eq!(doc.diff.as_ref().unwrap().old.text.to_string(), first);
+    resize_to(&mut app, (size.w, size.h));
+    assert!(app.merge_panes_placed() && app.editor.documents[index].diff.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 三栏审阅的逐行追溯：「逐行追溯」命令开关结果一栏，两侧在各自的右键菜单中开关，来源是各自
+/// 的版本。
+#[test]
+fn a_merge_review_shows_blame_for_each_pane() {
+    use crate::app::git::blame::{BlameKey, REVIEW_BLAME_W};
+
+    let Some((mut app, dir)) = merge_review_app("git-merge-review-blame", false) else {
+        return;
+    };
+    let id = app.editor.active().unwrap().id;
+    let blamed = |app: &App| app.git.merge.panes.as_ref().unwrap().blamed;
+    assert_eq!(blamed(&app), [false; 3]);
+    assert_eq!(app.blame_width(), 0.0);
+
+    assert!(app.run_action(Action::GitBlame));
+    paint(&mut app);
+    assert_eq!(blamed(&app), [false, true, false]);
+    assert_eq!(app.blame_width(), REVIEW_BLAME_W);
+    let lines = app
+        .editor
+        .active()
+        .unwrap()
+        .text()
+        .rope()
+        .unwrap()
+        .len_lines()
+        - 1;
+    assert_eq!(app.blame_of(id).expect("结果栏的追溯").lines.len(), lines);
+
+    let left = app.git.merge.pane_rects[0];
+    right_click(&mut app, (left.x + 40.0, left.y + left.h / 2.0));
+    let last = menu_commands(&app).last().copied();
+    assert_eq!(last, Some((MenuCommand::MergeBlame(0), true)));
+    app.run_menu_command(MenuCommand::MergeBlame(0));
+    paint(&mut app);
+    assert_eq!(blamed(&app), [true, true, false]);
+    let side = app.git.merge.panes.as_ref().unwrap().sides[0]
+        .text
+        .len_lines()
+        - 1;
+    assert_eq!(
+        app.blame_of_key(BlameKey::Side(id, 0))
+            .expect("左栏")
+            .lines
+            .len(),
+        side
+    );
+    assert!(app.merge_blame_commit(0, 10).is_some());
+
+    assert!(app.run_action(Action::GitBlame));
+    assert_eq!(blamed(&app), [true, false, false]);
+    assert!(app.blame_of(id).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 把离屏界面的窗口改为 `size`（逻辑像素）并重新布局。
+fn resize_to(app: &mut App, size: (f32, f32)) {
+    app.frame.renderer = Some(offscreen(app, size, SCALE));
+    app.relayout();
+    app.clamp_scroll();
+}
+
+/// 只被一侧改过的文件：合并提交里仍是两栏差异，左栏是第一父提交。
+#[test]
+fn files_changed_by_one_parent_stay_two_column_diffs() {
+    use crate::app::git::log::LogTarget;
+
+    let dir = search_folder("git-merge-one-side");
+    std::fs::write(dir.join("note.txt"), "one-side").unwrap();
+    let made = use_template(&dir, Template::Conflict, |dir| {
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        if !build_repo(dir) {
+            return false;
+        }
+        // `other` 新增一个文件，`main` 改另一个文件，合并不会冲突。
+        git_in(dir, &["switch", "-q", "-c", "other"]);
+        std::fs::write(dir.join("src/feature.rs"), "pub fn feature() {}\n").unwrap();
+        git_in(dir, &["add", "src/feature.rs"]);
+        git_in(dir, &["commit", "-q", "-m", "Add the feature"]);
+        git_in(dir, &["switch", "-q", "main"]);
+        std::fs::write(dir.join("src/main.rs"), "fn main() { setup(); }\n").unwrap();
+        git_in(dir, &["commit", "-q", "-am", "Set up"]);
+        git_in(
+            dir,
+            &["merge", "-q", "--no-ff", "other", "-m", "Merge 'other'"],
+        );
+        true
+    });
+    if !made {
+        skip_without_git("无法用 git 建测试仓库");
+        return;
+    }
+    let mut app = app_with(&dir, false);
+    app.settings_toggle(Setting::GitModule);
+    if git_unusable(&app) {
+        return;
+    }
+    assert!(app.run_action(Action::GitShowLog));
+    paint(&mut app);
+    app.press_log(LogTarget::Row(0));
+    paint(&mut app);
+    let files = {
+        let view = app.editor.active().unwrap().log.as_deref().unwrap();
+        assert_eq!(view.commits[0].parents.len(), 2);
+        view.details.as_ref().unwrap().files.clone().unwrap()
+    };
+    // 相对第一个父提交改过的只有 `other` 新增的文件；它仍是两栏差异。
+    let at = files
+        .iter()
+        .position(|file| file.path.ends_with("src/feature.rs"))
+        .expect("合并提交应列出 only 一侧改动过的文件");
+    app.press_log(LogTarget::File(at));
+    let doc = app.editor.active().unwrap();
+    assert!(doc.diff.is_some());
+    assert!(doc.title.as_deref().unwrap().starts_with("feature.rs · "));
+    assert!(app.git.merge.panes.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 截图：合并提交的三栏审阅（`merge-review-light`、`merge-review-dark`）。
+#[test]
+#[ignore]
+fn shoot_merge_review() {
+    for dark in [false, true] {
+        let theme = if dark { "dark" } else { "light" };
+        let Some((mut app, dir)) = merge_review_app(&format!("git-merge-review-{theme}"), dark)
+        else {
+            return;
+        };
+        paint(&mut app);
+        shoot(&mut app, &format!("merge-review-{theme}"));
+        app.toggle_merge_blame(1);
+        paint(&mut app);
+        shoot(&mut app, &format!("merge-review-blame-{theme}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

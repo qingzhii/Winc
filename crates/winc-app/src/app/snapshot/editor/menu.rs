@@ -7,7 +7,7 @@ fn right_clicking_the_text_offers_format_cut_copy_paste() {
     use MenuCommand::{
         AddBookmark, CompareSelectionWithClipboard, CompareWithClipboard, CompareWithSaved, Copy,
         CopyReference, Cut, FindReferences, Fix, Format, FormatSelection, GoToDefinition,
-        ListBookmarks, Paste, RemoveBookmark,
+        ListBookmarks, LspRestart, LspStart, LspStop, Paste, RemoveBookmark,
     };
 
     let dir = search_folder("editor-menu");
@@ -50,9 +50,18 @@ fn right_clicking_the_text_offers_format_cut_copy_paste() {
             (Cut, true),
             (Copy, true),
             (Paste, true),
-            (CopyReference, true)
+            (CopyReference, true),
         ]
     );
+    // 语言服务器模块开启后，菜单末尾加上启停服务器的命令。
+    app.config.lsp_enabled = Some(true);
+    right_click_text(&mut app, 1, 10);
+    assert_eq!(
+        menu_commands(&app)[14..],
+        [(LspStart, true), (LspStop, false), (LspRestart, false)]
+    );
+    app.config.lsp_enabled = None;
+    right_click_text(&mut app, 1, 10);
     assert_eq!(selection(&app), (20, 26));
     app.run_menu_command(Copy);
     assert_eq!(app.clipboard.copied.as_deref(), Some("config"));

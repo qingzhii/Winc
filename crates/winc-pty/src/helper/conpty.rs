@@ -1,7 +1,7 @@
 //! Windows 上的伪终端：ConPTY（`CreatePseudoConsole`）和在其中运行的进程。
 //!
-//! 每个终端的 shell 放进一个作业对象，关掉时整个作业一起结束；辅助进程意外退出时句柄随之关闭，
-//! 系统同样结束其中的进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。输出管道和 stdin 都不能
+//! 每个终端的 shell 及其启动的进程放进一个作业：挂断只结束连着控制台的进程（[`Pty::hang_up`]），
+//! 停止程序（[`Pty::stop_all`]）或辅助进程意外退出时结束作业中的全部进程。输出管道和 stdin 都不能
 //! `poll`：各由一个后台线程读进缓冲区并唤醒事件循环（[`wait`]），事件循环从缓冲区取
 //! （[`Pty::read`]、[`read_stdin`]），没有数据时得到 `WouldBlock`，缓冲区满时读线程等待取走。
 //! 输入由另一个后台线程写入管道；关闭伪终端要等控制台进程退出，在后台线程上进行。
@@ -17,22 +17,23 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 use winc_pty::protocol::Size;
@@ -124,7 +125,12 @@ pub struct Pty {
     /// shell 的进程。
     process: OwnedHandle,
     /// shell 和它启动的所有进程所在的作业。
+    ///
+    /// 挂断之前带有 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：辅助进程意外退出时句柄随之关闭，系统
+    /// 结束其中的全部进程。
     job: OwnedHandle,
+    /// 是否结束作业中的全部进程，见 [`Self::stop_all`]。
+    all: AtomicBool,
 }
 
 impl Pty {
@@ -154,6 +160,7 @@ impl Pty {
             output: Arc::default(),
             process,
             job,
+            all: AtomicBool::new(false),
         });
         let pty = match pty {
             Ok(pty) => pty,
@@ -215,9 +222,16 @@ impl Pty {
         }
     }
 
-    /// 挂断：关掉伪终端，其中的程序收到关闭控制台的通知。
+    /// 改完尺寸后伪终端是否按新尺寸重画整个视口（系统的 ConPTY），见 `api::Api`。
+    pub fn repaints_on_resize(&self) -> bool {
+        self.api.repaints_on_resize
+    }
+
+    /// 挂断：关掉伪终端，连着它的程序收到关闭控制台的通知并随之结束。
     ///
-    /// 关闭在后台线程上进行，本函数不等它完成；已经挂断过时什么也不做。
+    /// 没有调用过 [`Self::stop_all`] 时撤销作业的 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`：脱离
+    /// 控制台的进程（图形程序、`start` 新开窗口的程序）在作业的句柄关闭后继续运行。关闭在后台
+    /// 线程上进行，本函数不等它完成；已经挂断过时什么也不做。
     pub fn hang_up(&self) {
         let console = self
             .console
@@ -225,6 +239,11 @@ impl Pty {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(console) = console {
+            if !self.all.load(Ordering::Relaxed)
+                && let Err(error) = set_limits(&self.job, limit_flags(false))
+            {
+                eprintln!("winc-pty: 无法撤销作业的限制：{error}");
+            }
             // SAFETY: 伪终端由 `self.api` 创建；值已经从 `Mutex` 中取走，只关闭一次，
             // `resize` 之后拿不到它。
             unsafe { close_in_background(self.api, console) };
@@ -236,19 +255,32 @@ impl Pty {
         self.hang_up();
     }
 
-    /// 挂断以后到期仍未退出时结束整个作业里的所有进程。
+    /// 停止程序：此后挂断、到期结束和释放都针对作业中的全部进程，包括脱离控制台的进程。
     ///
-    /// `reaped` 在 Windows 上没有用：作业里的进程一起结束，不区分 shell 是否已经回收。
+    /// 须在 [`Self::hang_up`] 之前调用。
+    pub fn stop_all(&self) {
+        self.all.store(true, Ordering::Relaxed);
+    }
+
+    /// 挂断以后到期仍未退出时强制结束：调用过 [`Self::stop_all`] 时结束作业中的全部进程，否则只
+    /// 结束 shell，连着控制台的其他进程随控制台关闭而结束。
+    ///
+    /// `reaped` 在 Windows 上没有用：进程句柄由本结构体持有，进程号不会给别的进程。
     pub fn kill(&self, _reaped: bool) {
-        // SAFETY: 作业句柄由本结构体持有且没有关闭；作业里已经没有进程时调用没有效果。
-        unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+        if self.all.load(Ordering::Relaxed) {
+            // SAFETY: 作业句柄由本结构体持有且没有关闭；作业里已经没有进程时调用没有效果。
+            unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) };
+        } else {
+            // SAFETY: 进程句柄由本结构体持有且没有关闭；进程已经退出时调用失败，没有其他影响。
+            unsafe { TerminateProcess(self.process.as_raw_handle() as HANDLE, 1) };
+        }
     }
 
     /// 返回 shell 的退出码；还在运行、或者它的输出尚未读到结尾时返回 `None`。
     ///
-    /// shell 退出时，控制台可能尚未把它最后的输出写进管道。这时挂断伪终端并结束作业中剩下的
-    /// 进程：控制台写完剩余的输出后退出，管道随之关闭，读线程读到结尾并唤醒事件循环，此后才
-    /// 返回退出码。调用方因此能在报告退出之前取到全部输出。
+    /// shell 退出时，控制台可能尚未把它最后的输出写进管道。这时挂断伪终端并结束剩下的进程
+    /// （范围同 [`Self::kill`]）：控制台写完剩余的输出后退出，管道随之关闭，读线程读到结尾并唤醒
+    /// 事件循环，此后才返回退出码。调用方因此能在报告退出之前取到全部输出。
     pub fn try_wait(&self) -> Option<i32> {
         let handle = self.process.as_raw_handle() as HANDLE;
         // SAFETY: 进程句柄有效；超时为 0，只查询不等待。
@@ -269,7 +301,7 @@ impl Pty {
         Some(code as i32)
     }
 
-    /// 返回前台作业：Windows 上没有前台进程组，总是 `None`；关掉时整个作业一起结束。
+    /// 返回前台作业：Windows 上没有前台进程组，总是 `None`；关掉时结束的范围见 [`Self::hang_up`]。
     pub fn foreground_group(&self) -> Option<Pid> {
         None
     }
@@ -287,7 +319,7 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // 作业的句柄随后关闭，系统结束作业中剩下的进程。
+        // 作业的句柄随后关闭：挂断时撤销了限制的，其中剩下的进程继续运行，否则由系统结束。
         self.hang_up();
         // 写线程不再等下一段，随后关闭管道的写入端；读线程读到的不再有人取，直接丢弃。
         (self.input.chunk.lock())
@@ -632,9 +664,27 @@ fn new_job() -> io::Result<OwnedHandle> {
     }
     // SAFETY: 句柄是刚建好的，交给 `OwnedHandle` 持有，之后不再用原始值。
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    set_limits(&job, limit_flags(true))?;
+    Ok(job)
+}
+
+/// 返回作业的限制：`kill_on_close` 为真时关掉作业的最后一个句柄结束其中的全部进程。
+///
+/// 不允许进程脱离作业（`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` 等）：停止程序时要结束 shell
+/// 启动的全部进程，连着控制台与否由挂断时是否撤销限制区分。
+fn limit_flags(kill_on_close: bool) -> JOB_OBJECT_LIMIT {
+    if kill_on_close {
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    } else {
+        0
+    }
+}
+
+/// 把作业 `job` 的限制设为 `flags`，其余限制清零。
+fn set_limits(job: &OwnedHandle, flags: JOB_OBJECT_LIMIT) -> io::Result<()> {
     // SAFETY: 全零是 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 的合法初值，随后只设 `LimitFlags`。
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = flags;
     // SAFETY: 作业句柄有效；结构的大小如实给出，指针指向本地变量，调用期间一直有效。
     let set = unsafe {
         SetInformationJobObject(
@@ -647,7 +697,7 @@ fn new_job() -> io::Result<OwnedHandle> {
     if set == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(job)
+    Ok(())
 }
 
 /// 返回伪终端的尺寸。

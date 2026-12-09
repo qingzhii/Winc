@@ -60,17 +60,6 @@ fn edges_run_along_the_axes_in_every_direction() {
 }
 
 #[test]
-fn a_node_directly_below_another_is_reached_by_a_straight_line() {
-    // b 比 a 宽，二者的中心不在同一列：接点移到对方的正上方，连线不拐弯。
-    let lines = lines(
-        "flowchart TB\n a --> b\n b --> c\n b --> d\n",
-        Ports::Shared,
-    );
-    assert_eq!(lines[0].len(), 2, "{:?}", lines[0]);
-    assert!((lines[0][0].0 - lines[0][1].0).abs() < 1.5);
-}
-
-#[test]
 fn spread_ports_give_each_edge_its_own_place_on_a_side() {
     let lines = lines(
         "flowchart TB\n a --> b\n a --> c\n a --> d\n",

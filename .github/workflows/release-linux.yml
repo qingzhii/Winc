@@ -18,6 +18,11 @@ jobs:
   build:
     # Each architecture is built and packaged on a runner of its own kind, never cross-compiled.
     runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
+    # and after a maintainer approves the run. No deployment is recorded.
+    environment:
+      name: release
+      deployment: false
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
@@ -46,6 +51,17 @@ jobs:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
         run: |
           node release/common/config.mjs --output "$RUNNER_TEMP/build-config.json"
+      # The packages do not carry the remote servers. The build records their sizes and SHA-256
+      # (WINC_REMOTE_SERVERS), and the app downloads the one an SSH host needs; the remote-servers
+      # and windows-servers jobs build them once, and the server-assets job publishes them.
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
       # Compiled against the oldest supported glibc (release/linux/baseline.env), not the runner's.
       - name: Compile
         run: |
@@ -53,13 +69,7 @@ jobs:
           bash release/linux/baseline.sh cargo xtask icons "target/$TARGET/release/bundle/icons"
       - name: Verify glibc baseline
         run: bash release/linux/verify-baseline.sh "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"
-      # The remote server runs on Linux hosts whatever system this package is for. It is static and
-      # has no C code, so the linker bundled with Rust builds every architecture on any runner.
-      - name: Compile remote server
-        run: bash release/linux/baseline.sh cargo xtask server
-      # Arch Linux itself is x86_64 only.
       - name: Bundle and verify Arch package
-        if: inputs.arch == 'x64'
         run: bash release/linux/arch/package.sh "$TARGET"
       - name: Bundle and verify RPM package
         run: bash release/linux/rpm/package.sh "$TARGET"
@@ -91,8 +101,10 @@ jobs:
           trap 'rm -rf "$workdir"' EXIT
           (cd "$workdir" && "$GITHUB_WORKSPACE/${images[0]}" --appimage-extract >/dev/null 2>&1)
           test -d "$workdir/squashfs-root/usr/lib"
-          test -f "$workdir/squashfs-root/usr/lib/winc/winc-server-Linux-x86_64"
-          test -f "$workdir/squashfs-root/usr/lib/winc/winc-server-Linux-aarch64"
+          # The remote servers are downloaded when a host needs one; the app records them.
+          test ! -e "$workdir/squashfs-root/usr/lib/winc"
+          LC_ALL=C grep -aqE 'Linux-x86_64:[0-9]+:[0-9a-f]{64}' \
+            "$workdir/squashfs-root/usr/bin/winc"
           if find "$workdir/squashfs-root/usr/lib" -name 'libwayland*' -print -quit | grep -q .; then
             echo "::error::AppImage still bundles Wayland libraries"
             exit 1
@@ -103,8 +115,11 @@ jobs:
           dpkg-deb --contents target/"$TARGET"/release/bundle/deb/*.deb | tee "$RUNNER_TEMP/deb-contents"
           grep -q ./usr/bin/winc-pty "$RUNNER_TEMP/deb-contents"
           grep -q ./usr/bin/winc "$RUNNER_TEMP/deb-contents"
-          grep -q ./usr/lib/winc/winc-server-Linux-x86_64 "$RUNNER_TEMP/deb-contents"
-          grep -q ./usr/lib/winc/winc-server-Linux-aarch64 "$RUNNER_TEMP/deb-contents"
+          # The remote servers are downloaded when a host needs one, as in the AppImage.
+          if grep -q ./usr/lib/winc "$RUNNER_TEMP/deb-contents"; then
+            echo "::error::Debian package still bundles the remote servers"
+            exit 1
+          fi
       - name: Stage release assets
         run: |
           node release/common/collect-assets.mjs --platform "$PLATFORM" \

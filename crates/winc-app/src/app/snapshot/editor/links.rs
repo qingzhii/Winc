@@ -1,7 +1,6 @@
 //! 源代码中链接的测试：识别、打开本地文件和维基链接、跳到标题、悬停和右键菜单。
 
 use super::*;
-use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 use winc_preview::markdown::syntax::WIKI;
 
 /// 把光标放在当前文档中 `text` 第一次出现处之后 1 个字符的位置。
@@ -42,7 +41,7 @@ fn links_in_markdown_source_open_from_the_caret() {
     let (mut app, dir) = notes("source-links");
     let url_at = |app: &mut App, text: &str| {
         caret_in(app, text);
-        app.link_at_caret().map(|link| link.url)
+        app.link_at_caret().and_then(|link| link.url)
     };
     // 网址只识别，不在测试中打开浏览器。
     let url = "https://winc.si/zh-cn/";
@@ -110,37 +109,45 @@ fn links_in_markdown_source_open_from_the_caret() {
 }
 
 #[test]
-fn the_editor_menu_offers_the_link_under_the_caret() {
-    let (mut app, dir) = notes("source-link-menu");
-    paint(&mut app);
-    let first = |app: &mut App, text: &str| {
-        caret_in(app, text);
-        let id = app.editor.active().unwrap().id;
-        app.open_context_menu(MenuTarget::Editor(id), (0.0, 0.0));
-        let first = menu_commands(app)[0];
-        app.overlays.context_menu = None;
-        first
-    };
-    assert_eq!(first(&mut app, "[[note"), (MenuCommand::OpenLink, true));
-    assert_eq!(first(&mut app, "见 "), (MenuCommand::GoToDefinition, true));
-    let _ = std::fs::remove_dir_all(&dir);
+fn closing_new_link_tabs_retraces_the_markdown_links() {
+    let (mut app, dir) = notes("link-tab-chain");
+    let near = dir.join("near");
+    std::fs::write(near.join("note.md"), "[数据](data.csv)").unwrap();
+    // 两次跳转时，来源都不是标签栏最后一个。
+    app.open_path(&near.join("v1.2 notes.md"));
+    app.open_path(&near.join("index.md"));
+    caret_in(&mut app, "[[note");
+    assert!(app.open_link_at_caret());
+    assert_eq!(active_name(&app), "note.md");
+
+    app.open_path(&dir.join("far/deep/note.md"));
+    app.open_path(&near.join("note.md"));
+    caret_in(&mut app, "[数据]");
+    assert!(app.open_link_at_caret());
+    assert_eq!(active_name(&app), "data.csv");
+    app.close_tab(app.editor.active.unwrap());
+    assert_eq!(
+        app.editor.active().unwrap().path,
+        Some(near.join("note.md"))
+    );
+    app.close_tab(app.editor.active.unwrap());
+    assert_eq!(active_name(&app), "index.md");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 其他语言中只认网址；`[文字](地址)` 和 `[[名字]]` 是代码。
 #[test]
-fn only_urls_are_links_outside_markdown() {
-    let dir = sample_folder("source-links-code");
-    let code = "// https://winc.si\nlet a = b[i](x); let c = [[1]];\n";
-    std::fs::write(dir.join("a.rs"), code).unwrap();
-    let mut app = app_with(&dir.join("a.rs"), false);
-    let link = |app: &mut App, text: &str| {
-        caret_in(app, text);
-        app.link_at_caret().map(|link| link.url)
-    };
-    assert_eq!(link(&mut app, "https").as_deref(), Some("https://winc.si"));
-    assert_eq!(link(&mut app, "[i]"), None);
-    assert_eq!(link(&mut app, "[[1"), None);
-    let _ = std::fs::remove_dir_all(&dir);
+fn following_a_link_to_an_existing_tab_keeps_its_close_behavior() {
+    let (mut app, dir) = notes("link-tab-existing");
+    let near = dir.join("near");
+    app.open_path(&near.join("note.md"));
+    app.open_path(&near.join("data.csv"));
+    app.open_path(&near.join("index.md"));
+    caret_in(&mut app, "[数据]");
+    assert!(app.open_link_at_caret());
+    assert_eq!(active_name(&app), "data.csv");
+    app.close_tab(app.editor.active.unwrap());
+    assert_eq!(active_name(&app), "note.md");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// 按住修饰键时鼠标下的链接记下来（绘制下划线），单击打开；不按修饰键时单击只放置光标。
@@ -172,7 +179,7 @@ fn clicking_with_the_modifier_opens_the_link_under_the_mouse() {
     };
     app.update_text_link();
     let link = app.pointer.link.clone().expect("鼠标在链接上");
-    assert_eq!(link.url, format!("{WIKI}note"));
+    assert_eq!(link.url, Some(format!("{WIKI}note")));
     paint(&mut app);
     // 与上一次单击隔开，避免记为双击。
     app.pointer.last_click = None;

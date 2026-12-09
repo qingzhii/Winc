@@ -1,11 +1,18 @@
 //! 合并差异标签显示一个提交的更改：各文件依次排在一个标签里，比较第一个父提交与该提交，只读。
 //!
-//! 与「未提交的更改」共用预览标签和全部绘制、折叠、查找：改动的文件在后台读取，各段按需比较，
+//! 与「未提交的更改」共用预览标签和全部绘制、折叠、查找：改动的文件在后台读取，各段按批比较，
 //! 不随工作区和 Git 状态的变化刷新。
 
 use winc_editor::git::CommitFile;
 
 use super::*;
+
+/// 一批比较的文件数（16 个，取自调参）。
+///
+/// 一批的各版本由两个 `git` 读出（见 [`crate::app::git::log::commit_diffs`]），每个文件各启动
+/// `git` 时进程的开销远大于读取本身；一批越大启动的进程越少，第一批差异到达得越晚。同时比较
+/// [`RUNNING`] 批。
+const COMMIT_BATCH: usize = 16;
 
 /// 合并差异标签显示的内容。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +37,11 @@ pub(crate) struct CommitSource {
     title: String,
     /// 是否正在读取改动的文件。
     pub(crate) loading: bool,
+    /// 增删的行数：Git 列出改动的文件时给出的各文件之和（同 Git 日志的文件列表），读到文件
+    /// 列表即为最终的数字；二进制文件不计。
+    pub(crate) lines: (usize, usize),
+    /// 正在比较的批数。
+    batches: usize,
 }
 
 /// 后台交回合并差异标签的结果。
@@ -40,6 +52,8 @@ pub(super) enum Arrival {
     Files(String, Result<Vec<CommitFile>, String>),
     /// 准备好了要在单独的差异标签中打开的一个文件（标签的标题），或者失败的原因。
     Opened(String, Result<DiffView, String>),
+    /// 提交（提交号）的一批比较完了，各段已经由 [`Arrival::Compared`] 交回。
+    Batched(String),
 }
 
 impl Source {
@@ -92,6 +106,8 @@ impl App {
             parent: parent.map(str::to_owned),
             title: format!("{} - {subject}", crate::app::git::log::short(oid)),
             loading: true,
+            lines: (0, 0),
+            batches: 0,
         };
         let Some(tab) = self.git.combined.as_mut() else {
             return;
@@ -118,6 +134,7 @@ impl App {
             match arrival {
                 Arrival::Files(oid, files) => self.commit_files_arrived(&oid, files),
                 Arrival::Opened(title, view) => self.commit_section_opened(&title, view),
+                Arrival::Batched(oid) => self.commit_batch_done(&oid),
                 Arrival::Compared(_) => {}
             }
         }
@@ -142,6 +159,9 @@ impl App {
                 return;
             }
         };
+        source.lines = (files.iter())
+            .filter_map(|file| file.lines)
+            .fold((0, 0), |(a, r), (x, y)| (a + x, r + y));
         for file in files {
             tab.next_id += 1;
             tab.sections.push(Section {
@@ -163,47 +183,88 @@ impl App {
         self.request_redraw();
     }
 
-    /// 在后台比较提交的第 `i` 段：该文件在第一个父提交与该提交中的内容。
-    pub(super) fn compare_commit_section(&mut self, i: usize) {
+    /// 是否已有 [`RUNNING`] 批提交的段在比较：这时不再开始新的一批。
+    pub(super) fn commit_batches_full(&self) -> bool {
+        let source = self.combined_tab().and_then(|tab| tab.source.commit());
+        source.is_some_and(|source| source.batches >= RUNNING)
+    }
+
+    /// 在后台比较提交的一批段：第 `first` 段和其后等待比较的段，至多 [`COMMIT_BATCH`] 段，
+    /// 各文件在第一个父提交与该提交中的内容。每段比较完即交回，整批完成后开始下一批。
+    pub(super) fn compare_commit_batch(&mut self, first: usize) {
         let Some(tab) = self.git.combined.as_mut() else {
             return;
         };
-        let Some(source) = tab.source.commit().cloned() else {
+        let count = tab.sections.len();
+        let waiting = |s: &Section| s.stale && !s.running;
+        let batch: Vec<usize> = (first..count)
+            .chain(0..first)
+            .filter(|&i| waiting(&tab.sections[i]))
+            .take(COMMIT_BATCH)
+            .collect();
+        let Source::Commit(source) = &mut tab.source else {
             return;
         };
-        let root = source.root.clone();
-        let Some(section) = tab.sections.get_mut(i) else {
-            return;
-        };
-        section.stale = false;
-        section.running = true;
-        let file = CommitFile {
-            path: section.path.clone(),
-            from: section.from.clone(),
-            change: section.change,
-            lines: None,
-        };
+        source.batches += 1;
+        let source = source.clone();
+        let mut files = Vec::with_capacity(batch.len());
+        for i in batch {
+            let section = &mut tab.sections[i];
+            section.stale = false;
+            section.running = true;
+            files.push(CommitFile {
+                path: section.path.clone(),
+                from: section.from.clone(),
+                change: section.change,
+                lines: None,
+            });
+        }
         let sender = tab.results.0.clone();
         self.spawn_git(UserEvent::GitCombined, move |tool| {
-            let view = match &tool {
-                Ok(git) => crate::app::git::log::commit_diff(
-                    git,
-                    &root,
-                    source.parent.as_deref(),
-                    &source.oid,
-                    &file,
-                ),
-                Err(e) => Err(unusable(e)),
+            let root = source.root.clone();
+            let send = |path: &Path, view| {
+                let _ = sender.send(Arrival::Compared(Compared {
+                    root: root.clone(),
+                    path: path.to_path_buf(),
+                    kind: DiffKind::Whole,
+                    revision: None,
+                    stamp: None,
+                    view,
+                }));
             };
-            let _ = sender.send(Arrival::Compared(Compared {
-                root,
-                path: file.path,
-                kind: DiffKind::Whole,
-                revision: None,
-                stamp: None,
-                view,
-            }));
+            match &tool {
+                Ok(git) => {
+                    let revs = (source.parent.as_deref(), source.oid.as_str());
+                    let cancel = winc_editor::format::Cancel::default();
+                    crate::app::git::log::commit_diffs(
+                        git,
+                        &root,
+                        revs,
+                        &files,
+                        &cancel,
+                        |f, v| {
+                            send(&f.path, v);
+                        },
+                    );
+                }
+                Err(e) => files.iter().for_each(|f| send(&f.path, Err(unusable(e)))),
+            }
+            let _ = sender.send(Arrival::Batched(source.oid));
         });
+    }
+
+    /// 提交 `oid` 的一批比较完了：开始下一批。期间换了内容时不处理。
+    fn commit_batch_done(&mut self, oid: &str) {
+        let Some(tab) = self.git.combined.as_mut() else {
+            return;
+        };
+        let Source::Commit(source) = &mut tab.source else {
+            return;
+        };
+        if source.oid == oid {
+            source.batches = source.batches.saturating_sub(1);
+            self.pump_combined();
+        }
     }
 
     /// 在单独的差异标签中打开提交的第 `i` 段（段头上的按钮）：在后台准备，到达后新开标签。
@@ -240,7 +301,7 @@ impl App {
     fn commit_section_opened(&mut self, title: &str, view: Result<DiffView, String>) {
         match view {
             Ok(view) => {
-                self.editor.show_diff_in(None, title, view);
+                self.editor.show_diff_in(None, title, view, None);
                 self.relayout();
                 self.request_redraw();
             }

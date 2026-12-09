@@ -308,8 +308,11 @@ impl App {
         if index >= self.terminal.tabs.len() {
             return;
         }
-        if !self.terminal.open && !self.terminal_in_editor() {
-            self.set_terminal_open(true);
+        if !self.terminal.group_shown(self.terminal.group_at) && !self.terminal_in_editor() {
+            let dock = self.terminal.group_dock(self.terminal.group_at);
+            self.reveal_terminal_dock(dock);
+            self.set_dock_open(dock, true);
+            self.relayout();
         }
         let tab = &self.terminal.tabs[index];
         let mut field = TextField::default();
@@ -584,6 +587,3 @@ impl App {
         self.dragged_terminal_id().is_some() && self.pointer_off_terminal_strip()
     }
 }
-
-#[cfg(test)]
-mod tests;

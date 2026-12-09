@@ -94,6 +94,44 @@ fn launched(
 }
 
 #[test]
+fn opens_ignore_local_tabs_and_warn_for_disconnected_ssh_tabs() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.terminal.tabs.push(TermTab::new(1, Size::default()));
+    let mut ssh = TermTab::new(2, Size::default());
+    let target = winc_backend::Target::new("terminal-open-offline").unwrap();
+    ssh.remote_target = Some(target.clone());
+    app.terminal.tabs.push(ssh);
+    let open = |tab, path: &[u8]| FromHelper::Event {
+        tab,
+        event: Event::Open {
+            path: path.to_vec(),
+            directory: false,
+            line: 1,
+            col: 0,
+        },
+    };
+    let count = app.editor.tab_count();
+    for (tab, path) in [
+        (1, &b"/local.rs"[..]),
+        (3, b"/missing-tab.rs"),
+        (2, b"relative.rs"),
+        (2, b"/bad/control\n.rs"),
+        (2, b"/bad/../traversal.rs"),
+    ] {
+        app.terminal_message(open(tab, path));
+        assert_eq!(app.editor.tab_count(), count);
+        assert!(app.notices.is_empty());
+    }
+    app.terminal_message(open(2, b"/valid/new.rs"));
+    assert_eq!(app.editor.tab_count(), count);
+    let notice = t!("workspace-remote-lost", host = target.as_str());
+    assert_eq!(app.notices.text(), Some(notice.as_str()));
+}
+
+#[test]
 fn the_terminal_signs_in_with_the_key_file_given_for_the_host() {
     let target = winc_backend::Target::new("me@keyed-terminal").unwrap();
     let dir = winc_backend::virtual_path(&target, b"/srv");
@@ -105,10 +143,12 @@ fn the_terminal_signs_in_with_the_key_file_given_for_the_host() {
 
 #[test]
 fn a_remote_shell_gets_the_integration_once_its_scripts_are_there() {
+    use winc_backend::remote::Host;
+
     let target = winc_backend::Target::new("me@integrated").unwrap();
     let at = winc_backend::locate(&winc_backend::virtual_path(&target, b"/srv/app")).unwrap();
     let command = |integration, ready| {
-        let launch = remote_launch(&at, integration, ready, None);
+        let launch = remote_launch(&at, integration, ready, None, Some(Host::Unix));
         String::from_utf8(launch.args.last().unwrap().clone()).unwrap()
     };
     let plain = "cd '/srv/app' && exec $SHELL -l";
@@ -121,20 +161,26 @@ fn a_remote_shell_gets_the_integration_once_its_scripts_are_there() {
         integrated.starts_with("cd '/srv/app' && exec sh -c '"),
         "{integrated}"
     );
-    // 随机数的位置留给辅助进程填，其后是「不换提示符」和「加载 Python 环境」。
+    // 随机数的位置留给辅助进程填，最后一项开启远端打开命令。
     assert!(
-        integrated.ends_with("' winc @WINC_NONCE@ 0 1 ''"),
+        integrated.ends_with("' winc @WINC_NONCE@ 0 1 '' 1"),
         "{integrated}"
     );
     // 用户没有允许加载环境时告诉远端的脚本。
-    assert!(command(on(true, false), true).ends_with("' winc @WINC_NONCE@ 1 0 ''"));
+    assert!(command(on(true, false), true).ends_with("' winc @WINC_NONCE@ 1 0 '' 1"));
 
     // 选定的 shell：脚本就绪时作为启动脚本的参数，否则直接以登录方式启动它。
     let chosen = |integration, ready| {
-        let launch = remote_launch(&at, integration, ready, Some("/usr/bin/fish"));
+        let launch = remote_launch(
+            &at,
+            integration,
+            ready,
+            Some("/usr/bin/fish"),
+            Some(Host::Unix),
+        );
         String::from_utf8(launch.args.last().unwrap().clone()).unwrap()
     };
-    assert!(chosen(on(true, true), true).ends_with("' winc @WINC_NONCE@ 1 1 '/usr/bin/fish'"));
+    assert!(chosen(on(true, true), true).ends_with("' winc @WINC_NONCE@ 1 1 '/usr/bin/fish' 1"));
     assert_eq!(
         chosen(Integration::Off, true),
         "cd '/srv/app' && exec '/usr/bin/fish' -l"
@@ -142,6 +188,35 @@ fn a_remote_shell_gets_the_integration_once_its_scripts_are_there() {
     assert_eq!(
         chosen(on(true, true), false),
         "cd '/srv/app' && exec '/usr/bin/fish' -l"
+    );
+}
+
+#[test]
+fn a_windows_git_bash_terminal_keeps_integration_without_the_open_command() {
+    use winc_backend::remote::{Host, Shell};
+
+    let at = winc_backend::Location {
+        target: winc_backend::Target::new("windows-git-bash").unwrap(),
+        path: b"/C:/work".to_vec(),
+    };
+    let launch = remote_launch(
+        &at,
+        Integration::On {
+            prompt: true,
+            python: false,
+        },
+        true,
+        Some("/usr/bin/bash"),
+        Some(Host::Windows(Shell::Posix)),
+    );
+    let command = std::str::from_utf8(launch.args.last().unwrap()).unwrap();
+    assert!(
+        command.starts_with("cd 'C:/work' && exec sh -c '"),
+        "{command}"
+    );
+    assert!(
+        command.ends_with("' winc @WINC_NONCE@ 1 0 '/usr/bin/bash' 0"),
+        "{command}"
     );
 }
 
@@ -336,4 +411,37 @@ fn the_default_shell_stays_on_this_machine() {
     assert!(default_shell_applies(br"C:\code\project", true));
     assert!(default_shell_applies(distro, false));
     assert!(default_shell_applies(b"", true));
+}
+
+#[test]
+fn a_windows_host_gets_a_command_its_login_shell_understands() {
+    use winc_backend::remote::Shell;
+
+    let target = winc_backend::Target::new("me@winbox").unwrap();
+    let at =
+        winc_backend::locate(&winc_backend::virtual_path(&target, b"/C:/Users/me/My App")).unwrap();
+    let command = |login, shell| {
+        let launch = windows_launch(&at, login, shell);
+        assert_eq!(launch.program.as_deref(), Some(&b"ssh"[..]));
+        String::from_utf8(launch.args.last().unwrap().clone()).unwrap()
+    };
+    // 没有选定 shell 时启动登录 shell 本身。
+    assert_eq!(
+        command(Shell::Cmd, None),
+        r#"cd /d "C:\Users\me\My App" && cmd.exe"#
+    );
+    assert_eq!(
+        command(Shell::PowerShell, None),
+        r"Set-Location -LiteralPath 'C:\Users\me\My App'; & 'powershell.exe' '-NoLogo'"
+    );
+    // 含空格的程序路径：cmd 中加双引号，PowerShell 中加单引号并经调用运算符启动。
+    let bash = Some(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#);
+    assert_eq!(
+        command(Shell::Cmd, bash),
+        r#"cd /d "C:\Users\me\My App" && "C:\Program Files\Git\bin\bash.exe" --login -i"#
+    );
+    assert_eq!(
+        command(Shell::PowerShell, bash),
+        r"Set-Location -LiteralPath 'C:\Users\me\My App'; & 'C:\Program Files\Git\bin\bash.exe' '--login' '-i'"
+    );
 }

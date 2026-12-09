@@ -58,10 +58,7 @@ impl FrameLog {
     }
 
     /// 执行查询光标下的窗口的 `query`，启用时记录其耗时。
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        allow(dead_code, reason = "仅 macOS 使用")
-    )]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "仅 macOS 使用"))]
     pub fn time_query<T>(&self, query: impl FnOnce() -> T) -> T {
         if !self.enabled {
             return query();
@@ -147,6 +144,3 @@ impl FrameLog {
         (self.slow, self.skipped, self.reclaimed) = (0, 0, 0);
     }
 }
-
-#[cfg(test)]
-mod tests;

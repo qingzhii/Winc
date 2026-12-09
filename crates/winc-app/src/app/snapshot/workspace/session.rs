@@ -5,44 +5,46 @@ use super::*;
 use winc_config::Tab;
 
 #[test]
-fn no_history_starts_on_the_start_page() {
+fn the_start_page_opens_the_clone_dialog_when_git_is_enabled() {
     let mut app = blank_app(false);
     paint(&mut app);
+    let clone_row = |app: &App| {
+        app.hits
+            .start
+            .iter()
+            .find_map(|&(row, action)| (action == StartAction::CloneRepository).then_some(row))
+    };
+    assert!(clone_row(&app).is_none());
 
-    // 没有目录时侧栏收起，编辑区卡片占满整个宽度；开始页上有应用设置、新建文件和打开操作，没有
-    // 最近列表。只有 macOS 的选择器能同时选文件和目录，其他平台上打开文件和打开目录是两项。
-    assert!(app.layout.sidebar.right() <= 0.0);
-    assert_eq!(app.layout.editor.x, ISLAND_MARGIN);
-    let actions: Vec<StartAction> = app.hits.start.iter().map(|(_, a)| *a).collect();
-    let mut expected = vec![
-        StartAction::Settings,
-        StartAction::NewFile,
-        StartAction::Open,
-    ];
-    if !cfg!(target_os = "macos") {
-        expected.push(StartAction::OpenFolder);
-    }
-    assert_eq!(actions, expected);
-
-    // 点「应用设置」打开设置。
-    let (row, _) = app.hits.start[0];
+    app.config.git_enabled = Some(true);
+    paint(&mut app);
+    let row = clone_row(&app).unwrap();
+    assert!(app.editor.root().is_none());
     app.on_mouse_move(row.x + 10.0, row.y + 10.0);
-    assert_eq!(app.pointer.hover, Hover::Start(StartAction::Settings));
     app.on_mouse_down(MouseButton::Left);
     app.on_mouse_up(MouseButton::Left);
-    assert!(app.settings.open);
-    app.close_settings();
-    paint(&mut app);
+    assert_eq!(app.focus, Focus::Dialog);
+    assert!(app.overlays.form_dialog.is_some());
+}
 
-    // 点「新建文件」开一个未命名标签，开始页换成编辑区。
-    let (row, _) = app.hits.start[1];
+/// 打开了目录但没有标签时，欢迎页上的操作可以点击，执行对应的命令（#923）。
+#[test]
+fn the_welcome_page_runs_the_clicked_command() {
+    use crate::keymap::Action;
+
+    let dir = sample_folder("welcome-click");
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+    assert!(app.editor.documents.is_empty());
+    let new_file = StartAction::Command(Action::NewFile);
+    let row =
+        (app.hits.start.iter()).find_map(|&(row, action)| (action == new_file).then_some(row));
+    let row = row.unwrap();
     app.on_mouse_move(row.x + 10.0, row.y + 10.0);
-    assert_eq!(app.pointer.hover, Hover::Start(StartAction::NewFile));
     app.on_mouse_down(MouseButton::Left);
     app.on_mouse_up(MouseButton::Left);
     assert_eq!(app.editor.documents.len(), 1);
-    paint(&mut app);
-    assert!(app.hits.start.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -72,62 +74,6 @@ fn a_file_dropped_on_the_start_page_opens_without_its_folder() {
     app.open_path(&other.join("a.txt"));
     assert_eq!(app.editor.root(), Some(root.as_path()));
     assert_eq!(app.editor.documents.len(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&other);
-}
-
-#[test]
-fn recent_folders_open_and_can_be_forgotten() {
-    let dir = search_folder("recent");
-    let other = sample_folder("recent-other");
-    let missing = std::env::temp_dir().join("winc-recent-missing-folder-zzz");
-    let mut app = blank_app(false);
-    app.state.recent = vec![
-        winc_config::files::canonicalize(&other).unwrap(),
-        missing.clone(),
-        winc_config::files::canonicalize(&dir).unwrap(),
-    ];
-    paint(&mut app);
-
-    let rect = |app: &App, action| app.hits.start.iter().find(|(_, a)| *a == action).unwrap().0;
-
-    // 悬停在一行上时，右端的 ✕ 才可用；点击 ✕ 只从列表中移除该项，不打开目录。
-    let close = rect(&app, StartAction::Forget(0));
-    app.on_mouse_move(close.x + 4.0, close.y + 4.0);
-    assert_eq!(app.pointer.hover, Hover::Start(StartAction::Forget(0)));
-    app.on_mouse_down(MouseButton::Left);
-    assert!(app.editor.workspace.is_none());
-    assert_eq!(app.state.recent.len(), 2);
-    assert_eq!(app.state.recent[0], missing);
-
-    // 点击已不存在的目录：从列表中移除，并弹出提示。
-    paint(&mut app);
-    let row = rect(&app, StartAction::Recent(0));
-    app.on_mouse_move(row.x + 40.0, row.y + 10.0);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(app.editor.workspace.is_none());
-    assert_eq!(app.state.recent.len(), 1);
-    assert!(
-        app.notice
-            .text
-            .as_deref()
-            .is_some_and(|n| n.contains("已从最近列表中移除"))
-    );
-
-    // 点击仍然存在的目录：打开该目录，侧栏展开，并将其移到最近列表最前面。
-    paint(&mut app);
-    let row = rect(&app, StartAction::Recent(0));
-    app.on_mouse_move(row.x + 40.0, row.y + 10.0);
-    app.on_mouse_down(MouseButton::Left);
-    assert!(app.editor.workspace.is_some());
-    assert_eq!(
-        app.state.recent[0],
-        winc_config::files::canonicalize(&dir).unwrap()
-    );
-
-    // 测试中没有状态文件路径，这些变更只保存在内存中。
-    assert!(app.store.state_path.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&other);
@@ -252,6 +198,7 @@ fn restoring_a_session_whose_active_tab_is_outside_the_front_pane() {
                 },
             ],
             focused: 0,
+            expanded: false,
         }),
         ..Session::default()
     };
@@ -366,6 +313,7 @@ fn a_pane_that_takes_over_the_front_keeps_its_own_active_tab() {
             },
             panes: vec![pane(vec![0, 1, 2], 1), pane(vec![3], 3)],
             focused: 1,
+            expanded: false,
         }),
         ..Session::default()
     };
@@ -442,6 +390,7 @@ fn switching_folders_keeps_each_folders_tabs() {
             MenuCommand::OpenProject,
             MenuCommand::AddFolder,
             MenuCommand::SaveProject,
+            MenuCommand::RenameGroup,
             MenuCommand::CloseFolder
         ]
     );
@@ -477,10 +426,10 @@ fn switching_folders_keeps_each_folders_tabs() {
     let folder_icon = crate::app::input::context_menu::MenuIcon::Folder;
     assert_eq!(
         icons,
-        [Some(folder_icon), None, None, None, None, None, None]
+        [Some(folder_icon), None, None, None, None, None, None, None]
     );
     let row = popup.row_rects[0];
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
     let scale = image.width as f32 / app.layout.window.w;
     let (x0, x1) = ((row.x + 24.0) * scale, (row.x + 46.0) * scale);
     let (y0, y1) = (row.y * scale, row.bottom() * scale);
@@ -654,7 +603,7 @@ fn quitting_keeps_unsaved_changes_for_next_time() {
     let mut editor = Editor::default();
     assert!(crate::open_session_folder(&mut editor, &session));
     let restored = crate::app::restore_at_launch(&mut editor, Some(&session), Some(&root));
-    let mut next = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut next = App::for_test(editor, Config::default());
     next.backup.root = Some(root.clone());
     next.adopt_restored(restored);
     let docs: Vec<(String, bool)> = next
@@ -728,7 +677,7 @@ fn edits_made_after_agreeing_to_quit_are_backed_up_too() {
     let mut editor = Editor::default();
     assert!(crate::open_session_folder(&mut editor, &session));
     let restored = crate::app::restore_at_launch(&mut editor, Some(&session), Some(&root));
-    let mut next = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut next = App::for_test(editor, Config::default());
     next.backup.root = Some(root.clone());
     next.adopt_restored(restored);
     let text = next
@@ -873,14 +822,13 @@ fn a_second_winc_on_the_same_folder_leaves_the_first_ones_backups_alone() {
     assert!(crate::open_session_folder(&mut editor, &session));
     let restored = crate::app::restore_at_launch(&mut editor, Some(&session), Some(&root));
     assert!(editor.documents.iter().all(|d| !d.is_dirty()));
-    let mut second = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut second = App::for_test(editor, Config::default());
     second.backup.root = Some(root.clone());
     second.adopt_restored(restored);
     assert!(
         second
-            .notice
-            .text
-            .as_deref()
+            .notices
+            .text()
             .is_some_and(|n| n.contains("另一个 Winc"))
     );
 
@@ -925,17 +873,6 @@ fn a_second_winc_on_the_same_folder_leaves_the_first_ones_backups_alone() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn without_a_place_for_backups_quitting_still_asks() {
-    let dir = search_folder("no-backups");
-    let mut app = app_with(&dir.join("src/main.rs"), false);
-    app.run(Command::Insert("x".into()));
-    assert!(app.backup.root.is_none());
-    app.request_quit();
-    assert!(app.closing.prompt.is_some() && !app.closing.quit_requested);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1038,7 +975,7 @@ fn a_large_file_from_the_command_line_is_read_after_the_window_opens() {
     assert_eq!(editor.active, Some(0));
 
     // 窗口在后台读好以后跳到命令行给的行和列。
-    let mut app = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut app = App::for_test(editor, Config::default());
     app.load_at_launch(opened.jumps);
     app.poll_loads();
     app.run_when_loaded();
@@ -1047,6 +984,17 @@ fn a_large_file_from_the_command_line_is_read_after_the_window_opens() {
     let head = doc.selection.head;
     assert_eq!(doc.text().line_of(head), 7);
     assert_eq!(head - doc.text().line_start(7), 2);
+
+    // 带范围的目标：冷启动和交给正在运行的窗口都选中整个范围，光标停在起点。
+    let ranged = dir.join("range.txt");
+    std::fs::write(&ranged, "abcdef\nghijkl\n").unwrap();
+    let parsed = crate::cli::parse([format!("{}#L1C2-L2C3", ranged.display()).into()]).unwrap();
+    let mut cold = Editor::default();
+    assert!(crate::open_targets(&mut cold, &parsed).problems.is_empty());
+    let selection = |doc: &winc_editor::Document| (doc.selection.anchor, doc.selection.head);
+    assert_eq!(selection(cold.active().unwrap()), (9, 1));
+    app.open_files(&parsed.targets);
+    assert_eq!(selection(app.editor.active().unwrap()), (9, 1));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1092,7 +1040,7 @@ fn waiting_quits_once_the_files_are_closed_and_leaves_no_trace() {
     assert!(crate::open_targets(&mut editor, &args).problems.is_empty());
     // 临时打开模式不打开项目。
     assert!(editor.workspace.is_none());
-    let mut app = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut app = App::for_test(editor, Config::default());
     app.start_one_off(&args);
     let mut winc = crate::winc::Winc::new(None, None);
     let key = winc.add_detached(app);
@@ -1124,7 +1072,7 @@ fn waiting_asks_about_other_unsaved_files_before_quitting() {
     let args = crate::cli::Args { wait: true, ..args };
     let mut editor = Editor::default();
     assert!(crate::open_targets(&mut editor, &args).problems.is_empty());
-    let mut app = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut app = App::for_test(editor, Config::default());
     app.start_one_off(&args);
     let mut winc = crate::winc::Winc::new(None, None);
     let key = winc.add_detached(app);
@@ -1147,22 +1095,6 @@ fn waiting_asks_about_other_unsaved_files_before_quitting() {
     winc.app(key).answer_save_prompt(SaveChoice::Discard);
     assert!(winc.settle_for_test().1);
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn files_given_with_a_line_open_there() {
-    let dir = search_folder("cli-line");
-    let main = dir.join("src/main.rs");
-    let arg = format!("{}:3:5", main.display());
-    let args = crate::cli::parse([arg.into()]).unwrap();
-    let mut editor = Editor::default();
-    assert!(crate::open_targets(&mut editor, &args).problems.is_empty());
-    let doc = editor.active().unwrap();
-    let (line, col) = doc.text().pos_to_line_col(doc.selection.head);
-    assert_eq!((line, col), (2, 4));
-    // 命令行只给出文件时：不打开其所在的目录。
-    assert!(editor.workspace.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1433,4 +1365,52 @@ fn tabs_are_restored_when_another_folders_result_arrives_alongside() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn switching_folders_recovers_file_edits_and_untitled_drafts() {
+    let a = search_folder("switch-hot-exit-a");
+    let b = sample_folder("switch-hot-exit-b");
+    let backup = backup_root("switch-hot-exit");
+    let file = a.join("src/main.rs");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let mut app = app_with(&a, false);
+    app.open_path(&file);
+    app.backup.root = Some(backup.clone());
+    app.config.open_folder_in_new_window = Some(false);
+    app.run(Command::Insert("// 未保存\n".into()));
+    app.new_file();
+    app.run(Command::Insert("草稿".into()));
+
+    app.open_path(&b);
+    assert!(app.closing.prompt.is_none());
+    assert_eq!(app.editor.root(), Some(b.as_path()));
+    assert!(app.editor.documents.is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+
+    app.open_path(&a);
+    assert!(app.closing.prompt.is_none());
+    assert_eq!(app.editor.root(), Some(a.as_path()));
+    let docs = &app.editor.documents;
+    assert_eq!(docs.len(), 2);
+    assert_eq!(
+        docs[0].text().rope().unwrap().to_string(),
+        format!("// 未保存\n{saved}")
+    );
+    assert_eq!(docs[1].text().rope().unwrap().to_string(), "草稿");
+    assert!(docs.iter().all(|doc| doc.is_dirty()));
+    assert_eq!(app.editor.active, Some(1));
+
+    app.config.hot_exit = Some(false);
+    app.open_path(&b);
+    assert!(app.closing.prompt.is_some());
+    assert_eq!(app.editor.root(), Some(a.as_path()));
+    app.answer_save_prompt(SaveChoice::Discard);
+    app.open_path(&a);
+    assert!(app.editor.documents.iter().all(|doc| !doc.is_dirty()));
+
+    drop(app);
+    for path in [a, b, backup] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

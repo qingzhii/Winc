@@ -1,8 +1,9 @@
 //! 改动列表各行行尾的按钮：各类行有哪些按钮、排在哪里，以及绘制。
 //!
 //! 按钮从左到右排，最右边一个是最常用、不丢内容的操作（暂存、取消暂存、打开），回滚总在最左，
-//! 与常用操作隔开。按钮排在行尾状态字母或文件数那一列的左边，悬停时那一列照常显示；各类行的
-//! 按钮靠同一条右边缘对齐，同一种操作在相邻的行上处在同一列。
+//! 与常用操作隔开。按钮排在行尾状态字母或文件数那一列的左边，各类行靠同一条右边缘对齐，同一种
+//! 操作在相邻的行上处在同一列。按钮只画在原位：名字放不下的行写全名时不画按钮，鼠标移到按钮的
+//! 原位时名字收回、按钮出现。
 
 use super::*;
 use crate::app::{ActionStrip, OtherGroup};
@@ -57,7 +58,7 @@ pub(super) fn actions_home(band: Rect, count: usize, tail: f32) -> ActionStrip {
 
 /// 返回行尾写着文件数 `count` 时占的宽度（逻辑像素），见 [`draw_count_pill`]。
 pub(super) fn count_tail(app: &App, frame: &mut Frame<'_>, count: &str) -> f32 {
-    frame.measure(FontKind::Ui, app.fonts.ui_small, count) + 12.0
+    frame.measure(Font::ui(app.fonts.ui_small), count) + 12.0
 }
 
 /// 当前仓库文件行的按钮：`group` 是所在的组，`index` 是文件在状态中的下标。
@@ -156,29 +157,24 @@ pub(super) fn other_dir_actions(row: usize, staged: Option<bool>) -> RowActions 
     })
 }
 
-/// 在 `strip` 处画按钮 `actions`，只画在 `clip` 之内；悬停的按钮铺底色，图标用正文色。
-///
-/// 有 `hits` 时记下各按钮的命中区域：`spill` 为真（跟在伸出侧栏的全名之后）时不裁到 `clip` 内，
-/// 伸出去的按钮同样可以点击。
+/// 在 `strip` 处绘制按钮及悬停底色，命中范围裁剪到 `clip` 内。
 pub(super) fn draw_row_actions(
     app: &App,
     frame: &mut Frame<'_>,
     (strip, actions): (ActionStrip, RowActions),
-    (clip, spill): (Rect, bool),
-    hits: Option<&mut Vec<(Rect, CommitTarget)>>,
+    clip: Rect,
+    hits: &mut Vec<(Rect, CommitTarget)>,
 ) {
-    let p = app.palette;
-    let mut found = Vec::with_capacity(actions.len());
+    let p = &*app.palette;
+    let (x, y) = app.mouse();
     for (i, &target) in actions.targets().iter().enumerate() {
         let rect = strip.rect(i);
-        let on = app.pointer.hover == Hover::Commit(target);
+        let hit = rect.intersect(clip);
+        let on = matches!(app.pointer.hover, Hover::Commit(_)) && hit.contains(x, y);
         draw_button(frame, p, rect, clip, on, false);
         let color = if on { p.text } else { p.text_muted };
         draw_action_icon(frame, target, center(rect), color, clip);
-        found.push((if spill { rect } else { rect.intersect(clip) }, target));
-    }
-    if let Some(hits) = hits {
-        hits.extend(found);
+        hits.push((hit, target));
     }
 }
 

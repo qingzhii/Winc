@@ -119,8 +119,10 @@ impl FormatState {
     }
 }
 
-/// 提交前格式化一个文件所用工具的设置（见 [`App::commit_tool`]）。
+/// 提交前修复或格式化一个文件所用工具的设置（见 [`App::commit_tool`]）。
 pub(in crate::app) struct CommitTool {
+    /// 要做的事：修复或格式化。
+    task: Task,
     /// 文件的语言。
     language: &'static winc_syntax::Language,
     /// 设置中写的命令：项目设置优先于用户设置。
@@ -130,7 +132,8 @@ pub(in crate::app) struct CommitTool {
 }
 
 impl CommitTool {
-    /// 选择提交前格式化文件 `path` 的工具；需要先征得用户同意时返回 `None`，该文件按原样提交。
+    /// 选择提交前修复或格式化文件 `path` 的工具；没有可用的工具、或需要先征得用户同意时返回
+    /// `None`，该文件不做这一步。
     ///
     /// 尚未允许运行的项目工具或项目命令跳过，提交途中不弹出询问；用户此前的选择取自 `state`。
     /// `root` 是打开的目录。逐级检查项目中的文件，应在后台线程调用。
@@ -143,7 +146,7 @@ impl CommitTool {
     ) -> Option<(Plan, Duration)> {
         let configured = self.configured.as_deref();
         let mut plan = survey
-            .plan(Task::Format, self.language, path, root, configured)
+            .plan(self.task, self.language, path, root, configured)
             .ok()?;
         if let Some(approval) = approval(&plan, root, self.project.as_deref()) {
             match approval.choice(state) {
@@ -260,6 +263,9 @@ impl App {
 
     /// 格式化当前文档；`selection` 为 `true` 时只处理选中部分。
     fn format_current(&mut self, selection: bool) {
+        if self.lsp_format(selection) {
+            return;
+        }
         let Some(doc) = self.editor.active() else {
             return;
         };
@@ -273,14 +279,16 @@ impl App {
         }
     }
 
-    /// 返回提交前格式化磁盘上的文件 `path` 所用工具的设置；该文件不格式化时返回 `None`。
+    /// 返回提交前对磁盘上的文件 `path` 执行 `task`（修复或格式化）所用工具的设置；该文件不做
+    /// 这一步时返回 `None`。
     ///
-    /// 工具的选法与手动格式化相同（项目设置 `project` 优先于用户设置）。保存时不格式化的语言、
-    /// 远端的文件都跳过。不访问磁盘，工具由 [`CommitTool::plan`] 在后台选择。
+    /// 工具的选法与手动修复、格式化相同（项目设置 `project` 优先于用户设置）。保存时不修复、
+    /// 不格式化的语言、远端的文件都跳过。不访问磁盘，工具由 [`CommitTool::plan`] 在后台选择。
     pub(in crate::app) fn commit_tool(
         &self,
         path: &Path,
         project: Option<&Config>,
+        task: Task,
     ) -> Option<CommitTool> {
         if winc_backend::is_remote(path) {
             return None;
@@ -292,14 +300,11 @@ impl App {
         if excluded(&self.config) || project.is_some_and(excluded) {
             return None;
         }
-        let command = |config: &Config| {
-            task_commands(config, Task::Format)
-                .get(language.id)
-                .cloned()
-        };
+        let command = |config: &Config| task_commands(config, task).get(language.id).cloned();
         let project = project.and_then(command);
         let configured = project.clone().or_else(|| command(&self.config));
         Some(CommitTool {
+            task,
             language,
             configured,
             project,
@@ -859,7 +864,12 @@ impl App {
     ///
     /// 滚动位置保持稳定：光标原先在屏幕上时，仍留在屏幕上的同一显示行；不在屏幕上时，
     /// 原先最上方的行仍在最上方。
-    fn apply_formatted(&mut self, id: DocumentId, sent: &Rope, changes: Vec<Change>) -> bool {
+    pub(in crate::app) fn apply_formatted(
+        &mut self,
+        id: DocumentId,
+        sent: &Rope,
+        changes: Vec<Change>,
+    ) -> bool {
         let visible = self.visible_lines() as f64;
         let Some(doc) = self.editor.document_mut(id) else {
             return false;
@@ -1008,10 +1018,10 @@ fn fit(mut plan: Plan, launch: &Launch, formatter: &Formatter) -> Result<Plan, F
         plan.restrict(range)?;
     }
     // 命令中的相对路径指向不存在的程序时直接报错，无需询问能否运行。
-    // 远端的程序不在此检查，运行时找不到程序同样报错。
+    // 远端程序在运行前查找，此处无需额外向远端发送请求。
     if matches!(plan.program, Program::Project { .. })
         && !launch.remote
-        && formatter.installed(&plan.program) == Some(false)
+        && formatter.path_installed(&plan) == Some(false)
     {
         return Err(FormatError::Missing {
             message: t!("format-tool-not-found", tool = plan.tool().into_owned()),

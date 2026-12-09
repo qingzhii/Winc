@@ -283,6 +283,22 @@ impl App {
         }
     }
 
+    /// 从磁盘重新加载：重新扫描打开的目录和附加的目录，按磁盘核对全部已打开的文档（外部改过的
+    /// 重新读取，有未保存修改的提示冲突），刷新 `⌘P` 的文件表、全局搜索结果、运行配置和 Git
+    /// 状态；中断的监视重新启动。
+    ///
+    /// 与监视报告丢失通知时的处理相同，用于补上监视漏掉的变化；读取在后台进行，不重建窗口。
+    pub(in crate::app) fn reload_from_disk(&mut self) {
+        self.restart_exited_watcher();
+        self.watch_extra_folders();
+        self.apply_changes(Changes {
+            rescan: true,
+            git: true,
+            ..Changes::default()
+        });
+        self.flash(winc_i18n::t!("workspace-reloaded-from-disk"));
+    }
+
     /// 按 `changes` 更新界面。
     ///
     /// - 文件树：重读受影响的目录。
@@ -312,6 +328,7 @@ impl App {
         }
         self.git_paths_changed(&changes.paths, changes.rescan, changes.git);
         self.svn_paths_changed(changes.rescan, changes.svn, &changes.paths);
+        self.git_paths_changed(&changes);
         self.overlays.picker.index.apply(changes);
 
         self.relayout();
@@ -350,6 +367,16 @@ impl App {
                 let _ = sender.send((*id, *ticket, DiskBack::Checked(metadata.ok())));
             }
         });
+    }
+
+    /// 按 `paths` 在后台重读文件树中受影响的已缓存目录；没有受影响的目录时不做任何事。
+    pub(in crate::app) fn rescan_tree_paths(&mut self, paths: &[PathBuf]) {
+        if let Some(ws) = &self.editor.workspace {
+            let scan = ws.scan(Some(paths));
+            if !scan.dirs().is_empty() {
+                self.spawn_scan(scan, None);
+            }
+        }
     }
 
     /// 在后台重读文件树中全部已缓存的目录，读好换入后在界面线程上调用 `after`。
@@ -570,6 +597,7 @@ impl App {
         for (id, read) in taken {
             self.finish_take_disk_version(id, read);
         }
+        self.sync_lsp_documents();
         self.report_disk(report);
         if !recheck.is_empty() {
             self.sync_documents(|path| recheck.iter().any(|p| p == path));

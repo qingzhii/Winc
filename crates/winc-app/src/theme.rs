@@ -3,12 +3,16 @@
 //! 尺寸常量的单位均为逻辑像素。[`Palette`] 保存一套配色，[`ViewFonts`] 保存运行期的字号和行高；
 //! 文件类型图标的记号和颜色由 [`file_kind`] 按文件名给出。
 
+mod custom;
 mod kinds;
+mod list;
 mod palettes;
 mod veil;
+pub(crate) mod vscode;
 mod winc;
 
 pub use kinds::*;
+pub use list::*;
 pub use palettes::*;
 pub use veil::*;
 pub use winc::*;
@@ -16,16 +20,17 @@ pub use winc::*;
 use std::borrow::Cow;
 use std::time::Duration;
 
+use cpui_render::{Color, FontKind};
 use winc_config::BADGE_COLORS;
 use winc_core::text;
-use winc_render::Color;
 use winc_syntax::TokenKind;
 
 use crate::icons::FileGlyph;
 
-/// 一套配色，深色（[`DARK`]）和浅色（[`LIGHT`]）各有一个实例。
+/// 一套界面配色，通过 `dark` 区分深色和浅色。
 ///
 /// 颜色字段按用途分组：底色、线条与阴影、文字、交互状态、编辑区、语法高亮。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Palette {
     /// 是否为深色配色。
     pub dark: bool,
@@ -81,7 +86,7 @@ pub struct Palette {
     pub error: Color,
     /// 不算出错但需要留意的提醒（例如工具未安装），比 `error` 温和。
     pub warning: Color,
-    /// 状态栏中提示文字的颜色；与 `warning` 同色，不算出错。
+    /// 状态栏中临时消息的颜色：与正文同色。
     pub status_message: Color,
 
     // 交互状态
@@ -96,6 +101,10 @@ pub struct Palette {
     /// 带少量强调色，深度为 `selected` 的一半。若使用中性灰，与悬停的浅灰差别过小，
     /// 焦点在编辑区时无法分辨选中的是哪一行。
     pub selected_unfocused: Color,
+    /// 文件树中编辑区当前打开的文件所在行的底色，半透明。
+    ///
+    /// 用中性灰，比悬停深：文件名的颜色只表示 Git 状态，带强调色的底色只表示选中。
+    pub current_file: Color,
     /// 关闭状态的开关底色；开启状态使用 `accent`。
     pub switch_off: Color,
     /// 开关滑块的底色。
@@ -183,13 +192,15 @@ pub struct Palette {
     pub syntax_decorator: Color,
     /// 配置文件中的键、样式表中的属性名。
     pub syntax_property: Color,
+    /// 变量展开的起止符。
+    pub syntax_interpolation: Color,
 
     /// 终端的 16 色（黑、红、绿、黄、蓝、品红、青、白，再是各自的亮色）。
     pub ansi: [Color; 16],
 }
 
 /// 差异里一种改动的三层颜色，都是不透明的柔和色，长时间看也不刺眼。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiffShade {
     /// 改动的行和中间带子的底色。
     pub line: Color,
@@ -300,6 +311,7 @@ const BADGES_LIGHT: [(Color, Color); BADGE_COLORS] = [
 ];
 
 /// 一套主题的基本颜色。
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Tokens {
     /// 是否为深色主题；决定后续层次是叠白还是叠黑。
     dark: bool,
@@ -332,11 +344,11 @@ struct Tokens {
     git: [Color; 4],
     /// 当前标签是否带强调色；为 `false` 时是凸起的一块灰。
     tinted_tab: bool,
-    /// 语法色：正文、关键字、类型和内建名、字符串、数字、注释、函数、装饰器、属性名。
+    /// 语法色：正文、关键字、类型和内建名、字符串、数字、注释、函数、装饰器、属性名、变量展开的起止符。
     ///
     /// 浅色主题的语法色按色相压暗：在卡片底色上对比度至少 6:1，注释至少 4.5:1，否则细笔画
     /// 的彩色字在白底上显得发虚。
-    syntax: [Color; 9],
+    syntax: [Color; 10],
     /// 终端的 16 色（黑、红、绿、黄、蓝、品红、青、白，再是各自的亮色），与所在主题的语法色
     /// 同一色系。
     ///
@@ -417,7 +429,7 @@ impl Palette {
             accent_fill: t.accent_fill,
             error: t.error,
             warning: t.warning,
-            status_message: t.warning,
+            status_message: t.text,
             hover: ink.alpha(if dark { 0.05 } else { 0.045 }),
             selected: if dark {
                 mix(t.accent_fill, t.card, 0.32)
@@ -430,6 +442,7 @@ impl Palette {
             } else {
                 mix(t.accent_fill, t.card, 0.08)
             },
+            current_file: ink.alpha(if dark { 0.08 } else { 0.07 }),
             switch_off: ink.alpha(if dark { 0.16 } else { 0.14 }),
             switch_knob: WHITE,
             separator: ink.alpha(if dark { 0.06 } else { 0.07 }),
@@ -465,12 +478,15 @@ impl Palette {
             git_conflict: t.git[3],
             diff_modified: shade(t.git[0], t.card, dark),
             diff_added: shade(t.git[1], t.card, dark),
-            // 删除用中性灰，不随主题的 Git 状态色变红：红色留给合并冲突。
-            diff_deleted: shade(
-                if dark { DELETED_DARK } else { DELETED_LIGHT },
-                t.card,
-                dark,
-            ),
+            // 删除用中性灰，不随主题的 Git 状态色变红：红色留给合并冲突。行号栏标记直接用这种灰：
+            // 灰色没有色相，像彩色标记那样叠淡以后几乎看不出来。
+            diff_deleted: {
+                let gray = if dark { DELETED_DARK } else { DELETED_LIGHT };
+                DiffShade {
+                    mark: gray,
+                    ..shade(gray, t.card, dark)
+                }
+            },
             syntax_text: t.syntax[0],
             syntax_keyword: t.syntax[1],
             syntax_builtin: t.syntax[2],
@@ -480,6 +496,7 @@ impl Palette {
             syntax_function: t.syntax[6],
             syntax_decorator: t.syntax[7],
             syntax_property: t.syntax[8],
+            syntax_interpolation: t.syntax[9],
             ansi: t.ansi,
         }
     }
@@ -544,6 +561,7 @@ impl Palette {
             TokenKind::Function => self.syntax_function,
             TokenKind::Decorator => self.syntax_decorator,
             TokenKind::Property => self.syntax_property,
+            TokenKind::Interpolation => self.syntax_interpolation,
             // 以下类别还没有单独的主题色，借用词法上最接近的一类。
             TokenKind::Variable => self.syntax_property,
             TokenKind::Type => self.syntax_builtin,
@@ -590,8 +608,15 @@ pub const CODE_FONT: f32 = 12.0;
 
 /// 行高与字号的比值：13 号字配 20 的行高。
 ///
-/// 编辑区的行高按字号等比缩放，使字号变化后行距的比例不变；默认 12 号字的行高是 18。
+/// 编辑区的行高按字号等比缩放，使字号变化后行距的比例不变；默认 12 号字的行高是 18。配置项
+/// `editor.lineHeight` 为编辑区另设比值。
 pub const LINE_HEIGHT_RATIO: f32 = 20.0 / 13.0;
+
+/// 终端文字的字体种类：`App::font_set` 注册的第一组字体。
+pub const TERMINAL_FONT: FontKind = FontKind::Custom(0);
+
+/// Markdown 预览正文的字体种类：注册的第二组字体。
+pub const PROSE_FONT: FontKind = FontKind::Custom(1);
 
 /// 运行期的字号和行高（逻辑像素）。
 ///
@@ -623,27 +648,35 @@ impl ViewFonts {
     /// 不按比例缩放：界面字号为 14 时按比例算出 12.92，字形落不到整像素上，笔画发虚，
     /// 看起来和其他文字粗细不一。
     pub fn new(code: f32, ui: f32, terminal: f32) -> ViewFonts {
-        let line_height = |size: f32| (size * LINE_HEIGHT_RATIO).round().max(8.0);
         ViewFonts {
             ui,
             ui_small: (ui - (UI_FONT - UI_FONT_SMALL)).max(8.0),
             initials: (ui - (UI_FONT - INITIALS_FONT)).max(7.0),
             code,
-            line_height: line_height(code),
+            line_height: line_height(code, LINE_HEIGHT_RATIO),
             terminal,
-            terminal_line_height: line_height(terminal),
+            terminal_line_height: line_height(terminal, LINE_HEIGHT_RATIO),
         }
     }
 
-    /// 按 `config` 中的字号算出整套度量，未设置的用默认字号。
+    /// 按 `config` 中的字号和行高算出整套度量，未设置的用默认值。
     ///
     /// 终端字号与编辑区字号互不影响：终端未设置时用编辑区的默认字号 [`CODE_FONT`]，不随编辑区
-    /// 字号变化。
+    /// 字号变化。`editor.lineHeight` 只改变编辑区行高与字号的比值，终端仍按 [`LINE_HEIGHT_RATIO`]。
     pub fn of(config: &winc_config::Config) -> ViewFonts {
         let code = config.editor_size.unwrap_or(CODE_FONT);
         let ui = config.ui_size.unwrap_or(UI_FONT);
-        ViewFonts::new(code, ui, config.terminal_size.unwrap_or(CODE_FONT))
+        let mut fonts = ViewFonts::new(code, ui, config.terminal_size.unwrap_or(CODE_FONT));
+        if let Some(ratio) = config.editor_line_height {
+            fonts.line_height = line_height(code, ratio);
+        }
+        fonts
     }
+}
+
+/// 返回字号为 `size`、行高与字号之比为 `ratio` 时的行高（逻辑像素），取整到整像素，下限 8 像素。
+fn line_height(size: f32, ratio: f32) -> f32 {
+    (size * ratio).round().max(8.0)
 }
 
 impl Default for ViewFonts {
@@ -736,7 +769,12 @@ pub const RADIUS_SELECTION: f32 = 4.0;
 // 编辑区内部
 /// 行号栏左右两侧的留白（逻辑像素）。
 pub const GUTTER_PADDING: f32 = 18.0;
-/// 文本区左侧的留白（逻辑像素）。
+/// 隐藏行号时文本区左侧的留白（逻辑像素，取自调参）：改动标记与行首文字之间留出间隔。
+pub const NARROW_TEXT_PAD: f32 = 2.0;
+/// 隐藏行号时改动标记栏的宽度（逻辑像素）：与 [`NARROW_TEXT_PAD`] 合计为 [`TAB_INSET`]，
+/// 文字的左边缘与第一个标签的左边缘对齐。
+pub const GUTTER_MARK_STRIP: f32 = TAB_INSET - NARROW_TEXT_PAD;
+/// 显示行号时文本区左侧的留白（逻辑像素）。
 pub const TEXT_PAD: f32 = 8.0;
 /// 滚动条可点击、可拖动区域的宽度（逻辑像素），从区域的右边缘（水平滚动条为下边缘）向内计算。
 pub const SCROLLBAR_HIT: f32 = 12.0;
@@ -795,6 +833,8 @@ pub const SETTINGS_INSET: f32 = 14.0;
 pub const SETTINGS_GROUP_GAP: f32 = 16.0;
 /// 最后一组下方的留白。
 pub const SETTINGS_BOTTOM: f32 = 24.0;
+/// 「关于」页最后一组与下方版权声明之间的距离。
+pub const SETTINGS_FOOTER_GAP: f32 = 24.0;
 /// 一行的高度（名称下方没有说明文字时）。
 pub const SETTINGS_ROW: f32 = 40.0;
 /// 名称下方还有一行说明文字时的行高。
@@ -816,8 +856,8 @@ pub const SETTINGS_DESC_LINES: usize = 3;
 
 /// 组上方标题行的高度（含与组之间的间距）。
 pub const SETTINGS_TITLE: f32 = 26.0;
-/// 组下方文字按钮（如「添加语言…」）的宽度。
-pub const SETTINGS_LINK_W: f32 = 120.0;
+/// 组下方文字按钮的最小宽度，组更窄时以组宽为准。
+pub const SETTINGS_LINK_MIN_W: f32 = 120.0;
 /// 组下方文字按钮（如「添加语言…」）的高度。
 pub const SETTINGS_LINK_H: f32 = 30.0;
 /// 控件的高度。
@@ -858,6 +898,9 @@ pub const DIALOG_FIELD_INSET: f32 = 10.0;
 pub const DIALOG_GAP: f32 = 10.0;
 /// 底部按钮（「取消」「创建」）的宽度。
 pub const DIALOG_BUTTON_W: f32 = 72.0;
+/// 按文字定宽的按钮（提示框的按钮、连接对话框的主按钮）文字两边的留白；按钮不窄于
+/// [`DIALOG_BUTTON_W`]。
+pub const DIALOG_BUTTON_PAD: f32 = 14.0;
 /// 「位置」右端选目录按钮（一个目录图标）的宽度。
 pub const DIALOG_CHANGE_W: f32 = 28.0;
 

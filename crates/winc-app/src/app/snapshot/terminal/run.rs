@@ -56,62 +56,6 @@ fn run_button(app: &mut App, button: RunButton) -> Option<(f32, f32)> {
     Some((rect.x + rect.w / 2.0, rect.y + rect.h / 2.0))
 }
 
-/// 按钮在面板的标签栏上，编辑区标签栏不让出位置；模块关着时不读文件。
-#[test]
-fn the_buttons_show_in_the_panel_only_with_configurations() {
-    let (mut app, dir, _log) = app_with_configs("run-buttons");
-    let tabs = app.layout.tabs.w;
-    app.new_terminal_tab_in(Vec::new());
-    app.relayout();
-    assert!(run_button(&mut app, RunButton::Menu).is_some());
-    assert!(run_button(&mut app, RunButton::Start).is_some());
-    assert_eq!(app.layout.tabs.w, tabs);
-
-    // 没有配置时只有运行按钮，点击后打开配置文件，不运行任何命令。
-    std::fs::write(dir.join(".winc/run.json"), "{}").unwrap();
-    app.reload_run_configs();
-    assert!(run_button(&mut app, RunButton::Menu).is_none());
-    assert!(run_button(&mut app, RunButton::Stop).is_none());
-    let start = run_button(&mut app, RunButton::Start).unwrap();
-    click(&mut app, start);
-    assert_eq!(app.terminal.tabs.len(), 1);
-    assert!(app.editor.active().unwrap().name().ends_with("run.json"));
-
-    std::fs::write(dir.join(".winc/run.json"), FILE).unwrap();
-    app.reload_run_configs();
-    assert!(run_button(&mut app, RunButton::Start).is_some());
-    app.config.terminal_enabled = Some(false);
-    app.reload_run_configs();
-    assert!(app.run.list.is_empty());
-    clean(&dir);
-}
-
-/// 点运行不移动焦点；不在运行时点不到停止，运行中才可以点。
-#[test]
-fn the_panel_buttons_run_and_stop_without_moving_the_focus() {
-    let (mut app, dir, log) = app_with_configs("run-click");
-    app.new_terminal_tab_in(Vec::new());
-    app.relayout();
-    app.focus = Focus::Editor;
-    assert!(run_button(&mut app, RunButton::Stop).is_none());
-    let start = run_button(&mut app, RunButton::Start).unwrap();
-    click(&mut app, start);
-    app.relayout();
-    assert_eq!(app.focus, Focus::Editor);
-    assert_eq!(app.terminal.tabs.len(), 2);
-    assert!(app.run_config_running());
-    let stop = run_button(&mut app, RunButton::Stop).unwrap();
-    click(&mut app, stop);
-    assert_eq!(app.focus, Focus::Editor);
-    let id = app.terminal.tabs[1].id;
-    assert!(
-        app.sent_to_helper(&log)
-            .iter()
-            .any(|m| matches!(m, ToHelper::Stop { tab } if *tab == id))
-    );
-    clean(&dir);
-}
-
 /// 运行：焦点留在编辑区，命令由 shell 执行，标签以配置命名；退出后标签保留，可用「运行」替换。
 #[test]
 fn running_opens_a_tab_and_replaces_it_after_exit() {
@@ -119,7 +63,7 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     app.focus = Focus::Editor;
     run_current(&mut app);
     assert_eq!(app.focus, Focus::Editor);
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     assert_eq!(app.terminal.tabs.len(), 1, "不多开默认的 shell 标签");
     let id = app.terminal.tabs[0].id;
     assert_eq!(app.terminal.tabs[0].label(), "api");
@@ -191,14 +135,25 @@ fn running_again_stops_first_and_keeps_the_position() {
     clean(&dir);
 }
 
-/// 停止：只发停止消息，标签保留，退出后不重新运行；不在运行时没有停止按钮。
+/// 面板上的按钮运行、停止，都不移动焦点；不在运行时点不到停止。停止只发停止消息，标签保留，
+/// 退出后不重新运行。
 #[test]
 fn stopping_keeps_the_tab_and_does_not_run_again() {
     let (mut app, dir, log) = app_with_configs("run-stop");
-    run_current(&mut app);
-    let id = app.terminal.tabs[0].id;
+    app.new_terminal_tab_in(Vec::new());
+    app.relayout();
+    app.focus = Focus::Editor;
+    assert!(run_button(&mut app, RunButton::Stop).is_none());
+    let start = run_button(&mut app, RunButton::Start).unwrap();
+    click(&mut app, start);
+    app.relayout();
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.terminal.tabs.len(), 2);
+    assert!(app.run_config_running());
+    let id = app.terminal.tabs[1].id;
     let stop = run_button(&mut app, RunButton::Stop).unwrap();
     click(&mut app, stop);
+    assert_eq!(app.focus, Focus::Editor);
     let sent = app.sent_to_helper(&log);
     assert!(
         sent.iter()
@@ -207,23 +162,8 @@ fn stopping_keeps_the_tab_and_does_not_run_again() {
 
     app.terminal_message(FromHelper::Exited { tab: id, code: 129 });
     app.relayout();
-    assert_eq!(app.terminal.tabs.len(), 1);
-    assert_eq!(app.terminal.tabs[0].id, id);
-    assert_eq!(spawned(&app.sent_to_helper(&log)), 1);
-    clean(&dir);
-}
-
-/// 「重新启动」重新运行配置，不是打开 shell。
-#[test]
-fn restarting_runs_the_configuration_again() {
-    let (mut app, dir, log) = app_with_configs("run-restart");
-    run_current(&mut app);
-    let id = app.terminal.tabs[0].id;
-    app.terminal_message(FromHelper::Exited { tab: id, code: 1 });
-    app.restart_terminal_tab();
-    app.relayout();
-    assert!(app.terminal.want.is_empty());
-    assert_eq!(app.terminal.tabs[0].label(), "api");
+    assert_eq!(app.terminal.tabs.len(), 2);
+    assert_eq!(app.terminal.tabs[1].id, id);
     assert_eq!(spawned(&app.sent_to_helper(&log)), 2);
     clean(&dir);
 }
@@ -302,17 +242,18 @@ fn editing_creates_the_file_on_request() {
     app.config.terminal_enabled = Some(true);
     app.reload_run_configs();
     assert!(!dir.join(".winc").exists(), "不主动往项目里写文件");
+    let current = &app.run.current().unwrap();
     assert!(
-        app.run.detected,
+        current.detected,
         "样例目录有 Cargo.toml，直接列出识别到的命令"
     );
-    assert_eq!(app.run.current().unwrap().command, "cargo check");
+    assert_eq!(current.config.command, "cargo check");
 
     app.edit_run_configs();
     assert!(dir.join(".winc/run.json").is_file());
     assert!(!app.run.list.is_empty());
     let root = app.editor.root().unwrap().to_path_buf();
-    let config = app.run.current().unwrap();
+    let config = &app.run.current().unwrap().config;
     let key = winc_config::run_configs_path(&root).join(&config.name);
     assert!(app.state.command_approved(&key, &config.approval()));
     clean(&dir);
@@ -324,9 +265,10 @@ fn approval_covers_only_the_same_content() {
     let (mut app, dir, _log) = app_with_configs("run-approve");
     let root = app.editor.root().unwrap().to_path_buf();
     let key = winc_config::run_configs_path(&root).join("api");
-    let config = app.run.current().unwrap().clone();
+    let entry = app.run.current().unwrap().clone();
+    let config = entry.config.clone();
     assert!(!app.state.command_approved(&key, &config.approval()));
-    app.approved_run(config.clone());
+    app.approved_run(entry);
     assert!(app.state.command_approved(&key, &config.approval()));
     assert_eq!(app.terminal.tabs.len(), 1);
     let changed = winc_config::RunConfig {
@@ -369,7 +311,7 @@ fn saving_the_file_here_approves_its_commands() {
     app.open_path(&path);
     let id = app.editor.active().unwrap().id;
     app.run_file_saved(id);
-    let approval = app.run.current().unwrap().approval();
+    let approval = app.run.current().unwrap().config.approval();
     assert!(app.state.command_approved(&key, &approval));
 
     // 外部改动：内容不同，下次运行仍要确认。
@@ -379,177 +321,22 @@ fn saving_the_file_here_approves_its_commands() {
     )
     .unwrap();
     app.reload_run_configs();
-    let approval = app.run.current().unwrap().approval();
+    let approval = app.run.current().unwrap().config.approval();
     assert!(!app.state.command_approved(&key, &approval));
 
     // 别的文件保存时不算。
     app.open_path(&root.join("short.rs"));
     let id = app.editor.active().unwrap().id;
     app.run_file_saved(id);
-    let approval = app.run.current().unwrap().approval();
+    let approval = app.run.current().unwrap().config.approval();
     assert!(!app.state.command_approved(&key, &approval));
     clean(&dir);
 }
 
-/// 用户停止的不提醒、不算失败；不在眼前失败时提醒并留红点，在眼前时不打扰。
+/// VS Code 方案中 ⌃F5 运行，⇧F5 停止，焦点在终端里时同样如此；IDEA 方案在 macOS 上用 ⌃R 运行，
+/// 焦点在终端里时交给 shell（历史搜索）。
 #[test]
-fn exits_are_reported_only_when_unseen() {
-    let (mut app, dir, _log) = app_with_configs("run-exit");
-    run_current(&mut app);
-    let id = app.terminal.tabs[0].id;
-
-    app.terminal_message(FromHelper::Exited { tab: id, code: 1 });
-    assert_eq!(app.terminal.tabs[0].unseen, None);
-    assert!(app.notice.text.is_none());
-
-    run_current(&mut app);
-    app.terminal.open = false;
-    let id = app.terminal.tabs[0].id;
-    app.terminal_message(FromHelper::Exited { tab: id, code: 2 });
-    assert_eq!(app.terminal.tabs[0].unseen, Some(true));
-    assert!(app.notice.text.as_deref().unwrap().contains("api"));
-
-    app.notice.text = None;
-    app.terminal.open = true;
-    app.terminal.tabs[0].unseen = None;
-    run_current(&mut app);
-    app.terminal.open = false;
-    let id = app.terminal.tabs[0].id;
-    app.stop_current_config();
-    app.terminal_message(FromHelper::Exited { tab: id, code: 137 });
-    assert_eq!(app.terminal.tabs[0].unseen, None);
-    assert!(app.notice.text.is_none());
-    clean(&dir);
-}
-
-/// 没有运行时没有停止按钮，运行按钮紧贴右侧的拆分按钮；运行时多一个停止按钮。
-#[test]
-fn the_stop_button_appears_only_while_running() {
-    let (mut app, dir, _log) = app_with_configs("run-stop-button");
-    let hit = |app: &App, want: HeaderHit| {
-        let hits = &app.hits.terminal;
-        hits.iter().find(|(_, h)| *h == want).map(|(rect, _)| *rect)
-    };
-    let start = HeaderHit::Run(RunButton::Start);
-    let stop = HeaderHit::Run(RunButton::Stop);
-    app.new_terminal_tab_in(Vec::new());
-    paint(&mut app);
-    assert!(hit(&app, stop).is_none());
-    let position = hit(&app, HeaderHit::Split).unwrap();
-    let idle = hit(&app, start).unwrap();
-    assert_eq!(position.x - idle.right(), crate::theme::TAB_GAP);
-
-    run_current(&mut app);
-    paint(&mut app);
-    let running = hit(&app, stop).unwrap();
-    assert_eq!(position.x - running.right(), crate::theme::TAB_GAP);
-    let moved = hit(&app, start).unwrap();
-    assert_eq!(running.x - moved.right(), crate::theme::TAB_GAP);
-    clean(&dir);
-}
-
-/// 竖向模式的运行操作靠左，面板操作靠右；运行状态变化不移动配置名和运行按钮。
-#[test]
-fn vertical_tabs_keep_run_controls_on_the_left_and_panel_controls_on_the_right() {
-    for right in [false, true] {
-        let (mut app, dir, _log) = app_with_configs("run-vertical-header");
-        app.config.terminal_vertical_tabs = Some(true);
-        app.config.terminal_right = Some(right);
-        app.new_terminal_tab_in(Vec::new());
-        paint(&mut app);
-        let hit = |app: &App, target| {
-            app.hits
-                .terminal
-                .iter()
-                .find(|(_, hit)| *hit == target)
-                .unwrap()
-                .0
-        };
-        let menu = hit(&app, HeaderHit::Run(RunButton::Menu));
-        let start = hit(&app, HeaderHit::Run(RunButton::Start));
-        let maximize = hit(&app, HeaderHit::Maximize);
-        let card = app.layout.terminal;
-        assert!(menu.x < card.x + 32.0);
-        assert!(maximize.x > card.x + card.w / 2.0);
-        assert!(start.x > menu.right());
-        run_current(&mut app);
-        paint(&mut app);
-        assert_eq!(hit(&app, HeaderHit::Run(RunButton::Menu)), menu);
-        assert_eq!(hit(&app, HeaderHit::Run(RunButton::Start)), start);
-        assert_eq!(hit(&app, HeaderHit::Maximize), maximize);
-        let stop = hit(&app, HeaderHit::Run(RunButton::Stop));
-        assert!(stop.x > start.right() && stop.right() < maximize.x);
-        click(&mut app, (menu.x + menu.w / 2.0, menu.y + menu.h / 2.0));
-        assert_eq!(
-            app.overlays.menu_button,
-            Some(crate::app::MenuButton::RunConfigs)
-        );
-        clean(&dir);
-    }
-}
-
-/// 停止按钮淡入、淡出，运行按钮跟着滑动；消失的过程中已经点不了。
-#[test]
-fn the_stop_button_fades_and_the_run_button_slides() {
-    use std::time::Duration;
-    let (mut app, dir, _log) = app_with_configs("run-stop-motion");
-    let hit = |app: &App, want: HeaderHit| {
-        let hits = &app.hits.terminal;
-        hits.iter().find(|(_, h)| *h == want).map(|(rect, _)| *rect)
-    };
-    let start = HeaderHit::Run(RunButton::Start);
-    let stop = HeaderHit::Run(RunButton::Stop);
-    app.new_terminal_tab_in(Vec::new());
-    paint(&mut app);
-    let idle = hit(&app, start).unwrap().x;
-    let moved = idle - crate::theme::BUTTON - crate::theme::TAB_GAP;
-
-    // 开始运行，动画走到一半：运行按钮在两个位置之间，停止按钮已经能点。
-    app.terminal.strip.frozen = Some(Duration::from_millis(60));
-    run_current(&mut app);
-    paint(&mut app);
-    let x = hit(&app, start).unwrap().x;
-    assert!(moved < x && x < idle, "{moved} < {x} < {idle}");
-    assert!(hit(&app, stop).is_some());
-    assert!(app.terminal.strip.animating());
-
-    clean(&dir);
-
-    // 没有动画时直接到位。
-    let (mut app, dir, _log) = app_with_configs("run-stop-motion-end");
-    app.new_terminal_tab_in(Vec::new());
-    paint(&mut app);
-    run_current(&mut app);
-    paint(&mut app);
-    assert_eq!(hit(&app, start).unwrap().x, moved);
-    let id = app.terminal.tab().unwrap().id;
-
-    // 运行结束，动画走到一半：运行按钮往回滑，停止按钮已经点不了。
-    app.terminal.strip.frozen = Some(Duration::from_millis(60));
-    app.terminal_message(FromHelper::Exited { tab: id, code: 0 });
-    paint(&mut app);
-    let x = hit(&app, start).unwrap().x;
-    assert!(moved < x && x < idle, "{moved} < {x} < {idle}");
-    assert!(hit(&app, stop).is_none());
-    clean(&dir);
-}
-
-/// 菜单显示每个配置的命令，正在运行的有标记。
-#[test]
-fn the_menu_shows_commands_and_what_is_running() {
-    let (mut app, dir, _log) = app_with_configs("run-menu-label");
-    let subtitle = |app: &App, i| app.menu_label(MenuCommand::RunSelect(i)).subtitle;
-    assert_eq!(subtitle(&app, 0).as_deref(), Some("cargo run"));
-    run_current(&mut app);
-    assert!(subtitle(&app, 0).unwrap().contains("cargo run"));
-    assert_ne!(subtitle(&app, 0).as_deref(), Some("cargo run"));
-    assert_eq!(subtitle(&app, 1).as_deref(), Some("npm run dev"));
-    clean(&dir);
-}
-
-/// VS Code 方案中 ⌃F5 在编辑区运行，⇧F5 停止；焦点在终端时按键交给其中的程序。
-#[test]
-fn ctrl_f5_runs_except_inside_the_terminal() {
+fn run_keys_on_function_keys_work_inside_the_terminal() {
     crate::app::snapshot::use_vscode_keys();
     use crate::keymap::KeyCode::F;
     let (mut app, dir, _log) = app_with_configs("run-keys");
@@ -563,33 +350,18 @@ fn ctrl_f5_runs_except_inside_the_terminal() {
 
     app.terminal_message(FromHelper::Exited { tab: id, code: 129 });
     app.focus = Focus::Terminal;
-    assert!(!press(&mut app, &["ctrl"], F(5)), "终端里的程序收到这个键");
+    assert!(press(&mut app, &["ctrl"], F(5)));
     app.relayout();
-    assert_eq!(app.terminal.tabs[0].id, id);
+    assert!(app.run_config_running(), "在终端里重新运行");
     clean(&dir);
-}
 
-/// 启动时恢复的目录不经过打开目录的流程：窗口建好时读取配置，并恢复上次选中的配置。
-#[test]
-fn configurations_load_when_the_first_window_opens() {
-    let (mut app, dir, _log) = app_with_configs("run-launch");
-    let folder = app.editor.root().unwrap().to_path_buf();
-    app.update_state(|state| {
-        state.set_session(winc_config::Session {
-            folder,
-            run: Some("web".into()),
-            folders: Vec::new(),
-            name: None,
-            ..winc_config::Session::default()
-        });
-    });
-    app.run = Default::default();
-    assert!(app.run.current().is_none());
-
-    app.load_run_configs_for_window();
-    assert_eq!(app.run.list.len(), 2);
-    assert_eq!(app.run.current().unwrap().name, "web");
-    clean(&dir);
+    let idea = crate::keymap::Preset::Idea.bindings(crate::keymap::Os::Mac);
+    let ctrl_r = crate::keymap::Stroke {
+        key: crate::keymap::KeyCode::Char('r'),
+        mods: crate::keymap::Mods::CTRL,
+    };
+    let found = crate::keymap::lookup(&idea, ctrl_r, None, crate::keymap::Context::Terminal);
+    assert_eq!(found, crate::keymap::Lookup::None);
 }
 
 /// 没有配置文件时可以直接运行识别到的命令；有文件后以文件为准，文件为空时不再列出。
@@ -601,8 +373,8 @@ fn detected_commands_run_without_a_file() {
     app.reload_run_configs();
     app.relayout();
     let log = app.attach_recording_helper(&dir);
-    assert!(app.run.detected);
-    let name = app.run.current().unwrap().name.clone();
+    assert!(app.run.current().unwrap().detected);
+    let name = app.run.current().unwrap().config.name.clone();
     run_current(&mut app);
     assert_eq!(app.terminal.tabs[0].label(), name);
     assert!(!dir.join(".winc").exists());
@@ -614,7 +386,7 @@ fn detected_commands_run_without_a_file() {
     std::fs::create_dir_all(dir.join(".winc")).unwrap();
     std::fs::write(dir.join(".winc/run.json"), FILE).unwrap();
     app.reload_run_configs();
-    assert!(!app.run.detected);
+    assert!(!app.run.current().unwrap().detected);
     assert_eq!(app.run.list.len(), 2);
     std::fs::write(dir.join(".winc/run.json"), "{}").unwrap();
     app.reload_run_configs();
@@ -782,18 +554,110 @@ fn a_script_in_the_tree_runs_in_the_terminal() {
     clean(&dir);
 }
 
-/// 截图：面板标签栏上的按钮，分别是未运行和运行中。
+/// 「运行当前文件」：当前标签是能运行的文件时列出，标签栏右端显示运行按钮，标签页的右键菜单列出
+/// 「在终端中运行」；Python 脚本用项目虚拟环境中的解释器，工作目录是脚本所在的目录。其他文件都
+/// 不显示，直接执行命令时在状态栏说明原因。
+#[cfg(unix)]
 #[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_run_buttons() {
-    for dark in [false, true] {
-        let (mut app, dir, _log) = themed_app_with_configs("run-shot", dark);
-        let theme = if dark { "dark" } else { "light" };
-        app.new_terminal_tab_in(Vec::new());
-        app.relayout();
-        shoot(&mut app, &format!("run-idle-{theme}"));
-        run_current(&mut app);
-        shoot(&mut app, &format!("run-running-{theme}"));
-        clean(&dir);
-    }
+fn the_current_file_runs_in_the_terminal() {
+    use crate::app::input::context_menu::MenuTarget;
+    use crate::keymap::Action;
+
+    let dir = sample_folder("run-file");
+    std::fs::create_dir_all(dir.join("tools")).unwrap();
+    std::fs::write(dir.join("tools/hello.py"), "print('hi')\n").unwrap();
+    std::fs::create_dir_all(dir.join(".venv")).unwrap();
+    std::fs::write(dir.join(".venv/pyvenv.cfg"), "").unwrap();
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.config.terminal_enabled = Some(true);
+    app.relayout();
+    let log = app.attach_recording_helper(&dir);
+    let root = app.editor.root().unwrap().to_path_buf();
+    let offered_on_tab = |app: &mut App| {
+        let id = app.editor.active().unwrap().id;
+        app.open_context_menu(MenuTarget::Tab(id), (0.0, 0.0));
+        let commands = menu_commands(app);
+        app.overlays.context_menu = None;
+        commands.iter().any(|(c, _)| *c == MenuCommand::RunScript)
+    };
+
+    paint(&mut app);
+    assert_eq!(app.layout.run_file.w, 0.0);
+    assert!(!app.action_available(Action::RunCurrentFile));
+    assert!(!offered_on_tab(&mut app));
+    app.run_active_file();
+    let status = app.status_text().map(|s| s.into_owned());
+    assert_eq!(
+        status.as_deref(),
+        Some("无法在终端中运行「short.rs」：不支持此类文件")
+    );
+
+    let script = root.join("tools/hello.py");
+    app.open_path(&script);
+    paint(&mut app);
+    assert!(app.action_available(Action::RunCurrentFile));
+    assert!(offered_on_tab(&mut app));
+    assert!(app.layout.run_file.w > 0.0);
+    app.config.terminal_enabled = Some(false);
+    paint(&mut app);
+    assert!(!app.action_available(Action::RunCurrentFile));
+    assert!(!offered_on_tab(&mut app));
+    assert_eq!(app.layout.run_file.w, 0.0);
+    app.config.terminal_enabled = Some(true);
+    paint(&mut app);
+
+    let button = app.layout.run_file;
+    let at = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+    app.on_mouse_move(at.0, at.1);
+    assert_eq!(app.pointer.hover, Hover::RunFile);
+    crate::app::snapshot::click(&mut app, at);
+    app.relayout();
+    assert_eq!(app.terminal.tabs[0].label(), "hello.py");
+    let sent = app.sent_to_helper(&log);
+    let Some(ToHelper::Spawn { args, cwd, .. }) =
+        sent.iter().find(|m| matches!(m, ToHelper::Spawn { .. }))
+    else {
+        panic!("应该发了 Spawn：{sent:?}");
+    };
+    let line = String::from_utf8_lossy(args.last().unwrap());
+    let python = line.starts_with("../.venv/bin/python ");
+    assert!(python && line.ends_with("tools/hello.py"), "{line}");
+    assert_eq!(cwd, root.join("tools").to_str().unwrap().as_bytes());
+    clean(&dir);
+}
+
+/// 附加的目录有自己的配置：依次列出、加上目录名区分，在所属的目录中运行；同名的配置互不替换，
+/// 选中的配置连同所属的目录记入现场。
+#[test]
+fn each_folder_lists_and_runs_its_own_configs() {
+    let (mut app, dir, log) = app_with_configs("run-folders");
+    let other = sample_folder("run-folders-other");
+    std::fs::create_dir_all(other.join(".winc")).unwrap();
+    let file = r#"{"configurations": [{"name": "api", "command": "make", "cwd": "src"}]}"#;
+    std::fs::write(other.join(".winc/run.json"), file).unwrap();
+    app.add_folder(&other);
+    assert_eq!(app.run.list.len(), 3);
+    let title = app.menu_label(MenuCommand::RunSelect(2)).title;
+    assert!(title.starts_with("run-folders-other") && title.ends_with("api"));
+
+    run_current(&mut app);
+    app.select_run_config(2);
+    run_current(&mut app);
+    assert_eq!(
+        app.terminal.tabs.len(),
+        2,
+        "同名的配置不替换另一个目录的标签"
+    );
+    assert_eq!(app.terminal.tabs[1].label(), title);
+    let cwds: Vec<Vec<u8>> = (app.sent_to_helper(&log).into_iter())
+        .filter_map(|m| match m {
+            ToHelper::Spawn { cwd, .. } => Some(cwd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cwds[1], other.join("src").to_str().unwrap().as_bytes());
+    assert_eq!(app.session_run(), (Some("api".into()), Some(other.clone())));
+
+    clean(&dir);
+    clean(&other);
 }

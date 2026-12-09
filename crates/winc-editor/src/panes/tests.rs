@@ -102,6 +102,35 @@ fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
 }
 
 #[test]
+fn closing_a_link_tab_only_returns_to_a_surviving_opener_in_its_pane() {
+    let mut editor = editor();
+    let source = editor.documents[0].id;
+    let target = editor.active().unwrap().id;
+    editor.set_tab_opener(source);
+    let first = editor.panes.focused;
+    let second = editor.split(Axis::Row).unwrap();
+    editor.adopt_tab(source, first);
+
+    // 来源从原窗格移走后又移回（文档仍是同一个），不能恢复已经断开的关系。
+    editor.focus_pane(first);
+    editor.close(0);
+    assert_eq!(editor.active().unwrap().id, target);
+    editor.adopt_tab(source, second);
+    editor.move_document(2, 0);
+    editor.close(editor.active.unwrap());
+    assert_eq!(editor.active().unwrap().id, crate::DocumentId(2));
+}
+
+#[test]
+fn closing_a_background_link_tab_preserves_the_active_tab() {
+    let mut editor = editor();
+    editor.set_tab_opener(editor.documents[0].id);
+    editor.active = Some(1);
+    editor.close(2);
+    assert_eq!(editor.active().unwrap().id, crate::DocumentId(2));
+}
+
+#[test]
 fn an_emptied_pane_goes_away_and_unsplit_gathers_every_tab() {
     let mut editor = editor();
     editor.active = Some(0);
@@ -239,4 +268,73 @@ fn switching_panes_leaves_documents_shown_in_one_pane_alone() {
     assert_eq!(caret(only_left), 15);
     // 两边都开着的第一个文档各有一份。
     assert!(!editor.documents[0].parked.is_empty());
+}
+
+#[test]
+fn a_tree_knows_which_panes_it_contains() {
+    let tree = Node::Split {
+        axis: Axis::Row,
+        share: 0.5,
+        first: Box::new(Node::Pane(PaneId(1))),
+        second: Box::new(Node::Split {
+            axis: Axis::Column,
+            share: 0.5,
+            first: Box::new(Node::Pane(PaneId(2))),
+            second: Box::new(Node::Pane(PaneId(3))),
+        }),
+    };
+    for id in 1..=3 {
+        assert!(tree.contains(PaneId(id)), "{id}");
+    }
+    assert!(!tree.contains(PaneId(4)));
+    let Node::Split { first, second, .. } = &tree else {
+        unreachable!();
+    };
+    assert!(first.contains(PaneId(1)) && !first.contains(PaneId(2)));
+    assert!(second.contains(PaneId(3)) && !second.contains(PaneId(1)));
+}
+
+#[test]
+fn unsplitting_clears_the_expanded_mode() {
+    let mut editor = editor();
+    editor.active = Some(0);
+    editor.split(Axis::Row);
+    editor.panes.expanded = true;
+    editor.unsplit();
+    assert!(!editor.panes.expanded);
+}
+
+#[test]
+fn dropping_the_last_but_one_pane_clears_the_expanded_mode() {
+    let mut editor = editor();
+    editor.active = Some(0);
+    editor.split(Axis::Row);
+    editor.new_untitled();
+    editor.split(Axis::Column);
+    editor.panes.expanded = true;
+    // 三个窗格去掉一个：还有可以压小的窗格，模式保留。
+    assert!(editor.close(0).is_none());
+    assert!(editor.drop_empty_pane());
+    assert!(editor.panes.expanded);
+    // 再关掉这个窗格的全部标签、去掉它，只剩一个窗格：模式清除。
+    while editor.tab_count() > 0 {
+        editor.close(0);
+    }
+    assert!(editor.drop_empty_pane());
+    assert!(!editor.panes.is_split());
+    assert!(!editor.panes.expanded);
+}
+
+#[test]
+fn removing_the_last_tab_of_the_other_pane_clears_the_expanded_mode() {
+    let mut editor = editor();
+    editor.active = Some(2);
+    let first = editor.panes.focused;
+    editor.split(Axis::Row);
+    editor.focus_pane(first);
+    editor.panes.expanded = true;
+    let second = editor.panes.others[0].id;
+    editor.remove_from_pane(second, crate::DocumentId(3));
+    assert!(!editor.panes.is_split());
+    assert!(!editor.panes.expanded);
 }

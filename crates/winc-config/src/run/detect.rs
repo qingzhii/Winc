@@ -298,6 +298,21 @@ fn go_main(dir: &Path) -> bool {
     })
 }
 
+/// 返回项目 `root` 管理 Python 环境的工具运行解释器的命令：有 `uv.lock` 时为 `uv run python`，
+/// 有 `poetry.lock` 时为 `poetry run python`，都没有时为 `None`。
+///
+/// 检查两个文件是否存在，耗时与项目规模无关。
+pub fn python_tool(root: &Path) -> Option<&'static str> {
+    let exists = |name: &str| root.join(name).exists();
+    if exists("uv.lock") {
+        Some("uv run python")
+    } else if exists("poetry.lock") {
+        Some("poetry run python")
+    } else {
+        None
+    }
+}
+
 fn python(root: &Path) -> Vec<(String, String)> {
     let exists = |name: &str| root.join(name).exists();
     let markers = [
@@ -313,13 +328,7 @@ fn python(root: &Path) -> Vec<(String, String)> {
     }
     // Windows 上的解释器叫 `python`，其他系统上 `python` 不一定存在。
     let interpreter = if cfg!(windows) { "python" } else { "python3" };
-    let runner = if exists("uv.lock") {
-        "uv run python"
-    } else if exists("poetry.lock") {
-        "poetry run python"
-    } else {
-        interpreter
-    };
+    let runner = python_tool(root).unwrap_or(interpreter);
     let mut commands = Vec::new();
     if exists("manage.py") {
         commands.push(entry("runserver", format!("{runner} manage.py runserver")));

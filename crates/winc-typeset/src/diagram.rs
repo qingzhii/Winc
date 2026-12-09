@@ -4,14 +4,13 @@
 //! 路径分层，跨层的连线插入虚节点，连线文字占用其中一个虚节点；逐层按邻居的平均位置排序以减少
 //! 交叉，再按邻居对齐确定横坐标。时序图、饼图见子模块。坐标单位均为逻辑像素。
 
+use cpui_render::{Color, Font, Rect, Stroke};
 use winc_preview::markdown::mermaid::{self, Diagram, Dir, Edge, Flow, Head, Line, Shape};
 use winc_preview::markdown::{Align, Inline, Run, Style};
-use winc_render::{Color, FontKind, Rect, Stroke};
 
 use super::math::polyline;
 use super::memo::Piece;
 use super::{Cx, Env, Flow as Laid, Item, Para};
-use winc_render::rounded_outline;
 
 mod class;
 mod gantt;
@@ -38,6 +37,9 @@ const EDGE_THICK: f32 = 2.5;
 
 /// 图中文字的字号与正文字号之比：正文 16 逻辑像素时为 14 逻辑像素。
 const TEXT_RATIO: f32 = 0.875;
+/// 宽于可用宽度的图字号缩小的下限，为默认字号的比例：正文 16 逻辑像素时约 7 逻辑像素，再小
+/// 难以辨认。
+const FIT_MIN_SCALE: f32 = 0.5;
 
 /// 高于上限（`Cx::tall`）的图字号缩小的下限，为默认字号的比例。
 const TALL_MIN_SCALE: f32 = 0.6;
@@ -191,14 +193,15 @@ impl Cx<'_, '_> {
         let (text_len, chars) = (self.text.len(), self.chars);
         let mut size = self.base * TEXT_RATIO;
         let mut wrap = 1.0;
+        let min_size = size * FIT_MIN_SCALE;
         let mut items = Vec::new();
         // 图宽于可用宽度时，先按 `NARROW_WRAP` 折窄文字重排，仍然过宽再按超出的比例缩小字号
         // 重排；折行不随字号严格按比例变化，一次缩小后可能仍然过宽。宽度按实际绘制范围计算，
         // 子图、连线避让处使图左侧留出的空白在放置时去掉。
         let mut bounds = (0.0, 0.0);
         let mut h = 0.0;
-        // 最多折窄 1 次、缩小字号 5 次：通常 1 至 2 次即可放下；5 次后仍然过宽时不再缩小，超出的
-        // 部分按原样绘制，避免字号缩小到无法辨认。
+        // 最多折窄 1 次、缩小字号 5 次，字号不小于 `FIT_MIN_SCALE`：图中的边距不随字号缩小，
+        // 可用宽度很窄时字号会一直缩小下去。缩到下限仍然过宽时，超出的部分按原样绘制。
         for _ in 0..6 {
             items.clear();
             self.text.truncate(text_len);
@@ -217,7 +220,7 @@ impl Cx<'_, '_> {
                 wrap = NARROW_WRAP;
                 continue;
             }
-            let next = size * width / w * 0.98;
+            let next = (size * width / w * 0.98).max(min_size);
             if next >= size {
                 break;
             }
@@ -271,7 +274,7 @@ impl Cx<'_, '_> {
             };
             // 开合按钮：文字和指向展开方向的箭头。
             let size = self.base * 0.8125;
-            let text_w = self.frame.measure(FontKind::Prose, size, label);
+            let text_w = self.frame.measure(Font::new(self.prose, size), label);
             let (arrow, gap, pad) = (size * 0.32, size * 0.4, size * 0.9);
             let pill_w = (pad * 2.0 + text_w + gap + arrow * 2.0).round();
             let pill_h = (size * 1.9).round();
@@ -292,9 +295,7 @@ impl Cx<'_, '_> {
                 x: pill.x + pad,
                 baseline: pill.y + pill_h / 2.0 + size * 0.35,
                 text: label.into(),
-                font: FontKind::Prose,
-                faux: Default::default(),
-                size,
+                font: Font::new(self.prose, size),
                 color,
                 span: None,
             });
@@ -312,6 +313,7 @@ impl Cx<'_, '_> {
             out.push(Item::Link {
                 rect: pill,
                 url: format!("{}{id:x}", super::DETAILS).into(),
+                text: None,
             });
             h + TOGGLE_ROW
         } else {
@@ -322,6 +324,7 @@ impl Cx<'_, '_> {
             rect: Rect::new(x, y, width.max(w), h),
             text: source.into(),
             diagram: true,
+            command: false,
         });
         self.end_paragraph();
         Some(Laid {
@@ -422,7 +425,7 @@ impl Cx<'_, '_> {
                 h: 0.0,
             };
         }
-        let (word, line) = self.measure(&inline, para);
+        let (word, line, _) = self.measure(&inline, para);
         let w = line.min(max).max(word.min(max)).ceil();
         let piece = self.isolated(|cx, out| cx.flow_at(&inline, 0.0, 0.0, w, para, out));
         let h = piece.height;
@@ -844,12 +847,12 @@ fn bounds(items: &mut [Item], w: f32, h: f32) -> (f32, f32) {
             Item::Text {
                 x,
                 baseline,
-                size,
+                font,
                 span,
                 ..
             } => {
                 let w = span.as_ref().map_or(0.0, |s| s.advances.iter().sum());
-                Rect::new(*x, baseline - size, w, size * 1.3)
+                Rect::new(*x, baseline - font.size, w, font.size * 1.3)
             }
             _ => continue,
         };
@@ -908,7 +911,7 @@ fn cylinder_ry(w: f32) -> f32 {
 /// 矩形 `r` 的四条边（`radius` 为圆角）。
 fn outline(r: Rect, radius: f32) -> Vec<Stroke> {
     if radius > 0.0 {
-        rounded_outline(r.x, r.y, r.w, r.h, radius).to_vec()
+        Stroke::rounded_rect(Rect::new(r.x, r.y, r.w, r.h), radius).to_vec()
     } else {
         closed(&[
             (r.x, r.y),

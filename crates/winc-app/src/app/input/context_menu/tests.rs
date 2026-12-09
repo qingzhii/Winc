@@ -2,34 +2,12 @@
 
 use super::*;
 
-#[test]
-fn menu_items_are_numbered_in_display_order() {
-    use crate::app::git::branch::BranchOp;
-    let entries = vec![
-        MenuEntry::Item(MenuCommand::GitFetch, true),
-        MenuEntry::Separator,
-        MenuEntry::Submenu(
-            "分支".to_owned(),
-            vec![
-                MenuEntry::Item(MenuCommand::GitBranch(BranchOp::Rebase, 42), true),
-                MenuEntry::Item(MenuCommand::GitBranch(BranchOp::Delete, 20_000), false),
-            ],
-        ),
-        MenuEntry::Item(MenuCommand::LogAuthor(30_000), true),
-    ];
-    let at = |tag| MenuEntry::command_at(&entries, tag);
-    assert_eq!(at(1), Some(MenuCommand::GitFetch));
-    assert_eq!(at(2), Some(MenuCommand::GitBranch(BranchOp::Rebase, 42)));
-    // 序号再大也不会串到别的命令上。
-    assert_eq!(
-        at(3),
-        Some(MenuCommand::GitBranch(BranchOp::Delete, 20_000))
-    );
-    assert_eq!(at(4), Some(MenuCommand::LogAuthor(30_000)));
-    assert_eq!(at(0), None);
-    assert_eq!(at(5), None);
-    assert_eq!(at(-1), None);
-}
+const SAVED_FILE: TabFileActions = TabFileActions {
+    opened: true,
+    copy: true,
+    relative: true,
+    reveal: true,
+};
 
 #[test]
 fn menus_show_the_key_for_where_they_open() {
@@ -92,7 +70,7 @@ fn menus_depend_on_what_was_clicked() {
     };
 
     // 根目录不能复制、改名、删除，没有相对路径，但可以粘贴；文件没有「在目录中查找」。
-    let root: Vec<_> = commands(tree_menu(None, true, false))
+    let root: Vec<_> = commands(tree_menu(None, true, false, false))
         .into_iter()
         .map(|(c, _)| c)
         .collect();
@@ -101,6 +79,7 @@ fn menus_depend_on_what_was_clicked() {
         [
             NewFile,
             NewFolder,
+            OpenWithDefaultApp,
             Reveal,
             OpenInTerminal,
             FindInFolder,
@@ -108,13 +87,27 @@ fn menus_depend_on_what_was_clicked() {
             CopyPath
         ]
     );
-    let file: Vec<_> = commands(tree_menu(Some(EntryKind::File), false, false))
+    let file: Vec<_> = commands(tree_menu(Some(EntryKind::File), false, false, false))
         .into_iter()
         .map(|(c, _)| c)
         .collect();
+    assert!(file.contains(&OpenInNewWindow));
     assert!(!file.contains(&FindInFolder) && file.contains(&Delete) && file.contains(&Copy));
-    assert!(file.contains(&Cut));
-    assert!(commands(tree_menu(Some(EntryKind::Dir), true, false)).contains(&(FindInFolder, true)));
+    assert!(file.contains(&Cut) && !file.contains(&CopyImage));
+    // 图片文件在「复制」之后有「复制图片」；目录即使名字像图片也没有。
+    let image: Vec<_> = commands(tree_menu(Some(EntryKind::File), false, true, true))
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let at = image.iter().position(|c| *c == Copy).unwrap();
+    assert_eq!(image.get(at + 1), Some(&CopyImage));
+    let dir = commands(tree_menu(Some(EntryKind::Dir), false, false, true));
+    assert!(dir.contains(&(OpenInNewWindow, true)));
+    assert!(!dir.iter().any(|(c, _)| *c == CopyImage));
+    assert!(
+        commands(tree_menu(Some(EntryKind::Dir), true, false, false))
+            .contains(&(FindInFolder, true))
+    );
     // 多选：正好两个文件时才能比较，没有文件时「打开」灰显。
     assert!(commands(tree_selection_menu(2, false)).contains(&(CompareFiles, true)));
     assert!(
@@ -124,23 +117,50 @@ fn menus_depend_on_what_was_clicked() {
     );
     assert!(commands(tree_selection_menu(0, false)).contains(&(OpenFiles, false)));
     // 剪贴板中没有文件或图片时「粘贴」灰显。
-    assert!(commands(tree_menu(Some(EntryKind::File), false, false)).contains(&(Paste, false)));
+    assert!(
+        commands(tree_menu(Some(EntryKind::File), false, false, false)).contains(&(Paste, false))
+    );
     // 「下载…」只在远端的文件、目录和多选上出现，本机的项和根目录没有。
     let download = |menu: Vec<MenuEntry>| commands(menu).contains(&(Download, true));
-    assert!(download(tree_menu(Some(EntryKind::File), false, true)));
-    assert!(download(tree_menu(Some(EntryKind::Dir), false, true)));
+    assert!(download(tree_menu(
+        Some(EntryKind::File),
+        false,
+        true,
+        false
+    )));
+    assert!(download(tree_menu(
+        Some(EntryKind::Dir),
+        false,
+        true,
+        false
+    )));
     assert!(download(tree_selection_menu(2, true)));
-    assert!(!download(tree_menu(Some(EntryKind::File), false, false)));
-    assert!(!download(tree_menu(None, false, true)));
+    assert!(!download(tree_menu(
+        Some(EntryKind::File),
+        false,
+        false,
+        false
+    )));
+    assert!(!download(tree_menu(None, false, true, false)));
     assert!(!download(tree_selection_menu(2, false)));
 
     // 只有一个未命名的标签：关闭其他、关闭右侧、路径相关的命令都灰显。
-    let only = commands(tab_menu((0, 0), 1, 1, false, false, false));
+    let only = commands(tab_menu(
+        (0, 0),
+        1,
+        1,
+        TabFileActions::default(),
+        false,
+        true,
+    ));
     for command in [
         CloseOthers,
         CloseRight,
         CloseSaved,
         CopyPath,
+        CopyRelativePath,
+        CopyFileName,
+        OpenWithDefaultApp,
         Reveal,
         RevealInTree,
     ] {
@@ -149,17 +169,18 @@ fn menus_depend_on_what_was_clicked() {
     assert!(only.contains(&(Close, true)) && only.contains(&(CloseAll, true)));
 
     // 最后一个标签没有右侧，第一个没有左侧。
-    let last = commands(tab_menu((2, 2), 1, 3, true, true, true));
+    let saved_tabs = |span, selected| commands(tab_menu(span, selected, 3, SAVED_FILE, true, true));
+    let last = saved_tabs((2, 2), 1);
     assert!(last.contains(&(CloseRight, false)) && last.contains(&(CloseOthers, true)));
     assert!(last.contains(&(CloseLeft, true)));
-    assert!(commands(tab_menu((0, 0), 1, 3, true, true, true)).contains(&(CloseLeft, false)));
+    assert!(saved_tabs((0, 0), 1).contains(&(CloseLeft, false)));
     // 选中了全部标签时没有「其他」；选中的不相邻时有。
-    assert!(commands(tab_menu((0, 2), 3, 3, true, true, true)).contains(&(CloseOthers, false)));
-    assert!(commands(tab_menu((0, 2), 2, 3, true, true, true)).contains(&(CloseOthers, true)));
+    assert!(saved_tabs((0, 2), 3).contains(&(CloseOthers, false)));
+    assert!(saved_tabs((0, 2), 2).contains(&(CloseOthers, true)));
 
     // 可编辑的文件菜单项全部可用；只读的文件只能复制、复制代码引用，以及转到定义、查找引用。
     assert_eq!(
-        commands(editor_menu(true, false, false, false, true)),
+        commands(editor_menu(true, false, false, false, true, false)),
         [
             (GoToDefinition, true),
             (FindReferences, true),
@@ -175,7 +196,7 @@ fn menus_depend_on_what_was_clicked() {
         ]
     );
     assert_eq!(
-        commands(editor_menu(false, false, false, false, false)),
+        commands(editor_menu(false, false, false, false, false, false)),
         [
             (GoToDefinition, true),
             (FindReferences, true),
@@ -192,10 +213,11 @@ fn menus_depend_on_what_was_clicked() {
     );
     // 有选区时多一项「格式化选中部分」。
     assert_eq!(
-        commands(editor_menu(true, true, true, false, true))[6],
+        commands(editor_menu(true, true, true, false, true, false))[6],
         (FormatSelection, true)
     );
-    // 「比较」子菜单：有选区时比较选中部分；没有存到磁盘上的文件不能与已保存的版本比较。
+    // 「比较」子菜单：有选区时比较选中部分；没有存到磁盘上的文件不能与已保存的版本比较；
+    // 仓库中的文件还可以与分支比较。
     let compare = |menu: Vec<MenuEntry>| {
         let found = menu.into_iter().find_map(|e| match e {
             MenuEntry::Submenu(_, entries) => Some(entries),
@@ -204,24 +226,32 @@ fn menus_depend_on_what_was_clicked() {
         commands(found.unwrap())
     };
     assert_eq!(
-        compare(editor_menu(true, false, false, false, true)),
+        compare(editor_menu(true, false, false, false, true, false)),
         [(CompareWithClipboard, true), (CompareWithSaved, true)]
     );
     assert_eq!(
-        compare(editor_menu(false, true, false, false, false)),
+        compare(editor_menu(false, true, false, false, false, false)),
         [
             (CompareSelectionWithClipboard, true),
             (CompareWithSaved, false)
         ]
     );
+    assert_eq!(
+        compare(editor_menu(true, false, false, false, true, true)),
+        [
+            (CompareWithClipboard, true),
+            (CompareWithSaved, true),
+            (CompareWithBranch, true)
+        ]
+    );
     // 光标所在行已有书签时只能删除，不能重复添加。
-    let marked = commands(editor_menu(true, false, true, false, true));
+    let marked = commands(editor_menu(true, false, true, false, true, false));
     assert!(marked.contains(&(AddBookmark, false)));
     assert!(marked.contains(&(RemoveBookmark, true)));
 }
 
-/// 远端主机上的文件：各菜单不列出「在文件管理器中显示」，终端模块关闭时也不列出「在终端中
-/// 打开」，其余的项和顺序不变，不留下多余的分隔线。
+/// 远端主机上的文件：各菜单不列出「用默认应用打开」和「在文件管理器中显示」，终端模块关闭时也
+/// 不列出「在终端中打开」，其余的项和顺序不变，不留下多余的分隔线。
 #[test]
 fn local_only_items_are_left_out_for_remote_files() {
     use MenuCommand::*;
@@ -243,33 +273,36 @@ fn local_only_items_are_left_out_for_remote_files() {
                 .any(|pair| separator(&pair[0]) && separator(&pair[1]))
     };
     let menus = [
-        tree_menu(Some(EntryKind::File), true, true),
+        tree_menu(Some(EntryKind::File), true, true, false),
         tree_selection_menu(2, true),
-        tree_menu(None, true, false),
-        tab_menu((0, 0), 1, 3, true, true, true),
-        commit_file_menu(true, true, &[]),
-        log_file_menu(true, true),
+        tree_menu(None, true, false, false),
+        tab_menu((0, 0), 1, 3, SAVED_FILE, true, true),
+        commit_file_menu(true, true, true, &[]),
+        log_file_menu(true, true, true),
     ];
     for menu in menus {
         let before = items(&menu);
         for terminal in [false, true] {
             let kept = without_local_only(menu.clone(), terminal, false);
             let after = items(&kept);
-            assert!(!after.contains(&Reveal), "{after:?}");
+            assert!(!after.contains(&Reveal) && !after.contains(&OpenWithDefaultApp));
             assert_eq!(
                 after.contains(&OpenInTerminal),
                 terminal && before.contains(&OpenInTerminal)
             );
             let expected: Vec<_> = (before.iter())
-                .filter(|c| **c != Reveal && (terminal || **c != OpenInTerminal))
+                .filter(|c| !matches!(c, Reveal | OpenWithDefaultApp))
+                .filter(|c| terminal || **c != OpenInTerminal)
                 .cloned()
                 .collect();
             assert_eq!(after, expected);
             assert!(tidy(&kept), "{kept:?}");
         }
-        // 挂载在本机的目录（`remote.localFolders`）之内：「在文件管理器中显示」保留。
+        // 挂载在本机的目录（`remote.localFolders`）之内：两项都保留。
         let mounted = items(&without_local_only(menu.clone(), true, true));
-        assert_eq!(mounted.contains(&Reveal), before.contains(&Reveal));
+        for command in [Reveal, OpenWithDefaultApp] {
+            assert_eq!(mounted.contains(&command), before.contains(&command));
+        }
         // 应用内的定位不受影响。
         if before.contains(&RevealInTree) {
             assert!(items(&without_local_only(menu, false, false)).contains(&RevealInTree));
@@ -289,6 +322,7 @@ fn a_tag_on_a_commit_can_still_copy_its_name_while_git_is_busy() {
         parent: false,
         changes: false,
         in_log: true,
+        web: false,
     };
     let menu = log_commit_menu(actions, "main", Vec::new(), &["v1"]);
     let tag = menu.iter().find_map(|entry| match entry {

@@ -36,7 +36,8 @@ fn reports_changes_and_exits_when_winc_goes_away() {
 
     let file = dir.join("新 文件.txt");
     std::fs::write(&file, "x").unwrap();
-    let want = format!("P{}", file.display()).into_bytes();
+    // 路径按协议中的写法：Windows 上是 `/C:/…`。
+    let want = [&b"P"[..], &winc_backend::host_path::wire(&file)].concat();
     while messages.recv_timeout(WAIT).unwrap() != want {}
 
     // 关闭标准输入等同于 winc 退出。

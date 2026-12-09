@@ -1,6 +1,7 @@
 //! 比较两个提交，或者一个分支和当前分支。
 
 use super::*;
+use winc_editor::git::log::BranchSides;
 
 impl App {
     /// 比较当前日志里第 `a`、`b` 两行的提交：旧的（下面那行）在左，新的在右。
@@ -30,6 +31,10 @@ impl App {
     /// 在当前日志标签里比较 `from`（旧）和 `to`（新），在后台取两者之间改了的文件。
     pub(super) fn start_log_compare(&mut self, from: String, to: String) {
         self.git.log.file = None;
+        // 比较两个版本时不再选中一段提交。
+        if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
+            view.anchor = None;
+        }
         let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
             return;
         };
@@ -112,6 +117,7 @@ impl App {
                     to,
                     from_name,
                     to_name,
+                    branches: None,
                     files: Some(files),
                     error: None,
                 })
@@ -139,13 +145,83 @@ impl App {
         }
     }
 
-    /// 把分支 `branch` 和当前分支比较（分支菜单「与当前分支比较」）：打开日志，详情一栏是从
-    /// 当前分支到 `branch` 改了的文件。
-    pub(in crate::app::git) fn git_compare_branch(&mut self, branch: &str) {
-        let current = self.current_branch_label();
+    /// 比较当前分支与 `other`（完整的引用名，显示为 `label`）：打开日志，详情一栏列出一方自与
+    /// 另一方分叉以来改了的文件，默认是当前分支的改动，`reversed` 为真时是 `other` 的。
+    pub(in crate::app) fn git_compare_branch(
+        &mut self,
+        other: String,
+        label: String,
+        reversed: bool,
+    ) {
+        let sides = BranchSides {
+            current: self.current_branch_label(),
+            other,
+            label,
+            reversed,
+        };
         self.git_show_log();
-        if self.log_active() {
-            self.start_log_compare(current, branch.to_owned());
+        if !self.log_active() {
+            return;
         }
+        let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
+            return;
+        };
+        // 尚未返回的比较作废：连续换对象或交换两方时以最后一次为准。
+        let Some((id, request)) = self.log_doc_mut().and_then(|doc| {
+            let view = doc.log.as_deref_mut()?;
+            view.compare_request += 1;
+            Some((doc.id, view.compare_request))
+        }) else {
+            return;
+        };
+        let sender = self.git.log.results.0.clone();
+        self.spawn_git(UserEvent::GitLog, move |tool| {
+            let revision = sides.label.clone();
+            let result = tool.map_err(|e| unusable(&e)).and_then(|git| {
+                let cancel = Cancel::default();
+                let head = git.resolve_revision(&root, "HEAD", &cancel)?;
+                let other = git.resolve_revision(&root, &sides.other, &cancel)?;
+                let from = git.merge_base(&root, &other, &head, &cancel)?;
+                let to = if sides.reversed { other } else { head };
+                let files = git.commit_files(&root, Some(&from), &to, &cancel)?;
+                Ok(Compare {
+                    from,
+                    to,
+                    branches: Some(sides),
+                    files: Some(files),
+                    ..Compare::default()
+                })
+            });
+            let _ = sender.send(Loaded::CompareRevision {
+                doc: id,
+                request,
+                revision,
+                result,
+            });
+        });
+    }
+
+    /// 返回日志中正在进行的分支比较的两方。
+    fn compared_branches(&self) -> Option<&BranchSides> {
+        self.log_view()?.compare.as_ref()?.branches.as_ref()
+    }
+
+    /// 交换分支比较的两方：改看另一方自分叉以来的改动。
+    pub(super) fn swap_compared_branches(&mut self) {
+        if let Some(sides) = self.compared_branches().cloned() {
+            self.git_compare_branch(sides.other, sides.label, !sides.reversed);
+        }
+    }
+
+    /// 打开分支选择器，更换分支比较的另一方。
+    pub(super) fn open_compare_target_picker(&mut self) {
+        self.overlays.picker.compare_file = None;
+        self.open_branch_picker(crate::app::GitAnchor::Compare);
+    }
+
+    /// 分支比较的另一方换成选中的 `other`，看哪一方的改动不变。
+    pub(in crate::app) fn change_compare_target(&mut self, other: String, label: String) {
+        let reversed = self.compared_branches().is_some_and(|s| s.reversed);
+        self.git_compare_branch(other, label, reversed);
     }
 }

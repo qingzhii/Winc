@@ -7,9 +7,9 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 
-use super::{Block, Inline, Run, SourceMap, Style, options, parse};
+use super::{Block, Inline, Run, SourceMap, Style, emphasis, parse};
 
 /// 返回光标所在的段落或标题按原文 `text` 生成的块。
 ///
@@ -116,8 +116,8 @@ fn elements(plain: &str) -> Vec<Range<usize>> {
     let mut elements = Vec::new();
     // 行内代码和公式里的 `==` 是文字，不高亮。
     let mut code = Vec::new();
-    let masked = super::delims::mask(plain);
-    for (event, range) in Parser::new_ext(&masked, options()).into_offset_iter() {
+    let input = emphasis::Input::new(plain);
+    for (event, range) in input.events() {
         match &event {
             Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {
                 code.push(range.clone());

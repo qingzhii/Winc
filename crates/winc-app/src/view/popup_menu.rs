@@ -1,9 +1,10 @@
 //! 窗口内绘制的菜单（没有系统菜单时，见 `app/input/context_menu/popup.rs`）：一张和其他浮层
-//! 同样的卡片，各行左边留出打勾的一列，右边是快捷键或子菜单的箭头。各级菜单的位置在这里算好，
-//! 记回菜单里，悬停和点击按它判断。
+//! 同样的卡片，含有选项或开关的菜单在各行左边留出打勾的一列，右边是快捷键或子菜单的箭头。
+//! 各级菜单的位置在这里算好，记回菜单里，悬停和点击按它判断。
 
+use super::popover::{edge_above, edge_below, rule_y, text_box};
 use super::*;
-use crate::app::{CHECK_COLUMN, ICON_COLUMN, MenuIcon, POPUP_PAD, PopupLevel, PopupRow};
+use crate::app::{CHECK_COLUMN, ICON_COLUMN, MenuIcon, POPUP_PAD, PopupLevel, PopupMenu, PopupRow};
 use crate::icons::Direction;
 
 /// 一行的高度（逻辑像素）。
@@ -11,17 +12,22 @@ pub(super) const ROW: f32 = 24.0;
 /// 标题下面还有一行小字时，一行的高度（逻辑像素）。
 const ROW_TALL: f32 = 40.0;
 /// 分隔线那一行的高度（逻辑像素）。
-const SEPARATOR: f32 = 9.0;
+pub(super) const SEPARATOR: f32 = 9.0;
 /// 文字右边到快捷键、箭头的最小间距（逻辑像素）。
 const KEY_GAP: f32 = 28.0;
 /// 右边留白（逻辑像素）。
-const RIGHT_PAD: f32 = 12.0;
+pub(super) const RIGHT_PAD: f32 = 12.0;
+/// 不留打勾一列的菜单中，文字（有图标时为图标列）离左边的距离（逻辑像素，12）：与右边留白
+/// [`RIGHT_PAD`] 相同，文字左右对称。
+const TEXT_INSET: f32 = RIGHT_PAD;
 /// 菜单的最小、最大宽度（逻辑像素）。
 const WIDTH: (f32, f32) = (160.0, 420.0);
 /// 菜单离窗口边缘至少留出的距离（逻辑像素）。
 pub(super) const MARGIN: f32 = 8.0;
 /// 行底色左右缩进的距离（逻辑像素）。
 pub(super) const ROW_INSET: f32 = 4.0;
+/// 分隔线左右缩进的距离（逻辑像素，10）：比行底色再缩进 6，分隔线比悬停的底色短。
+pub(super) const SEPARATOR_INSET: f32 = ROW_INSET + 6.0;
 /// 选中底色上的文字颜色和次要文字颜色。
 pub(super) fn band_ink(p: &Palette) -> (Color, Color) {
     let ink = p.text_on_accent;
@@ -40,23 +46,33 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     };
     let window = app.layout.window;
     for l in 0..popup.levels.len() {
-        let (w, content) = measure(app, frame, &popup.levels[l].rows);
+        let lead = lead(&popup, l);
+        let (w, content) = measure(app, frame, &popup.levels[l].rows, lead.0 + lead.1);
         let w = if l == 0 { w.max(popup.min_width) } else { w };
         // 宽高不超过窗口减去两侧的边距；窗口比两侧边距还小时为 0。
         let w = w.min(window.w - 2.0 * MARGIN).max(0.0);
-        let h = content.min(window.h - 2.0 * MARGIN).max(0.0);
+        let mut h = content.min(window.h - 2.0 * MARGIN).max(0.0);
         let (x, y) = if l == 0 {
             let mut y = popup.at.1;
-            // 打勾的那一行对准弹出的位置。
-            if popup.at_checked
-                && let Some(offset) = checked_offset(&popup.levels[0].rows)
-            {
-                y -= offset;
+            // 附在一行上：放在这一行下方，放不下时放在上方；两边都放不下时放在空间较大的一边，
+            // 高度限在这一边内，其余的滚动。从状态栏弹出的菜单因此不遮挡状态栏。
+            if let Some((top, bottom)) = popup.line {
+                let below = (window.bottom() - MARGIN - edge_below(bottom)).max(0.0);
+                let above = (edge_above(top) - window.y - MARGIN).max(0.0);
+                if content <= below || content > above && below >= above {
+                    h = h.min(below);
+                    y = edge_below(bottom);
+                } else {
+                    h = h.min(above);
+                    y = edge_above(top) - h;
+                }
+            } else if y + h > window.bottom() - MARGIN && y - h >= window.y + MARGIN {
+                y -= h;
             }
-            let x = if popup.right_aligned {
-                popup.at.0 - w
-            } else {
-                popup.at.0
+            let x = match popup.text_x {
+                Some(text_x) => text_x - lead.0 - lead.1,
+                None if popup.right_aligned => popup.at.0 - w,
+                None => popup.at.0,
             };
             (x, y)
         } else {
@@ -93,45 +109,78 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
                 rect
             })
             .collect();
-        draw_level(app, frame, level);
+        draw_level(app, frame, level, lead);
     }
     if let Some(menu) = app.overlays.context_menu.as_mut() {
         menu.popup = Some(popup);
     }
 }
 
-/// 一级菜单需要的宽度和内容高度（逻辑像素）。
-fn measure(app: &App, frame: &mut Frame<'_>, rows: &[PopupRow]) -> (f32, f32) {
+/// 第 `l` 级菜单文字左侧两列的宽度（逻辑像素）：打勾的一列（不留时为 [`TEXT_INSET`]）和图标的
+/// 一列（没有图标时为 0）。
+///
+/// 按筛选前的全部行决定：键入文字筛选时各行不左右移动。
+fn lead(popup: &PopupMenu, l: usize) -> (f32, f32) {
+    let rows = popup.unfiltered(l);
+    (check_column(rows), icon_column(rows))
+}
+
+/// 打勾那一列的宽度：有一行可以打勾时为 [`CHECK_COLUMN`]，否则为 [`TEXT_INSET`]，见
+/// [`can_check`]。
+///
+/// 只看是否可以打勾，不看当前是否打勾：同一个菜单每次打开时文字的位置相同。
+pub(super) fn check_column(rows: &[PopupRow]) -> f32 {
+    if rows.iter().any(can_check) {
+        CHECK_COLUMN
+    } else {
+        TEXT_INSET
+    }
+}
+
+/// 一行是否可以打勾：选项或开关、目录菜单的一项，以及（各级）含有这类行的子菜单；当前打勾的行
+/// 同样算作可以打勾。
+fn can_check(row: &PopupRow) -> bool {
+    match row {
+        PopupRow::Item {
+            checked, checkable, ..
+        } => *checked || *checkable,
+        PopupRow::Submenu { checked, rows, .. } => *checked || rows.iter().any(can_check),
+        PopupRow::Entry { .. } => true,
+        PopupRow::Separator | PopupRow::Query(_) => false,
+    }
+}
+
+/// 一级菜单需要的宽度和内容高度（逻辑像素）；`lead` 为文字左侧两列的宽度。
+fn measure(app: &App, frame: &mut Frame<'_>, rows: &[PopupRow], lead: f32) -> (f32, f32) {
     let size = app.fonts.ui;
     let small = app.fonts.ui_small;
     let mut w: f32 = 0.0;
     let mut h = 2.0 * POPUP_PAD;
-    let lead = CHECK_COLUMN + icon_column(rows);
     for row in rows {
         h += row_height(row);
         let text = match row {
             PopupRow::Separator => continue,
             PopupRow::Item { label, key, .. } => {
-                let title = frame.measure(FontKind::Ui, size, &label.title);
+                let title = frame.measure(Font::ui(size), &label.title);
                 let subtitle = label
                     .subtitle
                     .as_deref()
-                    .map_or(0.0, |s| frame.measure(FontKind::Ui, small, s));
+                    .map_or(0.0, |s| frame.measure(Font::ui(small), s));
                 let key = if key.is_empty() {
                     0.0
                 } else {
-                    KEY_GAP + frame.measure(FontKind::Ui, small, key)
+                    KEY_GAP + frame.measure(Font::ui(small), key)
                 };
                 title.max(subtitle) + key
             }
             PopupRow::Submenu { label, .. } => {
-                frame.measure(FontKind::Ui, size, &label.title) + KEY_GAP
+                frame.measure(Font::ui(size), &label.title) + KEY_GAP
             }
             PopupRow::Entry { name, dir, .. } => {
                 let arrow = if *dir { KEY_GAP } else { 0.0 };
-                frame.measure(FontKind::Ui, size, name) + arrow
+                frame.measure(Font::ui(size), name) + arrow
             }
-            PopupRow::Query(query) => frame.measure(FontKind::Ui, size, query),
+            PopupRow::Query(query) => frame.measure(Font::ui(size), query),
         };
         w = w.max(lead + text + RIGHT_PAD);
     }
@@ -160,42 +209,53 @@ fn row_height(row: &PopupRow) -> f32 {
     }
 }
 
-/// 打勾的那一行的中线离菜单顶边的距离；没有打勾的行时为 `None`。
-fn checked_offset(rows: &[PopupRow]) -> Option<f32> {
-    let mut top = POPUP_PAD;
-    for row in rows {
-        if matches!(
-            row,
-            PopupRow::Item { checked: true, .. } | PopupRow::Entry { checked: true, .. }
-        ) {
-            return Some(top + row_height(row) / 2.0);
+/// 返回第 `i` 行（在 `rect`）的首行或末行文字所在的行和字体：`last` 为真时取末行（带小字的
+/// 一行为小字），否则取标题。
+fn text_line(app: &App, row: Option<(&PopupRow, &Rect)>, last: bool) -> Option<(Rect, Font)> {
+    let (row, rect) = row?;
+    match row {
+        PopupRow::Separator => None,
+        PopupRow::Item { label, .. } if last && label.subtitle.is_some() => {
+            let line = Rect::new(rect.x, rect.y + ROW - 6.0, rect.w, ROW - 4.0);
+            Some((line, Font::ui(app.fonts.ui_small)))
         }
-        top += row_height(row);
+        _ => Some((
+            Rect::new(rect.x, rect.y, rect.w, ROW),
+            Font::ui(app.fonts.ui),
+        )),
     }
-    None
 }
 
-/// 绘制一级菜单：卡片、各行的悬停底色、勾、文字、快捷键和子菜单箭头。
-fn draw_level(app: &App, frame: &mut Frame<'_>, level: &PopupLevel) {
-    let p = app.palette;
+/// 返回第 `i` 行分隔线（在 `rect`）的上沿：位于上一行末行文字与下一行标题的字形框之间的正中；
+/// 前后不是文字时位于该行的正中。
+fn separator_y(app: &App, frame: &Frame<'_>, level: &PopupLevel, i: usize, rect: Rect) -> f32 {
+    let at = |i: usize| level.rows.get(i).zip(level.row_rects.get(i));
+    let before = i.checked_sub(1).and_then(|i| text_line(app, at(i), true));
+    let after = text_line(app, at(i + 1), false);
+    let above = before.map_or(rect.y, |(line, font)| text_box(app, frame, line, font).1);
+    let below = after.map_or(rect.bottom(), |(line, font)| {
+        text_box(app, frame, line, font).0
+    });
+    rule_y(above, below, frame.scale())
+}
+
+/// 绘制一级菜单：卡片、各行的悬停底色、勾、文字、快捷键和子菜单箭头；`(check, icons)` 为文字
+/// 左侧打勾一列和图标一列的宽度。
+fn draw_level(app: &App, frame: &mut Frame<'_>, level: &PopupLevel, (check, icons): (f32, f32)) {
+    let p = &*app.palette;
     let card = level.rect;
     draw_card(frame, p, card, RADIUS_POPUP, p.popup_bg);
     let clip = card.inset(0.0, POPUP_PAD);
-    let icons = icon_column(&level.rows);
     for (i, (row, rect)) in level.rows.iter().zip(&level.row_rects).enumerate() {
         if rect.bottom() < clip.y || rect.y > clip.bottom() {
             continue;
         }
         let (title, subtitle, icon, checked, enabled, key, submenu) = match row {
             PopupRow::Separator => {
-                let y = (rect.y + rect.h / 2.0).round();
-                let line = Rect::new(
-                    rect.x + ROW_INSET + 6.0,
-                    y,
-                    rect.w - 2.0 * ROW_INSET - 12.0,
-                    1.0,
-                );
-                frame.rect_clipped(line, p.separator, 0.0, clip);
+                let y = separator_y(app, frame, level, i, *rect);
+                let width = rect.w - 2.0 * SEPARATOR_INSET;
+                let line = Rect::new(rect.x + SEPARATOR_INSET, y, width, 1.0);
+                frame.rect_clipped(line, 0.0, p.separator, clip);
                 continue;
             }
             PopupRow::Item {
@@ -231,27 +291,28 @@ fn draw_level(app: &App, frame: &mut Frame<'_>, level: &PopupLevel) {
                 };
                 (name.as_str(), None, Some(icon), *checked, true, "", *dir)
             }
-            // 键入的文字：搜索图标放在打勾的一列，文字与各行的名称对齐，下面一条分隔线。
+            // 键入的文字：搜索图标放在打勾的一列，不留这一列时放在右端；文字与各行的名称对齐，
+            // 下面一条分隔线。
             PopupRow::Query(query) => {
                 let title_row = Rect::new(rect.x, rect.y, rect.w, ROW);
                 let cy = icon_center_y(app, title_row, app.fonts.ui);
-                icons::search(frame, (rect.x + 13.0, cy), 0.75, p.text_muted, clip);
-                let text_x = rect.x + CHECK_COLUMN + icons;
+                let icon_x = match check == CHECK_COLUMN {
+                    true => rect.x + 13.0,
+                    false => rect.right() - RIGHT_PAD - 4.0,
+                };
+                icons::search(frame, (icon_x, cy), 0.75, p.text_muted, clip);
+                let text_x = rect.x + check + icons;
                 ui_text(frame, app, text_x, title_row, query, p.text, clip);
-                let line = Rect::new(
-                    rect.x + ROW_INSET + 6.0,
-                    rect.bottom() - 1.0,
-                    rect.w - 2.0 * ROW_INSET - 12.0,
-                    1.0,
-                );
-                frame.rect_clipped(line, p.separator, 0.0, clip);
+                let width = rect.w - 2.0 * SEPARATOR_INSET;
+                let line = Rect::new(rect.x + SEPARATOR_INSET, rect.bottom() - 1.0, width, 1.0);
+                frame.rect_clipped(line, 0.0, p.separator, clip);
                 continue;
             }
         };
         let hovered = level.hover == Some(i);
         if hovered {
             let band = rect.inset(ROW_INSET, 1.0);
-            frame.rect_clipped(band, p.accent_fill, RADIUS_ROW, clip);
+            frame.rect_clipped(band, RADIUS_ROW, p.accent_fill, clip);
         }
         let (ink, dim) = if hovered {
             band_ink(p)
@@ -268,17 +329,14 @@ fn draw_level(app: &App, frame: &mut Frame<'_>, level: &PopupLevel) {
         if let Some(icon) = icon {
             let (w, h) = icon.size();
             let cy = icon_center_y(app, title_row, app.fonts.ui);
-            let at = (
-                rect.x + CHECK_COLUMN + (ICON_COLUMN - 6.0 - w) / 2.0,
-                cy - h / 2.0,
-            );
+            let at = (rect.x + check + (ICON_COLUMN - 6.0 - w) / 2.0, cy - h / 2.0);
             app.draw_menu_icon(frame, icon, at, clip);
         }
-        let text_x = rect.x + CHECK_COLUMN + icons;
+        let text_x = rect.x + check + icons;
         let right = rect.right() - RIGHT_PAD;
         let mut room = right - text_x;
         if !key.is_empty() {
-            let w = frame.measure(FontKind::Ui, app.fonts.ui_small, key);
+            let w = frame.measure(Font::ui(app.fonts.ui_small), key);
             ui_text_small(frame, app, right - w, title_row, key, dim, clip);
             room -= w + KEY_GAP / 2.0;
         }

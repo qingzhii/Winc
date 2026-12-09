@@ -74,7 +74,7 @@ fn the_diff_header_opens_the_file_where_the_diff_is_looking() {
     std::fs::remove_file(&file).unwrap();
     app.press_diff(DiffTarget::OpenFile);
     assert_eq!(app.editor.active().unwrap().id, diff);
-    let message = app.status.message.as_deref().or(app.notice.text.as_deref());
+    let message = app.status.message.as_deref().or(app.notices.text());
     assert_eq!(message, Some(winc_i18n::t!("git-commit-open-deleted")));
 
     // 没有对应文件的差异（两段文字的比较）没有这个按钮。
@@ -83,27 +83,5 @@ fn the_diff_header_opens_the_file_where_the_diff_is_looking() {
     let view = DiffView::new(side("a", "one\n"), side("b", "two\n"));
     app.editor.show_diff("texts", view);
     assert!(!has_open_button(&mut app));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 从日志打开的历史版本差异：打开工作区中的同一个文件。
-#[test]
-fn a_history_diff_opens_the_file_in_the_workspace() {
-    use crate::app::git::log::LogTarget;
-    let Some((mut app, root)) = git_app("git-diff-open-history", false) else {
-        return;
-    };
-    let file = long_change(&root);
-    git_in(&root, &["commit", "-q", "-am", "sixty"]);
-    app.git_refresh();
-    show_all_log(&mut app);
-    app.press_log(LogTarget::File(0));
-    app.poll_log();
-    assert!(app.editor.active().unwrap().diff.is_some());
-    assert!(has_open_button(&mut app));
-    app.press_diff(DiffTarget::OpenFile);
-    let (path, _, shown) = opened(&app, 60);
-    assert_eq!(path.as_deref(), Some(file.as_path()));
-    assert!(shown);
     let _ = std::fs::remove_dir_all(&root);
 }

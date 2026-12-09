@@ -36,33 +36,70 @@ fn head_cells(line: ropey::RopeSlice<'_>, tab_width: usize) -> usize {
 }
 
 impl App {
-    /// 返回行号栏的宽度（逻辑像素）：随行数的位数变化，至少按 2 位计算。
+    /// 返回行号栏的宽度（逻辑像素）。显示行号时随行数的位数变化，至少按 2 位计算。
     ///
-    /// 不显示行号时只保留两侧供折叠箭头、书签和改动标记使用的空白。
+    /// 隐藏行号时只保留改动标记栏。开启逐行追溯时，两种布局都计入追溯栏的宽度。
     pub(in crate::app) fn gutter_width(&self) -> f32 {
+        if !self.line_numbers_shown() {
+            return GUTTER_MARK_STRIP + self.blame_width();
+        }
         let digits = self.line_count().max(1).ilog10() as usize + 1;
-        let numbers = if self.config.line_numbers == Some(false) {
-            0.0
-        } else {
-            digits.max(2) as f32 * self.metrics.cell
-        };
+        let numbers = digits.max(2) as f32 * self.metrics.cell;
         numbers + 2.0 * GUTTER_PADDING + self.blame_width()
+    }
+
+    /// 是否在编辑区左侧显示行号。隐藏时行号栏只保留改动标记栏，不画折叠箭头和书签。
+    pub(crate) fn line_numbers_shown(&self) -> bool {
+        self.config.line_numbers != Some(false)
+    }
+
+    /// 代码注释是否以斜体显示（`editor.italicComments`），默认为是。
+    pub(crate) fn italic_comments(&self) -> bool {
+        self.config.editor_italic_comments != Some(false)
+    }
+
+    /// 返回竖向括号对引导线的显示方式。
+    pub(crate) fn bracket_pair_guides(&self) -> winc_config::BracketGuides {
+        self.config.bracket_pair_guides.unwrap_or_default()
+    }
+
+    /// 返回横向括号对引导线的显示方式。
+    pub(crate) fn bracket_pair_guides_horizontal(&self) -> winc_config::BracketGuides {
+        self.config
+            .bracket_pair_guides_horizontal
+            .unwrap_or(winc_config::BracketGuides::Active)
+    }
+
+    /// 是否用激活色高亮光标所在的括号对。
+    pub(crate) fn highlight_active_bracket_pair(&self) -> bool {
+        self.config.highlight_active_bracket_pair != Some(false)
+    }
+
+    /// 返回文本区左侧的留白（逻辑像素），随是否显示行号变化，绘制和坐标换算共用。
+    pub(crate) fn text_pad(&self) -> f32 {
+        if !self.line_numbers_shown() {
+            NARROW_TEXT_PAD
+        } else {
+            TEXT_PAD
+        }
     }
 
     /// 返回自动换行时一个显示行可容纳的单元格数，至少 10 格。
     ///
-    /// 可用宽度为文本区宽度减去左侧留白 `TEXT_PAD` 和右侧滚动条 `SCROLLBAR_HIT`。
+    /// 可用宽度为文本区宽度减去左侧留白和右侧滚动条宽度。
     /// 下限取自调参：窗口极窄时每个显示行仍能显示若干字符。
     fn wrap_cells(&self) -> usize {
-        let room = self.layout.text.w - TEXT_PAD - SCROLLBAR_HIT;
+        let room = self.layout.text.w - self.text_pad() - SCROLLBAR_HIT;
         ((room / self.metrics.cell).floor() as usize).max(10)
     }
 
     /// 文本区宽度是否正在逐帧变化：侧栏或终端面板的动画进行中，或正在拖动两者的分隔条。
     pub(in crate::app) fn text_width_changing(&self) -> bool {
         self.panels.sidebar.motion.is_some()
-            || self.terminal.motion.is_some()
-            || self.terminal.grow.is_some()
+            || self.terminal.primary.motion.is_some()
+            || self.terminal.primary.grow.is_some()
+            || self.terminal.other.motion.is_some()
+            || self.terminal.other.grow.is_some()
             || matches!(
                 self.pointer.drag,
                 Drag::Splitter { .. }
@@ -182,6 +219,10 @@ impl App {
         self.scroll.glide = None;
         self.relayout();
         let message = match (self.config.word_wrap == Some(true), self.editor.active()) {
+            (true, _) if self.combined_active() && self.combined_wrap_refused() => {
+                t!("editor-word-wrap-on-large")
+            }
+            (true, _) if self.combined_active() => t!("editor-word-wrap-on"),
             (true, Some(doc)) if doc.diff.as_deref().is_some_and(|v| !v.is_wrapping()) => {
                 t!("editor-word-wrap-on-large")
             }
@@ -197,8 +238,9 @@ impl App {
     /// 返回缩略图最上方显示的行和滑块的位置。
     fn minimap_place(&self) -> (usize, Rect) {
         let area = self.layout.minimap;
+        let row_height = self.layout.minimap_row_height;
         let scroll = self.editor.active().map_or(0.0, |doc| doc.scroll_line);
-        let shown = (area.h / MINIMAP_ROW).ceil() as usize;
+        let shown = self.layout.minimap_visible_rows();
         let first = crate::layout::minimap_first_row(
             self.row_count(),
             shown,
@@ -207,9 +249,9 @@ impl App {
         );
         let slider = Rect::new(
             area.x,
-            area.y + (scroll - first as f64) as f32 * MINIMAP_ROW,
+            area.y + (scroll - first as f64) as f32 * row_height,
             area.w,
-            self.visible_lines() as f32 * MINIMAP_ROW,
+            self.visible_lines() as f32 * row_height,
         );
         (first, slider)
     }
@@ -224,17 +266,21 @@ impl App {
 
     /// 在缩略图上按下，开始拖动滑块。
     ///
-    /// 点在滑块外时视为按在滑块中心：滑块移到指针下方，之后按指针的位移继续拖动。
+    /// 点在滑块外时把缩略图上点到的显示行居中，再从新的滚动位置开始拖动；点在文档末尾之后的
+    /// 空白处时不滚动，也不开始拖动。
     pub(in crate::app) fn press_minimap(&mut self, y: f32) {
-        let (_, slider) = self.minimap_place();
+        let (first, slider) = self.minimap_place();
+        if y < slider.y || y >= slider.bottom() {
+            let offset = ((y - self.layout.minimap.y) / self.layout.minimap_row_height) as usize;
+            let row = first + offset;
+            if row >= self.row_count() {
+                return;
+            }
+            self.set_minimap_scroll(row as f64 + 0.5 - self.visible_lines() as f64 / 2.0);
+        }
+        self.scroll.glide = None;
         let scroll = self.editor.active().map_or(0.0, |doc| doc.scroll_line);
-        let from = if y < slider.y || y >= slider.bottom() {
-            slider.y + slider.h / 2.0
-        } else {
-            y
-        };
-        self.pointer.drag = Drag::Minimap { from, scroll };
-        self.drag_minimap(y, from, scroll);
+        self.pointer.drag = Drag::Minimap { from: y, scroll };
     }
 
     /// 处理缩略图滑块的拖动：滚动位置从按下时的 `scroll` 起，按指针相对按下点 `from` 的位移变化，
@@ -243,10 +289,11 @@ impl App {
     /// 滑块的可移动距离等于滚动到底时滑块的位置，因此滑块与指针同步移动。
     pub(in crate::app) fn drag_minimap(&mut self, y: f32, from: f32, scroll: f64) {
         let total = self.row_count();
-        let shown = (self.layout.minimap.h / MINIMAP_ROW).ceil() as usize;
+        let row_height = self.layout.minimap_row_height;
+        let shown = self.layout.minimap_visible_rows();
         let max = self.max_scroll_line();
         let first = crate::layout::minimap_first_row(total, shown, max, max);
-        let room = (max - first as f64) as f32 * MINIMAP_ROW;
+        let room = (max - first as f64) as f32 * row_height;
         if room > 0.0 {
             self.set_minimap_scroll(scroll + f64::from((y - from) / room) * max);
         }
@@ -283,7 +330,7 @@ impl App {
     }
 
     /// 返回翻页时移动的行数：可见行数减 1，至少为 1。
-    fn page_lines(&self) -> usize {
+    pub(in crate::app) fn page_lines(&self) -> usize {
         self.visible_lines().saturating_sub(1).max(1)
     }
 
@@ -338,7 +385,7 @@ impl App {
         if row >= doc.row_count() {
             return Some(doc.text().end_pos());
         }
-        let cell = ((x - (t.x + TEXT_PAD - doc.scroll_x)) / self.metrics.cell)
+        let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
             .round()
             .max(0.0) as usize;
         if doc.is_wrapping() {
@@ -368,6 +415,7 @@ impl App {
     /// 范围只按可见行中最长的一行计算。
     pub(crate) fn text_max_scroll_x(&mut self) -> f32 {
         let width = self.layout.text.w;
+        let pad = self.text_pad();
         let visible = self.visible_lines() + 1;
         let cell = self.metrics.cell;
         let tab_width = self.editor.active_tab_width();
@@ -381,7 +429,7 @@ impl App {
         let segments =
             doc.folds()
                 .segments(doc.scroll_line as usize, visible, doc.text().line_count());
-        // 绘制滚动条与限制滚动位置每帧都会调用；可见行和宽度不变时复用上次的结果。
+        // 绘制滚动条与限制滚动位置每帧都会调用，可见行、宽度和留白不变时可复用结果。
         // 每条超长行需测量前 `MAX_LINE_CHARS` 个字符，逐帧重算开销过大。
         let key = MaxScrollKey {
             doc: doc.id,
@@ -389,8 +437,10 @@ impl App {
             segments: segments.clone(),
             tab_width,
             width: width.to_bits(),
+            pad: pad.to_bits(),
             cell: cell.to_bits(),
             epoch: doc.long_lines_epoch(),
+            inlays: doc.inlay_epoch(),
         };
         if let Some((cached, max_x)) = &self.caches.max_scroll_x
             && *cached == key
@@ -407,11 +457,11 @@ impl App {
 
         // 行宽按行缓存：滚动时每帧通常只有少数行新进入可见范围。
         let widths = &mut self.caches.line_widths;
-        let widths_key = (doc.id, doc.revision, tab_width);
+        let widths_key = (doc.id, doc.revision, tab_width, doc.inlay_epoch());
         if widths.0 != widths_key {
             // 编辑不影响改动之上的行，这些行宽仍然有效：在超长行中输入时无需每次按键重新测量整屏。
-            let (id, revision, tab) = widths.0;
-            let kept = match (id, tab) == (doc.id, tab_width) {
+            let (id, revision, tab, inlays) = widths.0;
+            let kept = match (id, tab, inlays) == (doc.id, tab_width, doc.inlay_epoch()) {
                 true => doc.unchanged_lines_since(revision),
                 false => 0,
             };
@@ -431,7 +481,7 @@ impl App {
                 let estimate = text.chars().count() as f32 * size;
                 let measured = renderer
                     .as_ref()
-                    .map(|r| r.measure(FontKind::Ui, size, &text));
+                    .map(|r| r.font_system().measure(Font::ui(size), &text));
                 ((measured.unwrap_or(estimate) + 24.0) / cell).ceil() as usize
             })
         };
@@ -446,7 +496,8 @@ impl App {
                             let slice = content.slice();
                             let cut = slice.len_chars() > MAX_LINE_CHARS;
                             let note = if cut { note_cells() } else { 0 };
-                            (head_cells(slice, tab_width) + note, true)
+                            let inlays = doc.inlay_gaps(line).before(usize::MAX);
+                            (head_cells(slice, tab_width) + inlays + note, true)
                         }
                     };
                     // 展开的行在列索引延伸到行尾之前只有估计的宽度，不缓存。
@@ -458,7 +509,7 @@ impl App {
             };
             widest = widest.max(shift + cells);
         }
-        let max_x = (widest as f32 * cell - width + TEXT_PAD + cell * 8.0).max(0.0);
+        let max_x = (widest as f32 * cell - width + pad + cell * 8.0).max(0.0);
         self.caches.max_scroll_x = Some((key, max_x));
         max_x
     }
@@ -533,6 +584,10 @@ impl App {
                 self.set_clipboard(text, false);
                 self.flash(t!("editor-selection-copied"));
             }
+            return;
+        }
+        if self.lsp_renaming() && self.editor.active().map(|d| d.id) == self.lsp_rename_doc() {
+            self.copy_lsp_rename(cut);
             return;
         }
         let Some(doc) = self.editor.active() else {
@@ -675,7 +730,7 @@ impl App {
             self.use_language(language);
         }
         if let Some(text) = self.markdown_paste(&content).filter(|_| rewrite) {
-            self.run(Command::Insert(text));
+            self.paste_in_live_gaps(text, |app, text| app.run(Command::Insert(text)));
             return;
         }
         let empty_selection = self
@@ -683,17 +738,37 @@ impl App {
             .active()
             .is_some_and(|d| d.selections().0.iter().all(|s| s.is_empty()));
         let whole_line = empty_selection && self.clipboard.holds_line(&content);
-        self.run(if whole_line {
-            Command::InsertLinesAbove(content)
+        if whole_line {
+            self.run(Command::InsertLinesAbove(content));
         } else {
-            Command::Paste(content)
-        });
+            self.paste_in_live_gaps(content, |app, text| app.run(Command::Paste(text)));
+        }
+    }
+
+    /// 可编辑预览中光标停在块间空行上粘贴非空白文字时，先补齐与相邻块的分隔空行再执行 `paste`，
+    /// 避免粘贴内容与下一块粘连；补行与粘贴合并为同一个撤销单元。
+    fn paste_in_live_gaps(&mut self, text: String, paste: impl FnOnce(&mut Self, String)) {
+        if !text.trim().is_empty()
+            && let Some(mut gaps) = self.live_blank_gaps()
+        {
+            gaps.leading &= !text.starts_with(['\n', '\r']);
+            gaps.trailing &= !text.ends_with(['\n', '\r']);
+            if gaps.leading || gaps.trailing {
+                self.with_live_gaps(gaps, |app| paste(app, text));
+                return;
+            }
+        }
+        paste(self, text);
     }
 
     /// 对当前文档执行编辑命令 `command`，并更新布局、滚动位置和光标闪烁状态。
     ///
     /// 文档不可编辑时在状态栏提示原因，不执行命令。
     pub(in crate::app) fn run(&mut self, command: Command) {
+        // 就地重命名期间编辑限制在名称之内并同步到各处出现；其他命令先确认重命名。
+        if self.lsp_renaming() && self.lsp_rename_command(&command) {
+            return;
+        }
         let page = self.page_lines();
         let tab_width = self.editor.active_tab_width();
         let lines_before = self.line_count();
@@ -720,11 +795,29 @@ impl App {
         // Vim 的插入模式记录执行的输入，供次数与点重复重放。
         let input = self.vim_input(&command);
         let history = matches!(command, Command::Undo | Command::Redo);
+        // 可编辑的预览中删空独立的一段后收回其后的分隔空行（见 `App::live_collapsible_line`）：
+        // 删除从按键、快捷键命令和 Vim 都会走到这里，不在预览中时立即返回。
+        let collapse = matches!(
+            command,
+            Command::Backspace { .. }
+                | Command::Delete { .. }
+                | Command::DeleteToLineStart
+                | Command::DeleteToLineEnd
+        )
+        .then(|| self.live_collapsible_line())
+        .flatten();
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
         let revision = doc.revision;
-        doc.execute(command, page, tab_width);
+        doc.execute_with_auto_pairs(command, page, tab_width, self.config.auto_pairs);
+        // 编辑使进行中的文本拖动失效：马上结束，指针形状随之恢复（见 `end_stale_text_drag`）。
+        if doc.revision != revision {
+            self.end_stale_text_drag();
+            if let Some(line) = collapse {
+                self.live_collapse_emptied_gap(line);
+            }
+        }
         if let Some(input) = input {
             self.vim_typed(input);
         }
@@ -774,6 +867,15 @@ impl App {
         self.reset_blink();
         self.request_redraw();
     }
+
+    /// 选中跳转到的目标 `from..to`（搜索结果的匹配、定义处的名字）。
+    ///
+    /// Vim 模式中（插入模式除外）只把光标放在起点：选区会使 Vim 层进入可视模式，跳转之后应当
+    /// 停在原来的模式，与 Vim 中跳到匹配处相同。
+    pub(in crate::app) fn select_target(&mut self, from: usize, to: usize) {
+        let to = if self.vim_outside_insert() { from } else { to };
+        self.select(from, to);
+    }
 }
 
 /// 返回在文档 `doc` 中按 `layout` 转换 JSON 失败的提示，`problem` 是原因。
@@ -815,11 +917,14 @@ pub(crate) struct MaxScrollKey {
     /// 可见的各段行（行号，左闭右开）。
     segments: Vec<std::ops::Range<usize>>,
     tab_width: usize,
-    /// 文字区宽度和单元格宽度（逻辑像素）的位表示。
+    /// 文字区宽度、左侧留白和单元格宽度（逻辑像素）的位表示。
     width: u32,
+    pad: u32,
     cell: u32,
     /// 超长行列索引的计数：展开的行的宽度随之变化，见 `Document::long_lines_epoch`。
     epoch: u64,
+    /// 内联提示的变化计数：提示改变行宽，见 `Document::inlay_epoch`。
+    inlays: u64,
 }
 
 /// [`App::text_max_scroll_x`] 缓存行宽的最大行数（行）；超出时清空。
@@ -827,5 +932,6 @@ pub(crate) struct MaxScrollKey {
 /// 只需覆盖近期滚动经过的行，取值远大于一屏的行数。
 const LINE_WIDTHS_MAX: usize = 8192;
 
-/// 各行的显示宽度（显示列），以行号为键；第一项为（文档，版本号，Tab 宽度），变化时清空。
-pub(crate) type LineWidths = ((DocumentId, u64, usize), HashMap<usize, usize>);
+/// 各行的显示宽度（显示列），以行号为键；第一项为（文档，版本号，Tab 宽度，内联提示的变化计数），
+/// 变化时清空。
+pub(crate) type LineWidths = ((DocumentId, u64, usize, u64), HashMap<usize, usize>);

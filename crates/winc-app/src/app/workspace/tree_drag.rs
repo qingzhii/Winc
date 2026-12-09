@@ -192,14 +192,15 @@ impl App {
         }
 
         if self
-            .layout
-            .terminal
-            .contains(self.pointer.mouse.0, self.pointer.mouse.1)
+            .terminal_dock_at(self.pointer.mouse.0, self.pointer.mouse.1)
+            .is_some()
         {
             // 拖进终端：插入路径，不移动文件。
-            if self.terminal_takes_drop(self.pointer.mouse.0, self.pointer.mouse.1) {
+            if let Some(group) =
+                self.terminal_drop_group(self.pointer.mouse.0, self.pointer.mouse.1)
+            {
                 for path in &drag.paths {
-                    self.drop_path_on_terminal(path);
+                    self.drop_path_on_terminal(group, path);
                 }
             }
         } else if self.pointer.modifiers.alt_key() {
@@ -227,6 +228,17 @@ impl App {
         true
     }
 
+    /// 窗口失去焦点时调用：正拖着文件树里的项切到其他程序（`Alt+Tab`、`⌘Tab`）时交给系统的
+    /// 拖放（见 [`Self::drag_out`]），在那个程序里仍能放下。交不出时（远程的项，或系统不在按着
+    /// 鼠标的时刻开始拖放）留给 `App::drop_drags` 取消。
+    pub(in crate::app) fn hand_tree_drag_out(&mut self) {
+        let Some(drag) = self.panels.tree.drag.as_ref().filter(|drag| drag.active) else {
+            return;
+        };
+        let paths = drag.paths.clone();
+        self.drag_out(&paths);
+    }
+
     /// 测试中代替系统的拖放，记录拖出的各项。
     #[cfg(test)]
     fn start_drag_out(&mut self, paths: &[PathBuf]) -> bool {
@@ -246,7 +258,7 @@ impl App {
         self.window.handle.as_ref().is_some_and(|w| start(w, paths))
     }
 
-    /// 取消拖动（按下 Esc 或窗口失去焦点），不移动任何文件。
+    /// 取消拖动（按下 Esc，或窗口失去焦点而没能交给系统的拖放），不移动任何文件。
     pub(in crate::app) fn cancel_tree_drag(&mut self) {
         let Some(drag) = self.panels.tree.drag.take() else {
             return;
@@ -298,6 +310,7 @@ impl App {
                 self.set_dir_expanded(index, None);
             }
         } else {
+            self.editor.choose_spelling(path);
             if keep || !self.preview_on_click() {
                 self.open_path(path);
             } else {

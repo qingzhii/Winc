@@ -47,13 +47,8 @@ impl App {
 
     /// 显示待显示的更新提示：右上角提示「已更新到某版本」，提示上的按钮打开更新日志。
     ///
-    /// 右上角正显示着别的提示（例如启动时正在连接远端主机）时先不显示，等它收起之后再显示，
-    /// 两条提示都不会被对方顶掉。每帧绘制之前调用。
+    /// 每帧绘制之前调用；与其他提示（例如启动时正在连接远端主机）同时显示。
     pub(in crate::app) fn show_update_notice(&mut self) {
-        let free = self.notice.text.is_none() && self.notice.leaving.is_none();
-        if !free {
-            return;
-        }
         let Some(previous) = self.release_notes.notice.take() else {
             return;
         };
@@ -125,10 +120,10 @@ impl App {
     pub(in crate::app) fn open_release_notes_page(&mut self) {
         let page = release_notes::page(winc_i18n::locale());
         if let Err(e) = crate::system::open_url(page) {
-            self.flash(t!(
-                "preview-markdown-link-open-failed",
-                error = e.to_string()
-            ));
+            self.notify(
+                NoticeKind::Error,
+                t!("preview-markdown-link-open-failed", error = e.to_string()),
+            );
         }
     }
 }

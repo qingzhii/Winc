@@ -13,10 +13,12 @@ cmd-settings = 设置
 cmd-export-settings = 导出设置…
 cmd-import-settings = 导入设置…
 cmd-release-notes = 更新日志
+cmd-recent-notices = 最近的提示
 cmd-keyboard-shortcuts = 快捷键
 cmd-record-keys = 录制按键
 cmd-new-file = 新建文件
 cmd-new-window = 新建窗口
+cmd-reload-from-disk = 从磁盘重新加载
 cmd-open-file = 打开…
 cmd-open-folder = 打开目录…
 cmd-add-folder = 添加目录到项目…
@@ -25,9 +27,12 @@ cmd-open-project = 打开项目…
 cmd-remote-connect = 远程：连接到 SSH 主机…
 cmd-remote-disconnect = 远程：断开连接
 cmd-open-recent = 打开最近的项目…
+cmd-open-recent-file = 打开最近的文件…
 cmd-open-wsl-folder = 打开 WSL 目录
 cmd-save = 保存
+cmd-save-without-formatting = 保存但不格式化
 cmd-save-as = 另存为…
+cmd-save-all = 全部保存
 cmd-close-tab = 关闭标签页
 cmd-close-other-tabs = 关闭其他标签页
 cmd-close-all-tabs = 关闭所有标签页
@@ -36,11 +41,14 @@ cmd-split-right = 向右拆分
 cmd-split-down = 向下拆分
 cmd-move-to-split-right = 移到右侧新窗格
 cmd-move-to-split-down = 移到下方新窗格
+cmd-move-to-new-window = 移到新窗口
 cmd-unsplit = 合并全部窗格
 cmd-next-pane = 下一个窗格
 cmd-previous-pane = 上一个窗格
+cmd-toggle-expanded-pane = 切换展开当前窗格
 cmd-split-terminal = 拆分终端
 cmd-move-terminal-to-group = 终端：移到新分栏
+cmd-move-terminal-to-other-dock = 终端：移到另一侧面板
 cmd-move-terminal-to-editor = 终端：移到编辑区
 cmd-new-editor-terminal = 终端：在编辑区新建
 cmd-move-terminal-to-panel = 终端：移到面板
@@ -63,6 +71,7 @@ cmd-close-folder = 关闭目录
 cmd-close-window = 关闭窗口
 cmd-copy-path = 复制路径
 cmd-copy-relative-path = 复制相对路径
+cmd-copy-file-name = 复制文件名
 cmd-copy-reference = 复制代码引用
 cmd-copy-absolute-reference = 复制代码引用（绝对路径）
 cmd-copy-active-path = 复制当前文件的路径
@@ -71,6 +80,7 @@ cmd-reveal-active-file-in-finder = 在访达中显示当前文件
 cmd-reveal-active-file-in-folder = 在目录中显示当前文件
 cmd-reveal-active-file-in-tree = 在文件树中定位当前文件
 cmd-open-in-terminal = 在外部终端中打开
+cmd-restart = 重新启动
 cmd-quit = 退出
 cmd-undo = 撤销
 cmd-redo = 重做
@@ -94,12 +104,14 @@ cmd-markdown-paragraph = Markdown：正文
 cmd-markdown-quote = Markdown：切换引用
 cmd-markdown-ordered-list = Markdown：切换有序列表
 cmd-markdown-bullet-list = Markdown：切换无序列表
+cmd-markdown-toggle-task = Markdown：切换任务勾选框
 cmd-markdown-code-block = Markdown：代码块
 cmd-markdown-math-block = Markdown：公式块
 cmd-markdown-table = Markdown：插入表格
 cmd-markdown-link = Markdown：插入链接
 cmd-markdown-image = Markdown：插入图片
 cmd-markdown-focus-mode = Markdown：切换专注模式
+cmd-latex-focus-mode = LaTeX：切换专注模式
 cmd-markdown-typewriter-mode = Markdown：切换打字机模式
 cmd-markdown-paste-plain = Markdown：粘贴为纯文本
 cmd-delete-line = 删除行
@@ -118,6 +130,8 @@ cmd-delete-all-right = 删除到行尾
 cmd-cut-to-line-end = 剪切到行尾
 cmd-transpose-letters = 交换前后的字符
 cmd-insert-line-break = 插入换行，光标不动
+cmd-insert-line-below = 在下方插入行
+cmd-insert-line-above = 在上方插入行
 cmd-scroll-to-center = 光标所在行滚到中间
 cmd-indent-lines = 增加缩进
 cmd-outdent-lines = 减少缩进
@@ -218,6 +232,10 @@ cmd-reset-font-size = 还原字号
 cmd-zoom-in = 放大界面
 cmd-zoom-out = 缩小界面
 cmd-reset-zoom = 还原界面缩放
+cmd-toggle-full-screen = 切换全屏
+cmd-toggle-always-on-top = 切换窗口置顶
+window-always-on-top-on = 窗口已置顶
+window-always-on-top-off = 已取消窗口置顶
 cmd-theme-auto = 主题：跟随系统
 cmd-theme-light = 主题：浅色
 cmd-theme-dark = 主题：深色
@@ -228,8 +246,19 @@ cmd-toggle-minimap = 切换缩略图
 cmd-toggle-line-numbers = 显示或隐藏行号
 cmd-toggle-status-bar = 显示或隐藏状态栏
 cmd-toggle-whitespace = 切换显示空白符
+cmd-lsp-start = 启动语言服务器
+cmd-lsp-stop = 停止语言服务器
+cmd-lsp-restart = 重新启动语言服务器
+cmd-lsp-next-problem = 下一处问题
+cmd-lsp-previous-problem = 上一处问题
+cmd-lsp-hover = 显示语言服务器说明
+cmd-lsp-complete = 触发语言服务器补全
+cmd-lsp-code-actions = 显示代码操作
+cmd-lsp-rename = 重命名符号
 cmd-next-difference = 下一处更改
 cmd-previous-difference = 上一处更改
+cmd-diff-copy-to-left = 复制到左侧
+cmd-diff-copy-to-right = 复制到右侧
 cmd-next-diff-file = 下一个文件
 cmd-previous-diff-file = 上一个文件
 cmd-toggle-diff-layout = 切换差异单栏视图
@@ -268,14 +297,18 @@ cmd-git-stage-all = Git：暂存全部更改
 cmd-git-unstage-all = Git：取消暂存全部更改
 cmd-git-stage-file = Git：暂存当前文件
 cmd-git-file-history = Git：显示当前文件的历史
+cmd-git-compare-with-branch = Git：与分支比较…
 cmd-git-selection-history = Git：显示所选代码的历史
 cmd-git-blame = Git：逐行追溯
 cmd-show-commit = Git：提交…
 cmd-git-revert-change = Git：回滚光标处的更改
 cmd-toggle-terminal = 聚焦或隐藏终端
 cmd-toggle-terminal-panel = 终端：显示或隐藏面板
+cmd-toggle-other-terminal-panel = 终端：展开或收起另一侧面板
 cmd-enable-terminal = 终端：启用内置终端
 cmd-run-configuration = 运行当前配置
+cmd-run-current-file = 运行当前文件
+cmd-select-python-interpreter = 选择 Python 解释器
 cmd-stop-configuration = 停止当前配置
 cmd-edit-run-configurations = 编辑运行配置
 cmd-send-http-request = 发送请求
@@ -319,11 +352,16 @@ cmd-send-to-terminal = 终端：运行选中的代码
 cmd-toggle-read-only-all = 切换全部只读
 cmd-toggle-read-only = 切换只读
 cmd-toggle-preview = 切换预览
+cmd-show-preview-source = 仅显示源代码
+cmd-show-preview-split = 分栏显示源代码与预览
+cmd-show-preview-only = 仅显示预览
 
 ## 执行命令时的提示
 
 cmd-no-selected-file = 未选中文件
 cmd-no-file-for-tab = 当前标签页未关联文件
+cmd-no-local-file-to-reveal = 没有可在文件管理器中显示的本地文件
+cmd-reveal-select-one-file = 请选择一个要在文件管理器中显示的条目
 cmd-no-selection = 未选中任何内容
 cmd-chord-unassigned = { $keys } 未分配任何命令
 cmd-chord-pending = 已按下 { $key }，请按第二个键…
@@ -336,13 +374,18 @@ cmd-cli-usage =
 
       winc                  恢复上次打开的目录
       winc .                打开当前目录
-      winc 文件:行[:列]     打开文件并转到指定行
+      winc 文件:行[:列]     打开文件并转到指定行，也可写范围（文件:10-20）
       winc 新文件           打开尚不存在的文件，保存时创建
       winc ssh://主机/目录 [ssh://主机/文件:行[:列]]
                             打开远端主机上的目录和其中的文件（需要启用远程模块）
       winc -                读取标准输入（例如 cargo build 2>&1 | winc -）
+      -g, --goto 文件:行[:列]
+                            与直接写「文件:行[:列]」相同，供以此写法调用编辑器的工具使用
       -d, --diff 文件1 文件2
                             并排比较两个文件，可多次给出（例如 git difftool：winc -w -d "$LOCAL" "$REMOTE"）
+      -m, --merge 当前 对方 共同祖先 结果
+                            三路合并，在结果文件中解决冲突（例如 git mergetool：winc -w -m "$LOCAL" "$REMOTE" "$BASE" "$MERGED"）
+      -a, --add             将目录添加到当前窗口的项目中（例如 winc -a .）
       -w, --wait            文件的标签页全部关闭后再退出（例如 git config core.editor "winc -w"）
       -n, --new-instance    不复用正在运行的 Winc，启动新进程（例如在 Winc 的终端中运行开发版本）
       -h, --help            显示帮助
@@ -353,9 +396,14 @@ cmd-cli-bad-ssh = 无法打开「{ $link }」：应为 ssh://[用户@]主机[:�
 cmd-cli-ssh-mixed = ssh:// 参数必须指向同一台主机，且不能与本机路径一起使用
 cmd-cli-ssh-one-off = --wait 和 - 不能用于 ssh:// 参数
 cmd-cli-ssh-folders = ssh:// 参数中只能有一个目录，其余应为其中的文件
+cmd-cli-add-needs-folder = --add 需要指定目录
+cmd-cli-add-conflicting-option = --wait、--diff、--merge 和 - 不能与 --add 一起使用
+cmd-cli-add-not-folder = 「{ $path }」不是已有的本机目录，--add 只能添加目录
 cmd-cli-wait-needs-file = --wait 需要指定文件
 cmd-cli-diff-needs-files = --diff 需要指定两个文件
 cmd-cli-diff-not-file = 「{ $path }」不存在或不是文件，--diff 只能比较已有的文件
+cmd-cli-merge-needs-files = --merge 需要依次指定当前、对方、共同祖先和结果四个文件
+cmd-cli-merge-not-file = 「{ $path }」不存在或不是文件，--merge 只能合并已有的文件
 cmd-cli-wsl-needs-name = --wsl 需要指定发行版名称
 cmd-cli-wait-needs-openable-file = --wait 需要至少一个可打开的文件
 cmd-cli-wait-folder = 「{ $path }」是目录，--wait 只能打开文件
@@ -382,3 +430,5 @@ cmd-group-edit = 编辑
 cmd-group-find = 查找
 cmd-group-tree = 文件树
 cmd-group-view = 视图
+
+cmd-clear-recent = 清空最近列表

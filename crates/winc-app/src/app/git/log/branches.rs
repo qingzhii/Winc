@@ -87,38 +87,46 @@ impl App {
         self.git.log.branches_due = Some((id, Instant::now() + BRANCHES_DELAY));
     }
 
-    /// 分支面板里的各行：最上面是「全部分支」，其余与分支选择器（不搜索时）相同，只是没有
-    /// 「最近」一组（见 [`without_recent`]）。
+    /// 分支面板里的各行：最上面是「全部分支」，其余与分支选择器相同，只是没有「最近」一组
+    /// （见 [`without_recent`]）。搜索时用选择器同一套匹配（`needle` / `rate`），并隐去没有
+    /// 命中项的组和「全部分支」等范围行。
     ///
     /// 每帧都要用，分支很多（几千个远程分支）时分组、排序不便宜：按排它们用到的各项缓存，这几项
     /// 没变时直接用上次排好的。
     pub(crate) fn log_branch_rows(&self) -> Vec<BranchRow> {
         let git = &self.git;
+        let text = git.log.branch_filter.text();
+        let query = crate::app::input::palette::needle(text);
         let mut cache = self.git.log.branch_rows.borrow_mut();
         // 和上次的直接比较，不先复制一份：复制几千个分支和重排差不多一样费时。
-        if let Some(((b, r, f, t), rows)) = cache.as_ref()
+        if let Some(((b, r, f, t, q), rows)) = cache.as_ref()
             && *b == git.branches
             && *r == git.recent_branches
             && *f == git.branch_folders
             && *t == git.tags
+            && *q == query
         {
             return rows.clone();
         }
         let list = BranchList {
             branches: &git.branches,
             recent: &git.recent_branches,
-            query: &[],
-            text: "",
+            query: &query,
+            text,
             toggled: &git.branch_folders,
             tags: &git.tags,
         };
-        let mut rows = vec![BranchRow::All];
+        let mut rows = Vec::new();
+        if query.is_empty() {
+            rows.extend([BranchRow::All, BranchRow::LocalAll, BranchRow::RemoteAll]);
+        }
         rows.extend(without_recent(branch_rows(&list)));
         let key = (
             git.branches.clone(),
             git.recent_branches.clone(),
             git.branch_folders.clone(),
             git.tags.clone(),
+            query,
         );
         *cache = Some((key, rows.clone()));
         rows
@@ -171,6 +179,36 @@ impl App {
         self.update_state(move |state| state.log_branches = Some(shown));
         let clock = self.clock(crate::app::animation::SIDEBAR_ANIMATION);
         self.git.log.branches_motion = clock.map(|clock| (from, clock));
+        if !shown && self.focus == Focus::LogBranchSearch {
+            self.focus = self.log_focus();
+        }
+        self.relayout();
+    }
+
+    /// 分支、标签搜索输入框里的文字变了：分支面板回到顶部显示新的结果，不改提交列表的筛选。
+    pub(in crate::app) fn log_branch_search_changed(&mut self) {
+        self.git.log.branches_scroll = 0.0;
+        self.request_redraw();
+    }
+
+    /// 提交详情栏露出的比例：收起时为 0，展开时为 1，开合动画途中在两者之间。
+    pub(crate) fn log_details_shown(&self) -> f32 {
+        let open = f32::from(u8::from(self.state.log_details.unwrap_or(true)));
+        let motion = self.git.log.details_motion;
+        motion.map_or(open, |(from, clock)| clock.between(from, open))
+    }
+
+    /// 显示或隐藏提交详情栏，与分支面板采用相同的状态记忆和开合动画。
+    pub(super) fn toggle_log_details(&mut self) {
+        let from = self.log_details_shown();
+        let shown = !self.state.log_details.unwrap_or(true);
+        self.update_state(move |state| state.log_details = Some(shown));
+        let clock = self.clock(crate::app::animation::SIDEBAR_ANIMATION);
+        self.git.log.details_motion = clock.map(|clock| (from, clock));
+        if !shown {
+            self.git.log.file = None;
+            self.git.log.text_sel = None;
+        }
         self.relayout();
     }
 
@@ -187,7 +225,12 @@ impl App {
             BranchRow::Tag(index) => self.git.tags.get(*index).cloned(),
             _ => None,
         };
-        let all = row == BranchRow::All;
+        let scope = match row {
+            BranchRow::All => Some(BranchScope::All),
+            BranchRow::LocalAll => Some(BranchScope::Local),
+            BranchRow::RemoteAll => Some(BranchScope::Remote),
+            _ => None,
+        };
         let fold = match row {
             BranchRow::Locals { recent, .. } => Some(locals_key(recent)),
             BranchRow::Remotes { .. } => Some((true, String::new())),
@@ -200,20 +243,32 @@ impl App {
         } else if let Some(name) = name {
             match self.command_held() {
                 // 按住 `⌘` 点：在已选的分支里加上或去掉它，同时看几个分支。
-                true => {
-                    self.change_log_query(|q| match q.branches.iter().position(|b| *b == name) {
+                true => self.change_log_query(|q| {
+                    q.branch_scope = BranchScope::All;
+                    match q.branches.iter().position(|b| *b == name) {
                         Some(at) => _ = q.branches.remove(at),
                         None => q.branches.push(name),
-                    })
-                }
+                    }
+                }),
                 false => {
                     let same = self.log_branch_filter() == Some(name.as_str());
                     let chosen = (!same).then_some(name).into_iter().collect();
-                    self.change_log_query(|q| q.branches = chosen);
+                    self.change_log_query(|q| {
+                        q.branch_scope = BranchScope::All;
+                        q.branches = chosen;
+                    });
                 }
             }
-        } else if all {
-            self.change_log_query(|q| q.branches.clear());
+        } else if let Some(scope) = scope {
+            let next = if scope != BranchScope::All && self.log_branch_scope() == Some(scope) {
+                BranchScope::All
+            } else {
+                scope
+            };
+            self.change_log_query(|q| {
+                q.branches.clear();
+                q.branch_scope = next;
+            });
         }
         self.request_redraw();
     }

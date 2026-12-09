@@ -10,6 +10,31 @@ fn line(text: &str) -> Line {
     }
 }
 
+#[test]
+fn multiple_open_requests_are_forwarded_in_order() {
+    let first = Event::Open {
+        path: b"/src/a.rs".to_vec(),
+        directory: false,
+        line: 5,
+        col: 2,
+    };
+    let second = Event::Open {
+        path: b"/src/b.rs".to_vec(),
+        directory: false,
+        line: 0,
+        col: 0,
+    };
+    assert_eq!(
+        coalesce(vec![
+            Event::Bell,
+            first.clone(),
+            second.clone(),
+            Event::Bell
+        ]),
+        [first, second, Event::Bell]
+    );
+}
+
 /// 分条按行数累加字节数，行号跟着走，`more` 只在最后一段为 `false`。
 #[test]
 fn a_long_history_reply_is_split_without_losing_lines() {

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { releaseAssets, releasePlatforms, requireFile } from "./collect-assets.mjs";
+import { serverAsset, serverSystems } from "./servers.mjs";
 import { workspaceVersion } from "./version.mjs";
 
 // SHA256SUMS uses the GNU coreutils format (`sha256sum -c SHA256SUMS`; on Windows compare with
@@ -39,10 +40,14 @@ function formatChecksums(entries) {
   return lines.map(({ line }) => `${line}\n`).join("");
 }
 
-// Every platform's files must be present, and nothing else.
+// Every platform's files and every remote server must be present, and nothing else.
 function releaseFiles({ version, tag, directory }) {
   if (tag !== `v${version}`) throw new Error(`Tag ${tag} does not match the VERSION file ${version}`);
-  const files = releasePlatforms.flatMap((platform) => releaseAssets(platform, version).map((spec) => spec.name));
+  const files = [
+    ...releasePlatforms.flatMap((platform) =>
+      releaseAssets(platform, version).map((spec) => spec.name)),
+    ...serverSystems.map((system) => serverAsset(version, system)),
+  ];
   for (const name of files) requireFile(join(directory, name));
   const allowed = new Set([...files, CHECKSUMS_FILE]);
   for (const name of readdirSync(directory)) {
@@ -67,7 +72,8 @@ function existingDraft(releases, tag) {
 
 function releaseNotes(version) {
   const stem = `Winc-${version}`;
-  const arch = releaseAssets("linux-x64", version).find((asset) => asset.directory === "arch");
+  const archX64 = releaseAssets("linux-x64", version).find((asset) => asset.directory === "arch");
+  const archArm64 = releaseAssets("linux-arm64", version).find((asset) => asset.directory === "arch");
   return `### ⏬ Download
 
 | Platform | Download |
@@ -76,11 +82,14 @@ function releaseNotes(version) {
 | macOS · Intel | \`${stem}-macos-x64.dmg\` |
 | Linux · x86_64 | \`${stem}-linux-x64.AppImage\`, \`.deb\` or \`.rpm\` |
 | Linux · ARM64 | \`${stem}-linux-arm64.AppImage\`, \`.deb\` or \`.rpm\` |
-${arch ? `| Arch Linux · x86_64 | \`${arch.name}\` |\n` : ""}| Windows · x86_64 | \`${stem}-windows-x64-setup.exe\` |
+${archX64 ? `| Arch Linux · x86_64 | \`${archX64.name}\` |\n` : ""}${archArm64 ? `| Arch Linux ARM · ARM64 | \`${archArm64.name}\` |\n` : ""}| Windows · x86_64 | \`${stem}-windows-x64-setup.exe\` |
 | Windows · x86_64 · MSI | \`${stem}-windows-x64.msi\` |
 | Windows · x86_64 · Portable | \`${stem}-windows-x64-portable.zip\` |
+| Windows · ARM64 | \`${stem}-windows-arm64-setup.exe\` |
+| Windows · ARM64 · MSI | \`${stem}-windows-arm64.msi\` |
+| Windows · ARM64 · Portable | \`${stem}-windows-arm64-portable.zip\` |
 
-Checksums are in \`SHA256SUMS\`. The signed \`appcast-*.xml\` files are the in-app update feeds deployed to winc.si.
+Checksums are in \`SHA256SUMS\`. The signed \`appcast-*.xml\` files are the in-app update feeds deployed to winc.si, and the \`winc-server-*\` files are the remote servers Winc downloads from there for SSH hosts.
 `;
 }
 

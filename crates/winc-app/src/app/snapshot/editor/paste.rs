@@ -166,12 +166,7 @@ fn the_tree_copies_files_and_pastes_text_and_images_as_new_files() {
     select(&mut app, &dir.join("src/inner"));
     app.clipboard.copied_files = vec![dir.join("src")];
     app.paste();
-    assert!(
-        app.notice
-            .text
-            .as_deref()
-            .is_some_and(|m| m.contains("自身内部"))
-    );
+    assert!(app.notices.text().is_some_and(|m| m.contains("自身内部")));
 
     // 剪贴板中只有文本：粘贴为新文件。名字输入行里填好按内容猜的名字，选中主名，直接键入即
     // 替换；按 ↩ 新建并打开，内容就是剪贴板中的文本。

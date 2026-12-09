@@ -213,7 +213,7 @@ impl App {
     /// 排出 [`App::commit_other_rows`] 的各行：先是有更改的仓库，之后是没有更改的仓库一组。
     ///
     /// 状态尚未读到的仓库暂时排在没有更改的一组里。
-    fn build_other_rows(&self) -> Vec<OtherRow> {
+    pub(super) fn build_other_rows(&self) -> Vec<OtherRow> {
         let root = self.git.root.as_deref();
         let staging = self.git.commit.staging();
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -586,8 +586,8 @@ impl App {
     }
 
     /// 点击第 `repo` 个仓库中的第 `entry` 个文件：选中该文件并在预览标签中比较差异，不切换当前
-    /// 仓库；双击时打开文件。`side` 是暂存区视图中这一行所在的部分（`Some(true)` 为已暂存），
-    /// 勾选式下为 `None`，决定比较哪两份内容。
+    /// 仓库。双击时打开文件，冲突文件的预览随即关闭。
+    /// `side` 决定比较的内容：`Some(true)` 为已暂存，`None` 为勾选式。
     fn select_other_file(&mut self, (repo, entry): (usize, usize), side: Option<bool>) {
         let read = |root: &Path, status: &Status| {
             let entry = status.entries.get(entry)?;
@@ -599,13 +599,14 @@ impl App {
         self.focus = Focus::CommitList;
         let (x, y) = self.pointer.mouse;
         if self.click_count(x, y) >= 2 && self.may_be_file(&path) {
+            if conflicted {
+                self.cancel_conflict_preview(&path);
+            }
             self.open_path(&path);
             self.focus = Focus::Editor;
             return;
         }
-        self.git.commit.selected = None;
-        self.git.commit.marked.clear();
-        self.git.commit.anchor = None;
+        self.git.commit.clear_selection();
         self.git.commit.other_selected = Some((root, path.clone()));
         let kind = match side {
             _ if conflicted => DiffKind::Whole,
@@ -613,6 +614,9 @@ impl App {
             Some(false) => DiffKind::Unstaged,
             None => DiffKind::Whole,
         };
+        if conflicted {
+            self.remember_conflict_preview(path.clone());
+        }
         self.git.preview_seq += 1;
         self.fetch_diff(&path, Target::Preview(self.git.preview_seq), kind);
         self.request_redraw();

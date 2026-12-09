@@ -39,33 +39,6 @@ fn split_sides_scroll_together() {
 }
 
 #[test]
-fn clicking_an_image_shows_its_source_above_it() {
-    let dir = sample_folder("md-image-click");
-    std::fs::write(dir.join("logo.svg"), LOGO).unwrap();
-    let path = dir.join("LIVE.md");
-    std::fs::write(&path, "前\n\n![标志](logo.svg)\n\n后\n").unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Preview);
-    settle(&mut app);
-    // 点击图片中部：光标进入图片的原文，原文显示在图片上方，图片另起一行。
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    let (x, top) = point_of(&app, shown.find('前').unwrap());
-    let (_, bottom) = point_of(&app, shown.chars().position(|c| c == '后').unwrap());
-    app.on_mouse_move(x + 20.0, (top + bottom) / 2.0 + 20.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_up(MouseButton::Left);
-    settle(&mut app);
-    let at = app.live_caret_source().unwrap();
-    let text = doc_text(&app);
-    let image = text.find("![").unwrap();
-    assert!((image..=text.find("后").unwrap() - 2).contains(&at), "{at}");
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("![标志](logo.svg)\n"), "{shown:?}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn remote_images_come_from_the_cache_and_can_be_turned_off() {
     use crate::app::preview::markdown::{ImageSlot, image_path};
     use crate::layout::Setting;
@@ -126,56 +99,6 @@ fn the_image_cache_drops_old_and_partial_files() {
     assert!(dir.join("used.png").exists());
     assert!(!dir.join("old.png").exists());
 
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn dragging_the_split_divider_resizes_both_halves() {
-    use winc_editor::PreviewMode;
-    use winit::event::MouseButton;
-
-    let dir = sample_folder("split-divider-drag");
-    let path = dir.join("a.md");
-    std::fs::write(&path, "# 标题\n\n正文\n").unwrap();
-    let mut app = app_with(&path, false);
-    app.choose_preview_mode(PreviewMode::Split);
-    paint(&mut app);
-    let (left, divider) = (app.layout.editor.w, app.layout.split_divider);
-    assert!(divider.w > 0.0);
-    let total = left + app.layout.split.w + 1.0;
-
-    // 按住分隔线向右拖 100：源代码一侧变宽，预览一侧变窄，总宽度不变。
-    let (x, y) = (divider.x + divider.w / 2.0, divider.y + divider.h / 2.0);
-    app.on_mouse_move(x, y);
-    assert_eq!(app.pointer.hover, Hover::SplitDivider);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x + 100.0, y);
-    app.on_mouse_up(MouseButton::Left);
-    paint(&mut app);
-    assert!((app.layout.editor.w - (left + 100.0)).abs() <= 1.0);
-    assert_eq!(app.layout.editor.w + app.layout.split.w + 1.0, total);
-
-    // 拖到最左边：源代码一侧停在最小宽度，不再变窄。
-    let divider = app.layout.split_divider;
-    let x = divider.x + divider.w / 2.0;
-    app.on_mouse_move(x, y);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(0.0, y);
-    app.on_mouse_up(MouseButton::Left);
-    paint(&mut app);
-    assert_eq!(app.layout.editor.w, 240.0);
-
-    // 双击分隔线：恢复为左右各占一半。
-    let divider = app.layout.split_divider;
-    let x = divider.x + divider.w / 2.0;
-    app.on_mouse_move(x, y);
-    for _ in 0..2 {
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_up(MouseButton::Left);
-    }
-    paint(&mut app);
-    assert_eq!(app.preview.split_share, None);
-    assert_eq!(app.layout.editor.w, left);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

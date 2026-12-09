@@ -23,9 +23,10 @@ struct Member {
 
 /// 各 crate 允许依赖的 workspace 内的包；未列出的 crate 不允许依赖任何内部包。
 ///
-/// 依赖只能指向更底层的 crate：`winc-backend` 不依赖任何内部包，`winc-core`、`winc-render`
-/// 只依赖两者共用的 `winc-emoji`，彼此不依赖；`winc-editor` 不依赖窗口与渲染，只有 `winc-app`
-/// 同时依赖编辑器与渲染层。新增内部依赖时必须在此登记。
+/// 依赖只能指向更底层的 crate：`winc-backend`、`winc-emoji` 不依赖任何内部包，`winc-core` 只依赖
+/// `winc-emoji`；`winc-editor` 不依赖窗口与渲染，只有 `winc-app` 同时依赖编辑器与渲染层
+/// （`cpui-render`，不是内部包）。
+/// 新增内部依赖时必须在此登记。
 const LAYERS: &[(&str, &[&str])] = &[
     ("winc", &["winc-app"]),
     (
@@ -37,9 +38,9 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-editor",
             "winc-emoji",
             "winc-i18n",
+            "winc-lsp",
             "winc-preview",
             "winc-pty",
-            "winc-render",
             "winc-search",
             "winc-syntax",
             "winc-typeset",
@@ -54,18 +55,21 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-config",
             "winc-core",
             "winc-i18n",
+            // 编辑器使用协议位置、诊断和文档同步类型。
+            "winc-lsp",
             "winc-preview",
             "winc-search",
             "winc-syntax",
         ],
     ),
+    // `winc-typeset` 用 `winc-core` 判断哪些文字需要整形，与编辑区相同。
     (
         "winc-typeset",
         &[
+            "winc-core",
             "winc-emoji",
             "winc-i18n",
             "winc-preview",
-            "winc-render",
             "winc-syntax",
         ],
     ),
@@ -74,18 +78,24 @@ const LAYERS: &[(&str, &[&str])] = &[
     ("winc-syntax", &["winc-core"]),
     ("winc-vim", &["winc-core"]),
     ("winc-pty", &["winc-emoji", "winc-version"]),
-    ("winc-search", &["winc-backend", "winc-core"]),
     ("winc-core", &["winc-emoji"]),
-    ("winc-render", &["winc-emoji"]),
+    ("winc-search", &["winc-backend", "winc-core"]),
     (
         "winc-server",
         &["winc-backend", "winc-search", "winc-watch"],
     ),
-    // 仅测试依赖。
-    ("winc-watch", &["winc-config"]),
+    // 消息中的路径与服务进程用同一种写法（`host_path`）；`winc-config` 仅测试依赖。
+    ("winc-watch", &["winc-backend", "winc-config"]),
+    // `xtask` 编译语言定义时与 `winc-syntax` 共用规则数据的格式。
     (
         "xtask",
-        &["winc-config", "winc-preview", "winc-version", "winc-vim"],
+        &[
+            "winc-config",
+            "winc-preview",
+            "winc-syntax",
+            "winc-version",
+            "winc-vim",
+        ],
     ),
 ];
 

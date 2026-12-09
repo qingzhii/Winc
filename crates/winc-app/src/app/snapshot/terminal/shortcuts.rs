@@ -185,7 +185,8 @@ fn application_priority_keeps_management_and_does_not_change_winc_fields() {
 fn terminal_priority_does_not_leave_a_pending_editor_chord() {
     let mut app = blank_app(false);
     show_terminal(&mut app, "output");
-    let chord = crate::app::input::keyboard::PendingChord::new(key(cmd(), KeyCode::Char('k')));
+    let chord =
+        crate::app::input::keyboard::PendingChord::new(key(cmd(), KeyCode::Char('k')), app.focus);
     app.pending_chord = Some(chord);
     assert!(!app.on_shortcut(key(Mods::NONE, KeyCode::Char('x'))));
     assert_eq!(app.pending_chord, None);
@@ -206,25 +207,31 @@ fn terminal_numbers_follow_display_order_and_do_not_create_missing_tabs() {
     assert_eq!(app.terminal.tab().unwrap().id, id);
     assert_eq!(app.terminal.tabs.len(), count);
     assert_eq!(app.focus, Focus::Terminal);
-    app.focus = Focus::Editor;
-    assert!(!app.on_shortcut(digit('9')));
 }
 
+/// 焦点在终端以外时，数字直达的键同样切换到对应终端并聚焦（#833）：面板收起时先打开；主面板
+/// 停靠着搜索结果时换回终端，「搜索」标签仍留在面板中。
 #[test]
-fn terminal_focus_commands_reveal_an_existing_tab_in_a_hidden_panel() {
+fn terminal_numbers_reach_the_terminal_from_outside() {
+    crate::keymap::install(crate::keymap::Preset::Idea, &Default::default());
     let mut app = blank_app(false);
     show_terminal(&mut app, "one");
     add_tab(&mut app, "agent", "two");
+    let shown =
+        |app: &App| app.focus == Focus::Terminal && app.terminal.group_shown(app.terminal.group_at);
+
     app.set_terminal_open(false);
-    assert_eq!(app.focus, Focus::Editor);
-    assert!(app.run_action(Action::FocusTerminal9));
-    assert!(!app.terminal.open);
-    assert_eq!(app.focus, Focus::Editor);
-    assert!(app.run_action(Action::FocusTerminal1));
-    assert!(app.terminal.open);
+    app.focus = Focus::Editor;
+    assert!(app.on_shortcut(digit('1')));
     assert_eq!(app.terminal.active, 0);
-    assert_eq!(app.focus, Focus::Terminal);
-    assert_eq!(app.terminal.tabs.len(), 2);
+    assert!(shown(&app));
+
+    app.dock_search_results();
+    app.focus = Focus::Editor;
+    assert!(app.on_shortcut(digit('2')));
+    assert_eq!(app.terminal.active, 1);
+    assert!(shown(&app));
+    assert!(app.search_dialog.docked && !app.docked_search_shown());
 }
 
 #[test]
@@ -237,22 +244,22 @@ fn the_panel_toggle_closes_in_one_press_wherever_the_focus_is() {
     // 焦点在面板外：进出终端的键先把焦点放进去，面板开关直接收起，焦点留在原处。
     app.focus = Focus::Editor;
     assert!(app.run_action(Action::ToggleTerminal));
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Terminal);
     app.focus = Focus::Editor;
     assert!(app.on_shortcut(toggle));
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Editor);
 
     // 面板关着时打开并聚焦，标签不增加。
     assert!(app.on_shortcut(toggle));
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Terminal);
     assert_eq!(app.terminal.tabs.len(), 1);
 
     // 焦点在终端里再按一次就收起（#319：其他系统上的 Ctrl+J 也是），再按又打开。
     assert!(app.on_shortcut(toggle));
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert!(app.on_shortcut(toggle));
     assert_eq!(app.focus, Focus::Terminal);
 
@@ -260,7 +267,7 @@ fn the_panel_toggle_closes_in_one_press_wherever_the_focus_is() {
     app.config.terminal_application_priority = Some(true);
     assert_eq!(app.binds(toggle), Os::CURRENT == Os::Mac);
     assert!(app.run_action(Action::ToggleTerminalPanel));
-    assert!(!app.terminal.open);
+    assert!(!app.terminal.primary.open);
     assert_eq!(app.focus, Focus::Editor);
 }
 
@@ -299,4 +306,28 @@ fn plain_ctrl_c_copies_only_with_a_selection() {
     assert!(app.terminal.tab().unwrap().selection.is_none());
     assert!(!app.on_shortcut(ctrl_c));
     crate::keymap::install(Preset::VsCode, &Custom::default());
+}
+
+/// 连按两下修饰键不发送给程序：IDEA 方案的连按两下 Shift 在提示符下、程序运行中和程序优先时
+/// 都打开快速打开。
+#[test]
+fn double_shift_opens_quick_open_whatever_the_terminal_runs() {
+    let mut app = blank_app(false);
+    crate::keymap::install(crate::keymap::Preset::Idea, &Default::default());
+    show_terminal(&mut app, "output");
+    assert_eq!(app.focus, Focus::Terminal);
+    let shift = key(Mods::SHIFT, KeyCode::Tap);
+    let opens =
+        |app: &App| app.lookup_shortcut(shift, Some(shift)) == Lookup::Run(vec![Action::QuickOpen]);
+    at_prompt(&mut app);
+    assert!(opens(&app));
+    app.terminal
+        .tab_mut()
+        .unwrap()
+        .modes
+        .set(Modes::ALT_SCREEN, true);
+    assert!(!app.terminal_at_prompt());
+    assert!(opens(&app));
+    app.config.terminal_application_priority = Some(true);
+    assert!(opens(&app));
 }

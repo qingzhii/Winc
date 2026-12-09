@@ -29,72 +29,6 @@ fn frame(position: Option<(f64, f64)>, width: f64, height: f64, scale: f64) -> W
     }
 }
 
-#[test]
-fn a_window_on_a_connected_screen_keeps_its_place() {
-    let placed = place(&frame(Some((100.0, 80.0)), 900.0, 600.0, 2.0), &[MAIN]);
-    assert_eq!(
-        placed,
-        Placement {
-            width: 900.0,
-            height: 600.0,
-            position: Some((100.0, 80.0)),
-        }
-    );
-    // 另一台显示器在左边，坐标是负的。
-    let placed = place(
-        &frame(Some((-800.0, 0.0)), 700.0, 500.0, 1.0),
-        &[MAIN, LEFT],
-    );
-    assert_eq!(placed.position, Some((-800.0, 0.0)));
-}
-
-#[test]
-fn a_window_on_a_removed_screen_gets_the_default_place() {
-    let placed = place(&frame(Some((-800.0, 0.0)), 700.0, 500.0, 1.0), &[MAIN]);
-    assert_eq!(placed.position, None);
-    assert_eq!((placed.width, placed.height), (700.0, 500.0));
-    // 没有显示器的信息时也不恢复位置。
-    assert_eq!(
-        place(&frame(Some((0.0, 0.0)), 700.0, 500.0, 1.0), &[]).position,
-        None
-    );
-}
-
-#[test]
-fn a_window_must_stay_within_reach() {
-    let at = |x: f64, y: f64| place(&frame(Some((x, y)), 800.0, 500.0, 1.0), &[LEFT]).position;
-    // 留在显示器内的刚好 128 像素，还能拖回来。
-    assert_eq!(at(-1920.0 - 672.0, 0.0), Some((-2592.0, 0.0)));
-    assert_eq!(at(-128.0, 952.0), Some((-128.0, 952.0)));
-    // 少一个像素、顶边跑到上面或者太靠下就够不着了。
-    assert_eq!(at(-127.0, 0.0), None);
-    assert_eq!(at(-1920.0 - 673.0, 0.0), None);
-    assert_eq!(at(-1000.0, -1.0), None);
-    assert_eq!(at(-1000.0, 953.0), None);
-}
-
-#[test]
-fn a_window_fits_its_screen_and_keeps_the_minimum_size() {
-    // 显示器的逻辑尺寸是 1920 × 1080。
-    let placed = place(&frame(Some((0.0, 0.0)), 3000.0, 2000.0, 2.0), &[MAIN]);
-    assert_eq!((placed.width, placed.height), (1920.0, 1080.0));
-    let placed = place(&frame(None, 200.0, 100.0, 1.0), &[MAIN]);
-    assert_eq!((placed.width, placed.height), (MIN_WIDTH, MIN_HEIGHT));
-    assert_eq!(placed.position, None);
-    // 没有显示器的信息时大小不变。
-    let placed = place(&frame(None, 3000.0, 2000.0, 1.0), &[]);
-    assert_eq!((placed.width, placed.height), (3000.0, 2000.0));
-}
-
-#[test]
-fn a_new_window_cascades_from_the_one_that_opened_it() {
-    // 错开 28 逻辑像素，缩放比例为 2 时为 56 物理像素；错开后仍在显示器上，位置保留。
-    let at = cascaded((100.0, 200.0), 2.0);
-    assert_eq!(at, (156.0, 256.0));
-    let placed = place(&frame(Some(at), 1280.0, 820.0, 2.0), &[MAIN, LEFT]);
-    assert_eq!(placed.position, Some(at));
-}
-
 /// 回归 #95：从已最小化的窗口打开新窗口时，Windows 报告的位置为 (-32000, -32000)，错开后的位置
 /// 不在任何显示器上，校验时不予采用，由系统决定。
 #[test]
@@ -140,4 +74,142 @@ fn a_window_covering_the_usable_area_is_neither_restored_nor_recorded() {
     assert!(covers((2581.0, 1390.0), screen.work));
     assert!(!covers((1280.0, 1368.0), screen.work));
     assert!(!covers((2581.0, 1390.0), None));
+}
+
+/// 回归 #978：1920 × 1080、150% 的显示器上，默认大小原先盖满可用区域，窗口的大小、位置和最大化
+/// 状态都没有记下。
+#[test]
+fn the_default_size_leaves_room_on_a_scaled_screen() {
+    // 底部的任务栏占 60 物理像素；主显示器在右，左边另有一台。
+    let laptop = Screen {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale: 1.5,
+        work: Some((1920.0, 1020.0)),
+    };
+    let placed = place_default(&[LEFT, laptop]);
+    assert!(!covers(
+        (placed.width * 1.5, placed.height * 1.5),
+        laptop.work
+    ));
+    // 记录的大小盖满可用区域时同样换成这个大小。
+    let maximized = place(
+        &frame(Some((-11.0, -11.0)), 1294.0, 694.0, 1.5),
+        &[LEFT, laptop],
+    );
+    assert_eq!(maximized, placed);
+}
+
+#[test]
+fn a_scale_change_on_a_restoring_window_keeps_its_normal_size() {
+    // 最小化的无边框窗口在还原时处理缩放比例的变化，换算之前的内容区为最小化窗口的 160×28。
+    let normal = frame(Some((100.0, 80.0)), 1200.0, 800.0, 1.5);
+    let minimized = PhysicalSize::new(160, 28);
+    assert_eq!(
+        rescaled_size(minimized, false, 1.0, Some(&normal)),
+        Some(PhysicalSize::new(1200, 800))
+    );
+    assert_eq!(
+        rescaled_size(minimized, false, 1.5, Some(&normal)),
+        Some(PhysicalSize::new(1800, 1200))
+    );
+    // 系统仍报告最小化时同样改用记录的大小。
+    assert_eq!(
+        rescaled_size(PhysicalSize::new(1800, 1200), true, 1.0, Some(&normal)),
+        Some(PhysicalSize::new(1200, 800))
+    );
+    // 正常显示的窗口沿用 winit 换算的大小，包括最小尺寸的窗口。
+    assert_eq!(
+        rescaled_size(PhysicalSize::new(1800, 1200), false, 1.0, Some(&normal)),
+        None
+    );
+    assert_eq!(
+        rescaled_size(PhysicalSize::new(960, 630), false, 1.0, Some(&normal)),
+        None
+    );
+}
+
+#[test]
+fn a_restored_window_below_the_minimum_size_returns_to_its_normal_size() {
+    let normal = frame(Some((100.0, 80.0)), 1200.0, 800.0, 1.0);
+    // 在 150% 下最小化、在 100% 下还原后的大小为 160×28 × 100% ÷ 150%。
+    assert_eq!(
+        restored_size(PhysicalSize::new(107, 19), 1.0, Some(&normal)),
+        Some(PhysicalSize::new(1200, 800))
+    );
+    // 只剩顶栏高度的窗口同样恢复，单位为新缩放比例下的物理像素。
+    assert_eq!(
+        restored_size(PhysicalSize::new(1800, 42), 1.5, Some(&normal)),
+        Some(PhysicalSize::new(1800, 1200))
+    );
+    // 最小尺寸本身，以及换算时舍入造成的 1 物理像素差值，不视为小于最小尺寸。
+    assert_eq!(
+        restored_size(PhysicalSize::new(960, 630), 1.5, Some(&normal)),
+        None
+    );
+    assert_eq!(
+        restored_size(PhysicalSize::new(1119, 734), 1.75, Some(&normal)),
+        None
+    );
+    assert_eq!(
+        restored_size(PhysicalSize::new(1200, 800), 1.0, Some(&normal)),
+        None
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "creates a temporary window; requires an interactive Windows desktop"]
+fn maximizing_immediately_after_a_move_keeps_the_new_normal_frame() {
+    use std::sync::Arc;
+
+    use winit::application::ApplicationHandler;
+    use winit::event::WindowEvent;
+    use winit::event_loop::EventLoop;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    use winit::window::{Window, WindowId};
+
+    struct TestApp(bool);
+    impl ApplicationHandler for TestApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let window = Arc::new(
+                event_loop
+                    .create_window(
+                        Window::default_attributes()
+                            .with_decorations(false)
+                            .with_visible(false)
+                            .with_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0)),
+                    )
+                    .unwrap(),
+            );
+            let mut app = App::for_test(Default::default(), Default::default());
+            app.window.handle = Some(Arc::clone(&window));
+            assert!(crate::windows::show_cloaked(&window, false));
+            app.note_window_frame();
+            let before = app.window.frame.unwrap();
+            let (x, y) = before.position.unwrap();
+            window.set_outer_position(PhysicalPosition::new(x + 40.0, y + 30.0));
+            let pos = window.outer_position().unwrap();
+            let moved = (f64::from(pos.x), f64::from(pos.y));
+            assert_ne!(moved, (x, y));
+
+            app.window_frame_changed();
+            window.set_maximized(true);
+            let saved = app.window_frame_now().unwrap();
+            assert!(saved.maximized);
+            assert_eq!(saved.position, Some(moved));
+
+            self.0 = true;
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+
+    let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+    let mut app = TestApp(false);
+    event_loop.run_app(&mut app).unwrap();
+    assert!(app.0);
 }

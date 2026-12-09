@@ -5,20 +5,6 @@ use std::path::Path;
 use super::*;
 
 #[test]
-fn an_entry_lists_the_repository_command_output_and_exit_code() {
-    let text = entry(Path::new("/repo"), &["push"], Some(1), "fatal: no\n");
-    let status = winc_i18n::t!("git-output-exit-code", code = "1");
-    assert_eq!(text, format!("/repo\n$ git push\nfatal: no\n{status}\n"));
-}
-
-#[test]
-fn an_entry_without_output_or_exit_code_stays_readable() {
-    let text = entry(Path::new("/repo"), &["fetch"], None, "");
-    let status = winc_i18n::t!("git-output-no-exit-code");
-    assert_eq!(text, format!("/repo\n$ git fetch\n{status}\n"));
-}
-
-#[test]
 fn credentials_in_urls_are_replaced() {
     assert_eq!(
         redact("fatal: https://me:secret@host/a.git and http://token@h/b"),

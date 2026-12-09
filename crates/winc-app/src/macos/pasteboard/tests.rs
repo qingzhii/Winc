@@ -1,4 +1,4 @@
-//! `pasteboard` 的测试：独立的剪贴板中，只有 TIFF 时能转换成 PNG、已有 PNG 时原样取出，以及
+//! `pasteboard` 的测试：独立的剪贴板中，只有 TIFF 时能转换成 PNG、写入的 PNG 原样取出，以及
 //! 代码发出的每条 `AppKit` 消息都存在且参数编码一致。
 
 use super::*;
@@ -80,7 +80,7 @@ fn images_are_read_as_png_and_tiff_is_converted() {
         assert!(png.starts_with(SIGNATURE), "{:?}", &png[..8.min(png.len())]);
 
         // 有 PNG：原样取出，不重新编码。
-        put(&board, PNG, &png);
+        assert!(set_png_on(&board, &png));
         assert_eq!(png_on(&board).as_deref(), Some(png.as_slice()));
 
         let _: () = msg_send![&*board, releaseGlobally];
@@ -98,6 +98,18 @@ fn messages_match_the_appkit_declarations() {
         "@@:@"
     );
     assert_eq!(method_encoding(c"NSPasteboard", sel!(types), true), "@@:");
+    assert_eq!(
+        method_encoding(c"NSPasteboard", sel!(clearContents), true),
+        "q@:"
+    );
+    assert_eq!(
+        method_encoding(c"NSPasteboard", sel!(setData:forType:), true),
+        "B@:@@"
+    );
+    assert_eq!(
+        method_encoding(c"NSData", sel!(dataWithBytes:length:), false),
+        "@@:r^vQ"
+    );
     assert_eq!(
         method_encoding(c"NSBitmapImageRep", sel!(imageRepWithData:), false),
         "@@:@"

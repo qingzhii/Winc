@@ -5,9 +5,10 @@
 
 use std::path::{Path, PathBuf};
 
+use winc_editor::{PreviewKind, PreviewMode};
 use winc_i18n::t;
 
-use crate::app::App;
+use crate::app::{App, NoticeKind, UserEvent};
 
 pub(crate) mod images;
 pub(crate) mod latex;
@@ -17,8 +18,31 @@ pub(crate) mod tables;
 
 /// 能在浏览器中打开的网页文件的扩展名（小写）。
 const PAGE_EXTENSIONS: &[&str] = &["html", "htm", "xhtml"];
+/// 找段落的边界时往前、往后各看多少行：很长的一段不再找下去。
+const PARAGRAPH_LOOK: usize = 500;
+
+/// 第 `line` 行的文字，不含换行符。
+fn line_text(rope: &ropey::Rope, line: usize) -> String {
+    let text = rope.line(line).to_string();
+    text.trim_end_matches(['\n', '\r']).to_owned()
+}
 
 impl App {
+    /// 分栏时预览所在的位置（`markdown.splitPreviewPosition`），没有设置时在右侧。
+    pub(crate) fn split_position(&self) -> winc_config::SplitPosition {
+        self.config.split_preview_position.unwrap_or_default()
+    }
+
+    /// 当前标签是否在编辑 `kind` 类文件的源代码：可以修改，显示着源代码（纯源码或分栏）。
+    pub(crate) fn writes_source(&self, kind: PreviewKind) -> bool {
+        self.editor.active().is_some_and(|d| {
+            d.preview_kind() == Some(kind)
+                && d.edits_text()
+                && d.readonly_reason().is_none()
+                && d.preview_mode() != PreviewMode::Preview
+        })
+    }
+
     /// 当前标签是本机磁盘上的网页文件时返回它的路径（标签栏右端显示「在浏览器中打开」）。
     ///
     /// 远端主机上的文件没有本机浏览器可以打开的地址。
@@ -39,16 +63,33 @@ impl App {
 
     /// 用默认浏览器打开当前的网页文件。
     ///
-    /// 浏览器读的是磁盘上的文件：有未保存的修改时在状态栏提示。
+    /// 查询和启动浏览器在后台线程进行，没有事件循环时（测试中）在本线程进行。浏览器读的是
+    /// 磁盘上的文件：启动后有未保存的修改时在状态栏提示。
     pub(in crate::app) fn open_in_browser(&mut self) {
         let Some(path) = self.browser_page().map(Path::to_path_buf) else {
             return;
         };
         let dirty = self.editor.active().is_some_and(|d| d.is_dirty());
-        match crate::system::open_in_browser(&path) {
+        let Some(proxy) = self.link.proxy.clone() else {
+            let result = crate::system::open_in_browser(&path);
+            self.browser_opened(result, dirty);
+            return;
+        };
+        winc_editor::background::spawn_blocking(move || {
+            let result = crate::system::open_in_browser(&path);
+            let _ = proxy.send_event(UserEvent::BrowserOpened(result, dirty));
+        });
+    }
+
+    /// 在界面线程显示浏览器启动失败或网页有未保存修改的提示。
+    pub(in crate::app) fn browser_opened(&mut self, result: std::io::Result<()>, dirty: bool) {
+        match result {
             Ok(()) if dirty => self.flash(t!("preview-browser-unsaved")),
             Ok(()) => {}
-            Err(e) => self.flash(t!("preview-browser-failed", error = e.to_string())),
+            Err(e) => self.notify(
+                NoticeKind::Error,
+                t!("preview-browser-failed", error = e.to_string()),
+            ),
         }
     }
 }
@@ -65,15 +106,16 @@ pub(crate) struct PreviewState {
     pub(in crate::app) tables: tables::TableJobs,
     /// 表格预览上次绘制的几何：工作表标签、最大滚动距离和列宽缓存。
     pub(crate) table_layout: tables::TableLayout,
-    /// 分栏预览右侧的图片。
+    /// 分栏中的图片预览。
     pub(crate) split: images::SplitPreview,
-    /// Markdown 预览（分栏右侧或仅预览模式）。
+    /// Markdown 预览（分栏或仅预览模式）。
     pub(crate) markdown: markdown::MarkdownPreview,
     /// 当前标签的 PDF 预览。
     pub(crate) pdf: pdf::PdfPreview,
     /// LaTeX 文档的编译，各窗格共用。
     pub(crate) latex: latex::LatexBuilds,
-    /// 分栏预览时源代码一侧占编辑区宽度的比例，取值 0 到 1；`None` 表示各占一半。
+    /// 分栏预览时在前的一边（左边或上边）占分栏前宽度或高度的比例，取值 0 到 1，`None` 表示
+    /// 各占一半。
     ///
     /// 拖动中间的分隔线时改变，所有分栏预览的标签共用该值。
     pub(in crate::app) split_share: Option<f32>,

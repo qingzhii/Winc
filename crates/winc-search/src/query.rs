@@ -95,6 +95,13 @@ impl Filter {
     pub fn includes(&self, path: &Path) -> bool {
         !self.include.matched(path, false).is_ignore()
     }
+
+    /// 不经遍历、直接给出的文件 `path`（例如打开的文件）是否在「包含」之内且不被「排除」。
+    ///
+    /// 「排除」的模式也匹配目录之下的文件，结果与遍历时剪掉目录相同。
+    pub fn admits(&self, path: &Path) -> bool {
+        self.includes(path) && !self.exclude.matched(path, false).is_ignore()
+    }
 }
 
 /// 把一组逗号分隔的 glob 编译为规则；`exclude` 为真时匹配的路径被排除，否则只留下匹配的路径。
@@ -134,3 +141,6 @@ fn separators(pattern: &str) -> std::borrow::Cow<'_, str> {
         pattern.into()
     }
 }
+
+#[cfg(test)]
+mod tests;

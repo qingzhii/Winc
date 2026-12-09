@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod chosen;
 pub(super) mod folders;
 #[cfg(unix)]
 mod links;
@@ -14,8 +15,11 @@ pub(super) mod picker;
 mod places;
 mod project;
 pub(super) mod recent;
+mod recent_management;
 pub(super) mod search;
 mod search_dialog;
+mod search_no_folder;
+mod search_open;
 mod search_tree;
 pub(super) mod selection;
 pub(super) mod session;

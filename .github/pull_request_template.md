@@ -3,7 +3,8 @@
 
 ## Summary
 
-<!-- What does this change, and why? Link the issue, for example "Fixes #123". -->
+<!-- What does this change, and why? Link the issue it resolves, for example "Fixes #123":
+     a pull request without one becomes a draft. -->
 
 ## Change type
 

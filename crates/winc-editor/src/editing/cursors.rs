@@ -609,9 +609,15 @@ impl Document {
     }
 
     /// 在多个选区上执行 `command`；调用方已确认有多个选区、命令不是撤销或重做。
-    pub(crate) fn execute_each(&mut self, command: Command, page_lines: usize, tab_width: usize) {
+    pub(crate) fn execute_each(
+        &mut self,
+        command: Command,
+        page_lines: usize,
+        tab_width: usize,
+        auto_pairs: winc_config::AutoPairs,
+    ) {
         if command.is_edit() {
-            self.edit_each(command, tab_width);
+            self.edit_each(command, tab_width, auto_pairs);
             return;
         }
 
@@ -624,7 +630,7 @@ impl Document {
         for (selection, goal) in all.into_iter().zip(goals) {
             self.selection = selection;
             self.goal_cell = goal;
-            self.execute_one(command.clone(), page_lines, tab_width);
+            self.execute_one(command.clone(), page_lines, tab_width, auto_pairs);
             moved.push(self.selection);
             moved_goals.push(self.goal_cell);
         }
@@ -633,7 +639,13 @@ impl Document {
     }
 
     /// 在每个选区（或每组行）上执行编辑命令 `command`，全部修改合成一个撤销单元。
-    fn edit_each(&mut self, command: Command, tab_width: usize) {
+    fn edit_each(
+        &mut self,
+        command: Command,
+        tab_width: usize,
+        auto_pairs: winc_config::AutoPairs,
+    ) {
+        self.keep_provisional_for_command();
         let (all, primary) = self.selections();
         let scope = scope_of(&command, &all);
         let command = match command {
@@ -680,7 +692,7 @@ impl Document {
                 }
                 None => &command,
             };
-            let Some(transaction) = self.transaction(command, tab_width) else {
+            let Some(transaction) = self.transaction(command, tab_width, auto_pairs) else {
                 continue;
             };
             transaction.apply(&mut Tracked {
@@ -690,6 +702,7 @@ impl Document {
                 whole: &mut self.whole,
                 marks: &mut self.marks,
                 parked: &mut self.parked,
+                lsp: &mut self.lsp,
             });
             typing &= transaction.kind == EditKind::Typing;
             first = first.min(transaction.first_offset());

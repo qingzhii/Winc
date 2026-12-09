@@ -6,9 +6,9 @@ use super::*;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TocList {
     /// 上一帧卡片的矩形；列表收起时为空。
-    pub card: winc_render::Rect,
+    pub card: cpui_render::Rect,
     /// 上一帧各行所占的矩形，即滚动条的轨道。
-    pub track: winc_render::Rect,
+    pub track: cpui_render::Rect,
     /// 列出的第一行、行数和标题的总数。
     pub first: usize,
     pub rows: usize,
@@ -214,9 +214,17 @@ impl App {
         self.preview.markdown.anchor_flash = clock.map(|clock| ((top, height), clock));
     }
 
-    /// 将预览滚动到 `y`；分栏时左侧的文字随之滚动到对应位置。
+    /// 将预览滚动到 `y`，分栏时源代码随之滚动到对应位置。
     pub(crate) fn scroll_markdown_to(&mut self, y: f32) {
+        let before = self.preview.markdown.scroll();
         self.preview.markdown.scroll_to(y);
+        if (self.preview.markdown.scroll() - before).abs() > 0.0
+            && self.pointer.cursor_inside
+            && self.preview.markdown.drag.session.is_none()
+        {
+            self.preview.markdown.drag.dismissed_at = None;
+            self.refresh_hover();
+        }
         self.request_redraw();
         if shown_area(self).is_none_or(|a| a == self.layout.editor) {
             return;
@@ -263,7 +271,7 @@ impl App {
         self.preview.markdown.scroll_to(y);
     }
 
-    /// 分栏时左侧文字滚动或预览重排后，将右侧滚动到对应位置。
+    /// 分栏时源代码滚动或预览重排后，将预览滚动到对应位置。
     ///
     /// 绘制预览之前调用。
     pub(crate) fn sync_markdown_scroll(&mut self) {

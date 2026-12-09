@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{CREDENTIAL_HELPER_ARG, Git, PROBE_TIMEOUT, Unavailable};
 use crate::tools::shell::Shell;
@@ -39,17 +39,16 @@ impl Git {
         };
         let local = found.is_some();
         // 仅在 WSL 中安装了 `git` 时仍然可用：发行版中的仓库使用发行版内的 `git`（`Git::at`）。
-        let program = found
+        let mut program = found
             .or_else(|| crate::wsl::available().then(|| PathBuf::from("git.exe")))
             .ok_or(Unavailable::NotInstalled)?;
-        if cfg!(target_os = "macos")
-            && program == Path::new("/usr/bin/git")
-            && !developer_tools_installed()
-        {
-            return Err(Unavailable::NoDeveloperTools);
+        if cfg!(target_os = "macos") && program == Path::new("/usr/bin/git") {
+            program = developer_tools_git().ok_or(Unavailable::NoDeveloperTools)?;
         }
+        let msys = cfg!(windows) && super::msys::linked(&program);
         Ok(Git {
             program,
+            msys,
             local,
             shell: shell.clone(),
             trust: Arc::default(),
@@ -72,14 +71,33 @@ pub(crate) fn locate_program(shell: &Shell, text: &str) -> Option<PathBuf> {
     winc_backend::fs::is_file(&path).then_some(path)
 }
 
-/// macOS 上命令行开发者工具是否已安装（`xcode-select -p` 成功）。
-fn developer_tools_installed() -> bool {
+/// macOS 上已安装命令行开发者工具时返回其中的 `git` 路径，否则返回 `None`。
+///
+/// 直接调用开发者工具目录内的程序，跳过 `/usr/bin/git` 占位入口每次启动时的转发开销。
+fn developer_tools_git() -> Option<PathBuf> {
+    static CACHED: Mutex<Option<PathBuf>> = Mutex::new(None);
+    if let Some(path) = CACHED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return Some(path);
+    }
     let mut command = Command::new("/usr/bin/xcode-select");
     command.arg("-p").stderr(Stdio::null());
-    matches!(
-        process::run(&mut command, Vec::new(), PROBE_TIMEOUT, &Cancel::default()),
-        Ok(output) if output.status.success()
-    )
+    let output = process::run(&mut command, Vec::new(), PROBE_TIMEOUT, &Cancel::default()).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let dir = String::from_utf8_lossy(&output.stdout);
+    let direct = Path::new(dir.trim()).join("usr/bin/git");
+    let resolved = if winc_backend::fs::is_file(&direct) {
+        direct
+    } else {
+        PathBuf::from("/usr/bin/git")
+    };
+    *CACHED.lock().unwrap_or_else(PoisonError::into_inner) = Some(resolved.clone());
+    Some(resolved)
 }
 
 /// 仓库 `root` 的 `git` 是否在本机运行：远端主机和 WSL 发行版中的仓库使用各自系统中的 `git`。

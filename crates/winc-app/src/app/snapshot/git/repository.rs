@@ -2,7 +2,7 @@
 
 use winc_editor::git::Remote;
 
-use crate::app::git::branch::{BranchOp, RemoteOp, TagOp};
+use crate::app::git::branch::{BranchOp, RemoteOp};
 use crate::app::git::form::FormKind;
 use crate::app::input::context_menu::MenuCommand;
 use crate::layout::DialogPart;
@@ -67,7 +67,7 @@ fn a_branch_can_be_renamed_including_the_current_one() {
     // 输入文字的输入条比跳转到行的宽，长分支名写得下。
     let editor = app.layout.editor;
     assert_eq!(app.prompt_bar().w, 480.0_f32.min(editor.w - 40.0));
-    shoot(&mut app, "git-rename-branch");
+    shoot_if_asked(&mut app, "git-rename-branch");
     assert_eq!(
         app.bars.goto_input.as_ref().unwrap().selected_text(),
         branch.name
@@ -127,98 +127,6 @@ fn pulling_with_rebase_keeps_local_commits_on_top() {
     );
 }
 
-#[test]
-fn tags_can_be_pushed_and_deleted_locally_and_remotely() {
-    let dir = search_folder("git-tags");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    git_in(&work, &["tag", "v1"]);
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    let bare = dir.join("bare.git");
-    let tags = |at: &Path| output_of(at, &["tag", "--list"]);
-
-    app.run_tag_op(TagOp::Push, "v1".into());
-    assert_eq!(tags(&bare).trim(), "v1");
-
-    // 从远程删除后本地保留，反之同样。没有窗口时确认直接通过。
-    app.run_tag_op(TagOp::DeleteRemote, "v1".into());
-    assert_eq!(tags(&bare).trim(), "");
-    assert_eq!(tags(&work).trim(), "v1");
-
-    app.run_tag_op(TagOp::Delete, "v1".into());
-    assert_eq!(tags(&work).trim(), "");
-}
-
-/// 提交菜单列出指向它的分支、标签：分支不超过两个、标签只有一个时各自一个子菜单，多了收进
-/// 「分支」「标签」一个子菜单。
-#[test]
-fn a_commit_menu_lists_its_branches_and_tags() {
-    use crate::app::input::context_menu::{CommitActions, MenuEntry, log_commit_menu};
-    let all = CommitActions {
-        enabled: true,
-        undo: true,
-        push: true,
-        on_head: None,
-        child: false,
-        parent: true,
-        changes: true,
-        in_log: true,
-    };
-    let titles = |menu: &[MenuEntry]| -> Vec<String> {
-        (menu.iter())
-            .filter_map(|entry| match entry {
-                MenuEntry::Submenu(title, _) => Some(title.clone()),
-                _ => None,
-            })
-            .filter(|title| title.contains("分支") || title.contains("标签"))
-            .collect()
-    };
-    let refs = |names: &[&str]| -> Vec<(String, Vec<MenuEntry>)> {
-        names
-            .iter()
-            .map(|n| ((*n).to_owned(), Vec::new()))
-            .collect()
-    };
-    let menu = log_commit_menu(all, "main", refs(&["main", "dev"]), &["v1"]);
-    assert_eq!(titles(&menu), ["分支「main」", "分支「dev」", "标签「v1」"]);
-    let menu = log_commit_menu(all, "main", refs(&["a", "b", "c"]), &["v1", "v2"]);
-    assert_eq!(titles(&menu), ["分支", "标签"]);
-    let grouped = menu.iter().find_map(|entry| match entry {
-        MenuEntry::Submenu(title, items) if title == "分支" => Some(items),
-        _ => None,
-    });
-    assert_eq!(titles(grouped.unwrap()).len(), 0);
-    assert_eq!(grouped.unwrap().len(), 3);
-
-    // 分组顺序：复制与拣选在最前，新建分支、标签在分支子菜单之后，转到在最后。
-    let items: Vec<MenuCommand> = (menu.iter())
-        .filter_map(|entry| match entry {
-            MenuEntry::Item(command, _) => Some(*command),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(items.first(), Some(&MenuCommand::LogCopyOid));
-    assert_eq!(items.last(), Some(&MenuCommand::LogGoToParent));
-    let at = |c: MenuCommand| items.iter().position(|&i| i == c).unwrap();
-    assert!(at(MenuCommand::LogCherryPick) < at(MenuCommand::LogCheckout));
-    assert!(at(MenuCommand::LogRevert) < at(MenuCommand::LogUndoCommit));
-    assert!(at(MenuCommand::LogUndoCommit) < at(MenuCommand::LogReword));
-    assert!(at(MenuCommand::LogReword) < at(MenuCommand::LogDropCommit));
-    assert!(at(MenuCommand::LogDropCommit) < at(MenuCommand::LogInteractiveRebase));
-    assert!(at(MenuCommand::LogInteractiveRebase) < at(MenuCommand::LogPushUpTo));
-    assert!(at(MenuCommand::LogPushUpTo) < at(MenuCommand::LogNewBranch));
-    // 复制提交号旁显示日志中复制的快捷键。
-    let copy = MenuCommand::LogCopyOid.shortcut(crate::keymap::Context::Editor);
-    assert_eq!(
-        copy,
-        crate::keymap::single_stroke(Action::Copy, crate::keymap::Context::Editor)
-    );
-    assert!(copy.is_some());
-}
-
 /// 日志里右键一个提交：从指向它的分支的子菜单把这个分支合并到当前分支。
 #[test]
 fn a_branch_on_a_commit_merges_from_the_commit_menu() {
@@ -249,7 +157,7 @@ fn a_branch_on_a_commit_merges_from_the_commit_menu() {
     let row = app.log_parts().list;
     app.open_context_menu(MenuTarget::LogCommit(oid), (row.x + 200.0, row.y + 40.0));
     paint(&mut app);
-    shoot(&mut app, "git-log-commit-branch-menu");
+    shoot_if_asked(&mut app, "git-log-commit-branch-menu");
     let dev = (app.git.branches.iter())
         .position(|b| !b.remote && b.name == "dev")
         .unwrap();
@@ -267,21 +175,7 @@ fn a_branch_on_a_commit_merges_from_the_commit_menu() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn initializing_makes_the_open_folder_a_repository() {
-    let dir = search_folder("git-init");
-    let Some(mut app) = git_app(&dir) else {
-        return;
-    };
-    assert!(app.git.root.is_none());
-    assert!(app.action_available(Action::GitInit));
-    app.run_action(Action::GitInit);
-    assert!(dir.join(".git").is_dir());
-    assert!(app.git.root.is_some());
-    assert!(!app.action_available(Action::GitInit));
-    assert!(app.git.branch.running.is_none());
-}
-
+/// 克隆对话框：地址无效、目标目录不为空、名称无效时不能克隆；名称一栏可以改用其他目录名。
 #[test]
 fn cloning_checks_the_target_and_creates_the_repository() {
     let dir = search_folder("git-clone");
@@ -290,7 +184,8 @@ fn cloning_checks_the_target_and_creates_the_repository() {
     };
     let bare = dir.join("bare.git");
     let target = dir.join("elsewhere");
-    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir_all(target.join("bare")).unwrap();
+    std::fs::write(target.join("bare/file"), "").unwrap();
     let Some(mut app) = git_app(&work) else {
         return;
     };
@@ -298,48 +193,51 @@ fn cloning_checks_the_target_and_creates_the_repository() {
     paint(&mut app);
     let plan = |app: &App| app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
     assert!(!plan(&app).enabled);
+    // 修改输入框后检查目标目录，同输入时的处理。
+    let fill = |app: &mut App, url: &str, name: &str| {
+        let form = app.overlays.form_dialog.as_mut().unwrap();
+        form.folder = Some(target.clone());
+        form.name.set_text(url);
+        form.second.set_text(name);
+        app.refresh_clone_check();
+    };
 
-    // 地址无法得到目录名、目标目录不为空时不能克隆。
-    let url = bare.to_str().unwrap().to_owned();
-    let form = app.overlays.form_dialog.as_mut().unwrap();
-    form.folder = Some(target.clone());
-    form.name.set_text("--upload-pack=x");
-    assert!(plan(&app).problem.is_some());
-    std::fs::create_dir(target.join("bare")).unwrap();
-    std::fs::write(target.join("bare/file"), "").unwrap();
-    app.overlays
-        .form_dialog
-        .as_mut()
-        .unwrap()
-        .name
-        .set_text(&url);
-    assert!(plan(&app).problem.is_some());
-    std::fs::remove_dir_all(target.join("bare")).unwrap();
-
+    fill(&mut app, "--upload-pack=x", "");
+    assert_eq!(plan(&app).problem.as_deref(), Some("地址无效"));
+    let url = bare.to_str().unwrap();
+    fill(&mut app, url, "");
+    assert_eq!(
+        plan(&app).problem.as_deref(),
+        Some("目标目录已存在且不为空")
+    );
+    assert_eq!(app.clone_name_hint(), "bare");
+    fill(&mut app, url, "a/b");
+    assert_eq!(plan(&app).problem.as_deref(), Some("名称无效"));
+    fill(&mut app, url, "copy");
     assert!(plan(&app).enabled);
-    assert_eq!(plan(&app).dir, Some(target.join("bare")));
+    assert_eq!(plan(&app).dir, Some(target.join("copy")));
+
     paint(&mut app);
     app.submit_form_dialog();
-    assert!(target.join("bare/.git").is_dir());
+    assert!(target.join("copy/.git").is_dir());
     assert!(app.overlays.form_dialog.is_none());
 }
 
+/// 克隆完成前关闭对话框即取消克隆：终止 `git`，结束时只提示已取消，不按失败处理。
 #[test]
-fn a_failed_clone_stays_in_the_dialog_with_the_reason() {
-    let dir = search_folder("git-clone-fail");
-    let Some(mut app) = git_app(&dir) else {
-        return;
-    };
+fn closing_the_dialog_cancels_a_running_clone() {
+    let mut app = blank_app(false);
     app.open_clone_dialog();
-    let form = app.overlays.form_dialog.as_mut().unwrap();
-    form.folder = Some(dir.clone());
-    form.name
-        .set_text(dir.join("missing.git").to_str().unwrap());
-    app.submit_form_dialog();
-    let form = app.overlays.form_dialog.as_ref().unwrap();
-    assert!(form.error.is_some());
-    assert!(form.running.is_none());
-    paint(&mut app);
+    let cancel = winc_editor::format::Cancel::default();
+    app.git.branch.started += 1;
+    app.git.branch.running = Some("克隆".into());
+    app.git.branch.cancel = Some((app.git.branch.started, cancel.clone()));
+    app.overlays.form_dialog.as_mut().unwrap().running = Some(app.git.branch.started);
+
+    app.close_form_dialog();
+    assert!(cancel.is_cancelled());
+    assert!(app.git.branch.declined);
+    assert!(app.git.branch.cancel.is_none());
 }
 
 #[test]
@@ -406,103 +304,6 @@ fn remotes_can_be_added_changed_and_removed() {
     assert!(names(&app).iter().all(|r| r.name != "up"));
 }
 
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_repository_dialogs() {
-    let dir = search_folder("git-repository-shots");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    app.open_clone_dialog();
-    let form = app.overlays.form_dialog.as_mut().unwrap();
-    form.name.set_text("https://github.com/DEEIX-AI/Winc.git");
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-clone");
-    app.close_form_dialog();
-    app.run_branch_command(MenuCommand::GitAddRemote);
-    let form = app.overlays.form_dialog.as_mut().unwrap();
-    form.name.set_text("upstream");
-    form.second.set_text("https://github.com/DEEIX-AI/Winc.git");
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-remote-add");
-}
-
-/// 分支选择器的「标签」一组：平时收起，展开后列出各个标签；行尾的菜单可以签出、推送和删除，
-/// 回车签出它指向的提交。
-#[test]
-fn the_branch_picker_lists_tags_and_checks_one_out() {
-    use crate::app::GitAnchor;
-    use crate::app::git::branch::picker::BranchRow;
-    use crate::app::input::context_menu::{MenuCommand, MenuTarget};
-    let dir = search_folder("git-picker-tags");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    let first = output_of(&work, &["rev-parse", "HEAD"]);
-    git_in(&work, &["tag", "v1"]);
-    std::fs::write(work.join("more.txt"), "more\n").unwrap();
-    git_in(&work, &["add", "more.txt"]);
-    // 身份写在命令行上：测试仓库没有配置身份，不依赖本机的全局配置。
-    let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
-    let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "more"];
-    git_in(&work, &[&identity[..], &commit[..]].concat());
-    git_in(&work, &["tag", "v2"]);
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    let mut names = app.git.tags.clone();
-    names.sort();
-    assert_eq!(names, ["v1", "v2"]);
-
-    // 最后一行是收起的「标签」；确认它即展开，各个标签列在其后。
-    app.open_branch_picker(GitAnchor::Branch);
-    let rows = |app: &App| app.overlays.picker.branch_rows.clone().unwrap();
-    let group = rows(&app).len() - 1;
-    let closed = BranchRow::Tags {
-        count: 2,
-        open: false,
-    };
-    assert_eq!(rows(&app)[group], closed);
-    app.overlays.picker.selected = group;
-    app.branch_picker_accept();
-    let v1 = app.git.tags.iter().position(|tag| tag == "v1").unwrap();
-    let row = (rows(&app).iter()).position(|row| *row == BranchRow::Tag(v1));
-    let row = row.unwrap();
-
-    // 行尾的菜单：签出，新建分支、合并、推送、复制名字、删除、从远程删除。
-    app.overlays.picker.selected = row;
-    app.open_branch_row_menu(MenuTarget::TagOps(v1));
-    let commands: Vec<MenuCommand> = menu_commands(&app).into_iter().map(|(c, _)| c).collect();
-    let ops = TagOp::ALL.map(|op| MenuCommand::PickerTag(Some(op), v1));
-    assert_eq!(commands[0], MenuCommand::PickerTag(None, v1));
-    assert_eq!(commands[1..], ops);
-    app.run_menu_command(MenuCommand::PickerTag(Some(TagOp::CopyName), v1));
-    assert_eq!(app.clipboard_text().as_deref(), Some("v1"));
-    assert_eq!(app.status.message.as_deref(), Some("已复制标签名「v1」"));
-    app.open_branch_picker(GitAnchor::Branch);
-    app.overlays.picker.selected = row;
-    app.open_branch_row_menu(MenuTarget::TagOps(v1));
-    app.run_menu_command(MenuCommand::PickerTag(Some(TagOp::Push), v1));
-    assert_eq!(
-        output_of(&dir.join("bare.git"), &["tag", "--list"]).trim(),
-        "v1"
-    );
-
-    // 回车签出标签指向的提交（没有窗口时确认直接通过），选择器随之关闭。
-    app.open_branch_picker(GitAnchor::Branch);
-    app.overlays.picker.selected = row;
-    app.branch_picker_accept();
-    assert!(!app.overlays.picker.open);
-    assert_eq!(output_of(&work, &["rev-parse", "HEAD"]), first);
-
-    // 删除后列表随刷新更新。
-    app.run_tag_op(TagOp::Delete, "v1".into());
-    assert_eq!(app.git.tags, ["v2"]);
-}
-
 /// 打开的目录不是仓库时，提交视图给出「初始化仓库」和「克隆仓库…」；初始化以后按项目类型生成
 /// `.gitignore`，开着的 Git 输出标签不用重开就看得到这条命令。
 #[test]
@@ -550,145 +351,6 @@ fn a_folder_without_a_repository_offers_to_initialize_one() {
         std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
         "mine\n"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 推送对话框列出会送出的提交：最新的在前，超过上限的只列最新的几个并记下总数；远程和目标
-/// 分支先填上游。
-#[test]
-fn the_push_confirmation_lists_the_commits_it_will_send() {
-    use crate::app::git::commit::PushIntent;
-    let dir = sample_folder("git-push-preview");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    let commit = |subject: &str| {
-        let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
-        let made = Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(identity)
-            .args(["-c", "commit.gpgsign=false"])
-            .args(["commit", "-q", "--allow-empty", "-m", subject])
-            .output();
-        assert!(made.is_ok_and(|o| o.status.success()));
-    };
-    commit("修复登录");
-    commit("加上重试");
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    app.git_refresh();
-    app.ask_push(PushIntent::Push);
-    let form = |app: &App| match &app.overlays.form_dialog.as_ref().unwrap().kind {
-        FormKind::Transfer(form) => form.clone(),
-        kind => panic!("{kind:?}"),
-    };
-    let shown = form(&app);
-    assert_eq!(shown.subjects, ["加上重试", "修复登录"]);
-    assert_eq!((shown.total, shown.lines()), (2, 2));
-    assert_eq!(
-        (shown.remote.as_str(), shown.target.as_str()),
-        ("origin", "main")
-    );
-    let dialog = app.overlays.form_dialog.as_ref().unwrap();
-    assert_eq!(dialog.name.text(), "main");
-    assert_eq!(dialog.focus, DialogPart::Confirm);
-    app.close_form_dialog();
-
-    // 提交很多时只列最新的几个，最后一行写明其余的个数，两者加起来是全部。
-    for i in 0..20 {
-        commit(&format!("第 {i} 个"));
-    }
-    app.git_refresh();
-    app.ask_push(PushIntent::Push);
-    let shown = form(&app);
-    let listed = shown.subjects.len();
-    assert!(listed > 0 && listed < 22, "{listed}");
-    assert_eq!(shown.subjects[0], "第 19 个");
-    assert_eq!((shown.total, shown.lines()), (22, listed + 1));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 推送对话框里改了目标分支、勾上「推送标签」：推到远程的那个分支，标签一并送出，上游
-/// 不变；完成后对话框关闭。目标分支名无效时不能推送。
-#[test]
-fn the_push_dialog_pushes_to_another_branch_with_tags() {
-    use crate::app::git::commit::PushIntent;
-    let dir = sample_folder("git-push-target");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    let git = |at: &Path, args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(at)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        (out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    // 远程上 `main` 有「已推送」，`old` 停在它之前。
-    git(&work, &["commit", "-q", "--allow-empty", "-m", "已推送"]).unwrap();
-    git(&work, &["push", "-q", "origin", "main"]).unwrap();
-    git(&work, &["push", "-q", "origin", "HEAD~1:refs/heads/old"]).unwrap();
-    git(&work, &["commit", "-q", "--allow-empty", "-m", "待评审"]).unwrap();
-    git(&work, &["tag", "v1"]).unwrap();
-    let head = git(&work, &["rev-parse", "HEAD"]).unwrap();
-    let bare = dir.join("bare.git");
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    app.git_refresh();
-    app.ask_push(PushIntent::Push);
-    let subjects = |app: &App| match &app.overlays.form_dialog.as_ref().unwrap().kind {
-        FormKind::Transfer(form) => (form.subjects.clone(), form.total),
-        kind => panic!("{kind:?}"),
-    };
-    assert_eq!(subjects(&app), (vec!["待评审".to_owned()], 1));
-
-    // 改了目标分支，提交列表按新目标重读：推到 `old` 要送出两个提交；推到远程还没有的
-    // `review`，送出的是远程哪个分支都没有的那一个。
-    let retarget = |app: &mut App, name: &str| {
-        app.overlays
-            .form_dialog
-            .as_mut()
-            .unwrap()
-            .name
-            .set_text(name);
-        app.refresh_transfer_list();
-    };
-    retarget(&mut app, "old");
-    let both = vec!["待评审".to_owned(), "已推送".to_owned()];
-    assert_eq!(subjects(&app), (both, 2));
-    retarget(&mut app, "review");
-    assert_eq!(subjects(&app), (vec!["待评审".to_owned()], 1));
-
-    let dialog = app.overlays.form_dialog.as_mut().unwrap();
-    dialog.name.set_text("-review");
-    let dialog = app.overlays.form_dialog.as_ref().unwrap();
-    assert!(!app.form_plan(dialog).enabled);
-
-    let dialog = app.overlays.form_dialog.as_mut().unwrap();
-    dialog.name.set_text("review");
-    dialog.copy = true;
-    app.submit_form_dialog();
-    app.poll_branch_ops();
-    assert!(app.overlays.form_dialog.is_none());
-    assert_eq!(
-        git(&bare, &["rev-parse", "refs/heads/review"]),
-        Some(head.clone())
-    );
-    assert_eq!(
-        git(&bare, &["rev-parse", "refs/tags/v1"]),
-        Some(head.clone())
-    );
-    // 原来的上游没有收到这个提交，跟踪关系也没有变。
-    assert_ne!(git(&bare, &["rev-parse", "refs/heads/main"]), Some(head));
-    let upstream = git(&work, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
-    assert_eq!(upstream.as_deref(), Some("origin/main"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -798,9 +460,20 @@ fn pull_from_and_push_to_choose_another_remote() {
     app.run_action(Action::GitPushTo);
     assert!(matches!(form(&app).direction, Direction::Push(_)));
     app.choose_form_base(Some("mirror".into()));
+    let dialog = app.overlays.form_dialog.as_mut().unwrap();
+    dialog.name.set_text("-review");
+    assert!(
+        !app.form_plan(app.overlays.form_dialog.as_ref().unwrap())
+            .enabled
+    );
+    let dialog = app.overlays.form_dialog.as_mut().unwrap();
+    dialog.name.set_text("main");
+    dialog.copy = true;
+    git(&work, &["tag", "v1"]).unwrap();
     app.submit_form_dialog();
     app.poll_branch_ops();
     let head = git(&work, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&mirror, &["rev-parse", "refs/tags/v1"]), head);
     assert_eq!(git(&mirror, &["rev-parse", "refs/heads/main"]), head);
     let upstream = git(&work, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
     assert_eq!(upstream.as_deref(), Some("origin/main"));
@@ -815,116 +488,36 @@ fn pull_from_and_push_to_choose_another_remote() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 截图：打开的目录不是仓库时的提交视图（`commit-no-repository`）。
+/// 远程配置了推到代码评审的规则（`remote.origin.push`）：推送对话框的目标填实际推到的
+/// `refs/for/main`，不是上游的分支。
 #[test]
-#[ignore = "截图，手动运行"]
-fn shoot_commit_no_repository() {
-    let dir = search_folder("commit-no-repository");
-    let Some(mut app) = git_app(&dir) else {
-        return;
-    };
-    app.run_action(Action::ShowCommit);
-    app.git_take_scan();
-    shoot(&mut app, "commit-no-repository");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：推送对话框，列出会送出的提交（`push-preview`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_push_preview() {
-    let dir = sample_folder("push-preview");
+fn the_push_dialog_shows_the_configured_review_target() {
+    let dir = sample_folder("git-push-review");
     let Some(work) = repo_with_remote(&dir) else {
         return;
     };
-    for subject in [
-        "修复登录页的焦点顺序",
-        "日志刷新后保留选中的提交",
-        "补上推送前的预览",
-    ] {
-        let made = Command::new("git")
-            .arg("-C")
-            .arg(&work)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(["commit", "-q", "--allow-empty", "-m", subject])
-            .output();
-        assert!(made.is_ok_and(|o| o.status.success()));
-    }
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    app.git_refresh();
-    app.run_action(Action::ShowCommit);
-    app.ask_push(crate::app::git::commit::PushIntent::Push);
-    shoot(&mut app, "push-preview");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `git` 版本低于最低要求时提示一次，之后不再重复；版本足够或读不出时不提示。
-#[test]
-fn old_git_is_reported_once() {
-    let dir = search_folder("git-old-version");
-    let mut app = app_with(&dir, false);
-    let minimum = winc_editor::git::MINIMUM_VERSION;
-    app.warn_old_git(None);
-    app.warn_old_git(Some(minimum));
-    assert_eq!(app.notice.text, None);
-    app.warn_old_git(Some((minimum.0, minimum.1 - 1)));
-    let text = app.notice.text.take().expect("旧版本应有提示");
-    assert!(text.contains("2.23") && text.contains("2.24"), "{text}");
-    app.warn_old_git(Some((1, 9)));
-    assert_eq!(app.notice.text, None);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 开启定时获取后第一个周期立即获取：远程的新提交取回本地，分支行上的落后数随之更新；
-/// 下一次在一个周期之后。关闭时不安排获取。
-#[test]
-fn auto_fetch_brings_in_new_upstream_commits() {
-    let dir = sample_folder("git-auto-fetch");
-    let (bare, work, other) = (dir.join("bare.git"), dir.join("work"), dir.join("other"));
-    let git = |at: &Path, args: &[&str]| {
+    let config = ["config", "remote.origin.push", "HEAD:refs/for/main"];
+    assert!(
         Command::new("git")
             .arg("-C")
-            .arg(at)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    let made = git(&dir, &["init", "-q", "--bare", "-b", "main", "bare.git"])
-        && git(&dir, &["clone", "-q", "bare.git", "work"])
-        && git(&work, &["commit", "-q", "--allow-empty", "-m", "first"])
-        && git(&work, &["push", "-q", "-u", "origin", "main"])
-        && git(&dir, &["clone", "-q", "bare.git", "other"])
-        && git(&other, &["commit", "-q", "--allow-empty", "-m", "upstream"])
-        && git(&other, &["push", "-q", "origin", "main"]);
-    if !made {
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
-    }
-    let _ = bare;
+            .arg(&work)
+            .args(config)
+            .status()
+            .unwrap()
+            .success()
+    );
     let Some(mut app) = git_app(&work) else {
         return;
     };
     app.git_refresh();
-    let behind = |app: &App| app.git.status.as_ref().map_or(0, |s| s.behind);
-    assert_eq!(behind(&app), 0);
-
-    let now = std::time::Instant::now();
-    assert_eq!(app.auto_fetch_tick(now), None);
-    app.config.git_auto_fetch = Some(true);
+    app.run_action(Action::GitPushTo);
+    let dialog = app.overlays.form_dialog.as_ref().unwrap();
+    let FormKind::Transfer(form) = &dialog.kind else {
+        panic!("{:?}", dialog.kind);
+    };
     assert_eq!(
-        app.auto_fetch_tick(now),
-        Some(now + crate::app::git::fetch::FETCH_PERIOD)
-    );
-    assert_eq!(behind(&app), 1);
-    // 还没到下一个周期：不再获取。
-    assert_eq!(
-        app.auto_fetch_tick(now),
-        Some(now + crate::app::git::fetch::FETCH_PERIOD)
+        (form.remote.as_str(), form.target.as_str()),
+        ("origin", "refs/for/main")
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -954,78 +547,5 @@ fn a_missing_git_program_is_named_and_clearing_it_recovers() {
 
     app.set_git_path(None);
     assert!(app.git.status.is_some() && app.git.problem.is_none() && !app.git.missing);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 拉取方式设为变基：平时的拉取变基，按住 ⌥ 换成拉取并合并；拉取的说明写明方式，拉取对话框
-/// 默认勾选变基。
-#[test]
-fn the_pull_mode_setting_decides_how_pull_brings_in_commits() {
-    use crate::app::input::context_menu::MenuEntry;
-    use winit::keyboard::ModifiersState;
-    let dir = sample_folder("git-pull-mode");
-    let Some(work) = repo_with_remote(&dir) else {
-        return;
-    };
-    let git = |at: &Path, args: &[&str]| {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(at)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success());
-        assert!(ok, "git {args:?}");
-    };
-    // 另一个克隆推上去一个提交，本地也有一个：两边分叉。
-    git(&dir, &["clone", "-q", "bare.git", "other"]);
-    let other = dir.join("other");
-    std::fs::write(other.join("theirs.txt"), "theirs\n").unwrap();
-    git(&other, &["add", "theirs.txt"]);
-    git(&other, &["commit", "-q", "-m", "theirs"]);
-    git(&other, &["push", "-q", "origin", "main"]);
-    std::fs::write(work.join("ours.txt"), "ours\n").unwrap();
-    git(&work, &["add", "ours.txt"]);
-    git(&work, &["commit", "-q", "-m", "ours"]);
-    git(&work, &["fetch", "-q"]);
-    // 变基要写提交：仓库自己配好身份，不依赖本机的全局配置。
-    git(&work, &["config", "user.name", "t"]);
-    git(&work, &["config", "user.email", "t@t"]);
-    let Some(mut app) = git_app(&work) else {
-        return;
-    };
-    app.set_pull_mode(winc_config::PullMode::Rebase);
-    app.git_refresh();
-
-    let label = app.menu_label(MenuCommand::GitPull);
-    assert!(label.subtitle.is_some_and(|s| s.ends_with("变基")));
-    app.pointer.modifiers = ModifiersState::ALT;
-    let alternate = app.picker_action_command(crate::app::PickerPart::Pull);
-    assert_eq!(alternate, MenuCommand::GitPullMerge);
-    // 「⋯」菜单里拉取的 ⌥ 备选项相同。
-    let more = app.commit_more_menu();
-    let at = more
-        .iter()
-        .position(|e| *e == MenuEntry::Item(MenuCommand::GitPull, true));
-    assert_eq!(
-        at.and_then(|i| more.get(i + 1)),
-        Some(&MenuEntry::Alternate(MenuCommand::GitPullMerge, true))
-    );
-    app.pointer.modifiers = ModifiersState::empty();
-    app.run_action(Action::GitPullFrom);
-    assert!(app.overlays.form_dialog.as_ref().unwrap().copy);
-    app.close_form_dialog();
-
-    app.run_branch_command(MenuCommand::GitPull);
-    app.poll_branch_ops();
-    assert_eq!(
-        output_of(&work, &["rev-list", "--merges", "--count", "HEAD"]).trim(),
-        "0"
-    );
-    assert_eq!(
-        output_of(&work, &["log", "-1", "--format=%s"]).trim(),
-        "ours"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

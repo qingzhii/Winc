@@ -10,12 +10,13 @@ pub(super) fn draw_list(app: &mut App, frame: &mut Frame<'_>) {
     let Some(list) = app.terminal_tab_list() else {
         return;
     };
-    let p = app.palette;
-    let clip = list.intersect(app.layout.terminal);
+    let palette = std::sync::Arc::clone(&app.palette);
+    let p = &*palette;
+    let clip = list.intersect(app.active_terminal_dock_card());
     frame.rect_clipped(
         Rect::new(list.x, list.y, 1.0, list.h),
-        p.separator,
         0.0,
+        p.separator,
         clip,
     );
     draw_new(app, frame, list, clip);
@@ -71,14 +72,14 @@ pub(super) fn draw_list(app: &mut App, frame: &mut Frame<'_>) {
     }
     if let Some((i, y)) = lifted {
         let group = Rect::new(area.x, y, area.w, sizes[i]);
-        frame.rect_clipped(group, p.editor_bg, RADIUS_ROW, clip);
+        frame.surface_clipped(group, RADIUS_ROW, p.editor_bg, clip);
         draw_entry(app, frame, i, (area, y), clip, rename.as_mut());
     }
     app.terminal.rename = rename;
 }
 
 fn draw_new(app: &mut App, frame: &mut Frame<'_>, list: Rect, clip: Rect) {
-    let p = app.palette;
+    let p = &*app.palette;
     let row = Rect::new(
         list.x + TAB_GAP,
         list.y + TAB_GAP,
@@ -103,7 +104,7 @@ fn draw_new(app: &mut App, frame: &mut Frame<'_>, list: Rect, clip: Rect) {
     );
     let open = app.overlays.menu_button == Some(MenuButton::TerminalShells);
     if hovered || open {
-        frame.rect_clipped(group, p.hover, RADIUS_ROW, clip);
+        frame.rect_clipped(group, RADIUS_ROW, p.hover, clip);
     }
     icons::plus(
         frame,
@@ -135,8 +136,8 @@ fn draw_new(app: &mut App, frame: &mut Frame<'_>, list: Rect, clip: Rect) {
         if hovered || open {
             frame.rect_clipped(
                 Rect::new(menu.x, menu.y + TAB_GAP, 1.0, menu.h - TAB_GAP * 2.0),
-                p.separator,
                 0.0,
+                p.separator,
                 clip,
             );
         }
@@ -203,11 +204,11 @@ fn draw_group_head(app: &mut App, frame: &mut Frame<'_>, i: usize, row: Rect, cl
     if hit.w <= 0.0 || hit.h <= 0.0 {
         return;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     let active = i == app.terminal.active;
     let hovered = matches!(app.pointer.hover, Hover::TerminalHeader(HeaderHit::Tab(j) | HeaderHit::Close(j)) if i == j);
     if hovered {
-        frame.rect_clipped(row, p.hover, RADIUS_ROW, clip);
+        frame.rect_clipped(row, RADIUS_ROW, p.hover, clip);
     }
     let cy = row.y + row.h / 2.0;
     let color = if active { p.text } else { p.text_muted };
@@ -261,7 +262,7 @@ fn draw_pane_row(
     if hit.w <= 0.0 || hit.h <= 0.0 {
         return;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     let tab = &app.terminal.tabs[i];
     let focused = i == app.terminal.active && at == tab.pane_at();
     let Some(pane) = tab.split_order().get(at).copied() else {
@@ -275,15 +276,15 @@ fn draw_pane_row(
     let guide = p.indent_guide;
     frame.rect_clipped(
         Rect::new(trunk, row.y, 1.0, bottom - row.y),
-        guide,
         0.0,
+        guide,
         clip,
     );
-    frame.rect_clipped(Rect::new(trunk, cy, 6.0, 1.0), guide, 0.0, clip);
+    frame.rect_clipped(Rect::new(trunk, cy, 6.0, 1.0), 0.0, guide, clip);
     let body = Rect::new(row.x + 22.0, row.y, (row.w - 22.0).max(0.0), row.h);
     if focused || hovered {
         let color = if focused { p.selected } else { p.hover };
-        frame.rect_clipped(body, color, RADIUS_ROW, clip);
+        frame.rect_clipped(body, RADIUS_ROW, color, clip);
     }
     if let Some((_, field)) = rename.filter(|(rid, _)| *rid == id) {
         let field_rect = body.inset(2.0, 2.0);
@@ -302,7 +303,7 @@ fn draw_pane_row(
     }
     let number = (at + 1).to_string();
     let size = app.fonts.ui_small;
-    let number_w = frame.measure(FontKind::Ui, size, &number);
+    let number_w = frame.measure(Font::ui(size), &number);
     let x = body.x + 8.0;
     ui_text_small(
         frame,
@@ -337,15 +338,11 @@ fn draw_pane_row(
         text.intersect(clip),
     );
     // 有没看过的输出或程序在运行：名字后面一个小圆点，同没有拆分的条目。
-    let dot = match pane.unseen {
-        Some(true) => Some(p.error),
-        Some(false) => Some(p.accent),
-        None => pane.busy().map(|_| p.text_dim),
-    };
+    let dot = pane.mark().map(|mark| super::mark_color(p, mark));
     if let Some(color) = dot.filter(|_| !hovered) {
-        let w = frame.measure(FontKind::Ui, app.fonts.ui, &label);
+        let w = frame.measure(Font::ui(app.fonts.ui), &label);
         let dot = Rect::new(text.x + w + 6.0, cy - 2.0, 4.0, 4.0);
-        frame.rect_clipped(dot, color, 2.0, text.intersect(clip));
+        frame.rect_clipped(dot, 2.0, color, text.intersect(clip));
     }
     if hovered {
         let close = Rect::new(
@@ -375,15 +372,15 @@ fn draw_row(
         app.hits.terminal.push((hit, HeaderHit::Tab(i)));
         return;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     let tab = &app.terminal.tabs[i];
     let active = i == app.terminal.active;
     let hovered = matches!(app.pointer.hover, Hover::TerminalHeader(HeaderHit::Tab(j) | HeaderHit::Close(j)) if i == j);
     if active || hovered {
         frame.rect_clipped(
             row,
-            if active { p.selected } else { p.hover },
             RADIUS_ROW,
+            if active { p.selected } else { p.hover },
             clip,
         );
     }
@@ -424,16 +421,12 @@ fn draw_row(
             color,
             text.intersect(clip),
         );
-        let dot = match tab.unseen {
-            Some(true) => Some(p.error),
-            Some(false) => Some(p.accent),
-            None => tab.busy().map(|_| p.text_dim),
-        };
+        let dot = tab.group_mark().map(|mark| super::mark_color(p, mark));
         if let Some(color) = dot {
             frame.rect_clipped(
                 Rect::new(row.x + 5.0, row.y + row.h / 2.0 - 2.0, 4.0, 4.0),
-                color,
                 2.0,
+                color,
                 clip,
             );
         }

@@ -52,7 +52,7 @@ impl App {
     pub(in crate::app) fn diff_gutter_at(&self, x: f32, y: f32) -> Option<DocumentId> {
         let doc = self.editor.active()?;
         let view = doc.diff.as_deref()?;
-        let parts = crate::app::diff_parts(self.layout.editor, view, self.metrics.cell);
+        let parts = self.diff_parts(view);
         if y < parts.body.y {
             return None;
         }

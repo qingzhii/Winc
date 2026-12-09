@@ -4,25 +4,29 @@
 //! 文档，可以直接编辑，随编辑重新比较（见 [`App::sync_diff_source`]）；比较选中部分或未命名的
 //! 文档时右侧是发起比较时的快照，只读。读取和比较在后台进行。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ropey::Rope;
-use winc_editor::diff_view::{DiffSide, DiffView, RIGHT};
+use winc_editor::diff_view::{BlameSource, DiffSide, DiffView};
+use winc_editor::format::Cancel;
 use winc_editor::{Document, Encoding, LARGE_FILE, PreviewKind};
 use winc_i18n::t;
 
 use super::*;
 
+use crate::app::git::log::{revision_text, worktree_text};
 use crate::app::scroll::set_scroll_line;
 
 /// 比较时放在左侧、作为参照的内容。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Reference {
     /// 剪贴板中的文字。
     Clipboard,
     /// 磁盘上已保存的版本。
     Saved,
+    /// 指定分支或标签中的版本（参数为显示名称）。
+    Branch(String),
 }
 
 /// 参照内容的来源：剪贴板中的文字在界面线程上取出，已保存的版本在后台读取。
@@ -67,7 +71,7 @@ impl Default for Comparing {
 
 /// 文档 `doc` 是否有可以比较的文字：已读取的文本，不是图片、表格工作簿、差异、日志、阅读或
 /// 终端标签。
-fn comparable(doc: &Document) -> bool {
+pub(in crate::app) fn comparable(doc: &Document) -> bool {
     let workbook = doc.table.is_some() && doc.preview_kind() != Some(PreviewKind::Table);
     doc.holds_file_text()
         && doc.picture.is_none()
@@ -110,6 +114,88 @@ impl App {
         };
         let encoding = doc.encoding;
         self.compare_active(Reference::Saved, Left::File(path, encoding));
+    }
+
+    /// 打开分支选择器，将当前标签页对应的文件与选中的分支或标签比较。
+    pub(in crate::app) fn git_compare_active_with_branch(&mut self) {
+        let Some(path) = self.editor.active().and_then(|d| d.path.clone()) else {
+            self.flash(t!("git-no-file-in-tab"));
+            return;
+        };
+        self.open_compare_branch_picker(path);
+    }
+
+    /// 打开分支选择器，选择要与文件 `path` 比较的本地分支、远程分支或标签。
+    pub(in crate::app) fn open_compare_branch_picker(&mut self, path: PathBuf) {
+        let Some((root, path)) = self.repo_of(&path) else {
+            self.flash(match self.git.root {
+                Some(_) => t!("git-file-outside-repository"),
+                None => t!("git-not-a-repository"),
+            });
+            return;
+        };
+        if self.git.root.as_deref() != Some(root.as_path())
+            && let Some(index) = self.git.repositories.iter().position(|r| *r == root)
+        {
+            self.git_switch_repository(index);
+        }
+        self.overlays.picker.compare_file = Some((root, path));
+        self.open_branch_picker(crate::app::GitAnchor::Compare);
+    }
+
+    /// 在后台将仓库 `root` 中的文件 `path` 与版本 `rev`（显示名为 `label`）比较。
+    ///
+    /// 文件已在编辑器中打开时使用缓冲区中的当前内容（含未保存修改），否则从磁盘读取。
+    pub(in crate::app) fn compare_file_with_branch(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        rev: String,
+        label: String,
+    ) {
+        let name = winc_editor::display_name(&path).into_owned();
+        let right_title = self.relative_path(&path).unwrap_or_else(|| name.clone());
+        let open = self.editor.documents.iter().find(|d| {
+            d.path
+                .as_deref()
+                .is_some_and(|p| p == path.as_path() || winc_editor::same_folder(p, &path))
+                && comparable(d)
+        });
+        let (right_buffer, language) = match open {
+            Some(doc) => match doc.text().rope() {
+                Some(rope) => (
+                    Some((rope.clone(), doc.revision)),
+                    doc.highlighter.language(),
+                ),
+                None => {
+                    self.flash(t!("editor-large-cannot-compare"));
+                    return;
+                }
+            },
+            None => (None, winc_syntax::detect(&name)),
+        };
+        let sender = self.caches.compares.results.0.clone();
+        self.spawn_git(UserEvent::Compared, move |tool| {
+            let view = tool
+                .map_err(|e| crate::app::git::unusable(&e))
+                .and_then(|git| {
+                    compare_branch(
+                        &git,
+                        &root,
+                        &path,
+                        (&rev, &label),
+                        (&name, &right_title),
+                        right_buffer,
+                        language,
+                    )
+                });
+            let _ = sender.send(Compared {
+                reference: Reference::Branch(label),
+                selection: false,
+                name,
+                view,
+            });
+        });
     }
 
     /// 当前标签是否有可以比较的文字；没有时说明原因。
@@ -199,7 +285,7 @@ impl App {
                 }
             };
             if view.is_identical() {
-                self.flash(match (compared.reference, compared.selection) {
+                self.flash(match (&compared.reference, compared.selection) {
                     (Reference::Clipboard, true) => {
                         t!("editor-compare-clipboard-identical-selection").to_owned()
                     }
@@ -207,12 +293,18 @@ impl App {
                         t!("editor-compare-clipboard-identical", name = name)
                     }
                     (Reference::Saved, _) => t!("editor-compare-saved-identical", name = name),
+                    (Reference::Branch(branch), _) => {
+                        t!("git-compare-branch-identical", name = name, branch = branch)
+                    }
                 });
                 continue;
             }
-            let title = match compared.reference {
+            let title = match &compared.reference {
                 Reference::Clipboard => t!("editor-compare-clipboard-title", name = name),
                 Reference::Saved => t!("editor-compare-saved-title", name = name),
+                Reference::Branch(branch) => {
+                    t!("git-compare-branch-title", name = name, branch = branch)
+                }
             };
             let index = self.show_compare(&title, view);
             // 比较期间文档又改了：右侧换成文档现在的内容。
@@ -224,13 +316,12 @@ impl App {
     /// 返回该标签的序号。
     pub(in crate::app) fn show_compare(&mut self, title: &str, view: DiffView) -> usize {
         let index = self.editor.show_diff(title, view);
-        let doc = &mut self.editor.documents[index];
-        let first = doc.diff.as_deref().and_then(|v| v.hunk_rows[RIGHT].first());
-        if let Some(row) = first.map(|r| r.start) {
-            set_scroll_line(doc, row.saturating_sub(3) as f64);
-        }
         self.focus = Focus::Editor;
         self.relayout();
+        // 固定在顶部的行按刚排好的版面计算。
+        if let Some(top) = self.diff_hunk_scroll(index, 0) {
+            set_scroll_line(&mut self.editor.documents[index], top);
+        }
         self.clamp_scroll();
         self.request_redraw();
         index
@@ -259,5 +350,40 @@ fn compare(
     let new = DiffSide::new(right.title, &right.text.to_string(), path, language);
     let mut view = DiffView::new(old, new);
     view.source = right.source.map(|(_, revision)| revision);
+    Ok(view)
+}
+
+/// 在后台读取文件在指定分支中的内容并与当前内容构造并排差异。
+fn compare_branch(
+    git: &winc_editor::git::Git,
+    root: &Path,
+    path: &Path,
+    (rev, label): (&str, &str),
+    (name, right_title): (&str, &str),
+    right_buffer: Option<(Rope, u64)>,
+    language: &'static winc_syntax::Language,
+) -> Result<DiffView, String> {
+    let cancel = Cancel::default();
+    let old_text = revision_text(git, (root, rev, path), name, &cancel)?
+        .ok_or_else(|| t!("git-compare-branch-missing", name = name, branch = label))?;
+    let (new_text, revision) = match right_buffer {
+        Some((rope, revision)) => (rope.to_string(), Some(revision)),
+        None => (worktree_text(path, name)?, None),
+    };
+    let blame = |rev: Option<&str>| BlameSource {
+        root: root.to_path_buf(),
+        path: path.to_path_buf(),
+        rev: rev.map(str::to_owned),
+    };
+    let old_side =
+        DiffSide::new(label.to_owned(), &old_text, None, language).with_blame(blame(Some(rev)));
+    let right_path = revision.map(|_| path.to_path_buf());
+    let new_side = DiffSide::new(right_title.to_owned(), &new_text, right_path, language)
+        .with_blame(blame(None));
+    let mut view = DiffView::new(old_side, new_side);
+    view.source = revision;
+    if revision.is_none() {
+        view.snapshot_path = Some(path.to_path_buf());
+    }
     Ok(view)
 }

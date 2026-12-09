@@ -9,43 +9,165 @@ use winc_editor::DocumentId;
 use winc_i18n::t;
 use winc_vim::command::ENTRIES;
 use winc_vim::{Focusing, Kind, Mode, Support};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use super::shared;
 use crate::app::{App, Focus};
 use crate::keymap::Action;
 
-/// 焦点所在的位置是否为可以用 Vim 的按键移动的列表：文件树、搜索结果、大纲、改动列表。
-fn is_list(focus: Focus) -> bool {
-    matches!(
-        focus,
-        Focus::Tree | Focus::Results | Focus::Outline | Focus::CommitList
-    )
+/// Vim 模式下文件树中的文件操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeAction {
+    /// 在选中的目录（选中文件时为其所在的目录）中新建文件。
+    NewFile,
+    /// 在选中的目录中新建目录。
+    NewFolder,
+    /// 重命名选中的项。
+    Rename,
+    /// 删除选中的各项（先询问）。
+    Delete,
+    /// 在选中的目录中查找。
+    FindInFolder,
+    /// 打开文件树的过滤框。
+    Filter,
+    /// 开始或结束可视选择：之后的移动扩展选区。
+    Visual,
+}
+
+impl TreeAction {
+    /// 返回命令一览中的说明，与右键菜单中的同一项相同。
+    fn label(self) -> &'static str {
+        use crate::app::input::context_menu::MenuCommand;
+        match self {
+            TreeAction::NewFile => MenuCommand::NewFile.label(),
+            TreeAction::NewFolder => MenuCommand::NewFolder.label(),
+            TreeAction::Rename => MenuCommand::Rename.label(),
+            TreeAction::Delete => MenuCommand::Delete.label(),
+            TreeAction::FindInFolder => MenuCommand::FindInFolder.label(),
+            TreeAction::Filter => t!("workspace-tree-filter"),
+            TreeAction::Visual => t!("workspace-tree-visual"),
+        }
+    }
+}
+
+/// 文件树中文件操作的按键，沿用 netrw 的约定：`%` 新建文件、`d` 新建目录、`R` 重命名、
+/// `D` 删除；`/` 在选中的目录中查找。`f` 按名称筛选，同 nvim-tree；`v` `V` 可视选择，之后的
+/// 文件操作作用于选中的各项。
+const TREE_KEYS: [(char, TreeAction); 8] = [
+    ('%', TreeAction::NewFile),
+    ('d', TreeAction::NewFolder),
+    ('R', TreeAction::Rename),
+    ('D', TreeAction::Delete),
+    ('/', TreeAction::FindInFolder),
+    ('f', TreeAction::Filter),
+    ('v', TreeAction::Visual),
+    ('V', TreeAction::Visual),
+];
+
+/// Vim 模式下按方向键移动的位置：列表与只读的视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    /// 文件树。
+    Tree,
+    /// 搜索结果。
+    Results,
+    /// 大纲。
+    Outline,
+    /// 改动列表。
+    Changes,
+    /// Git 日志与文件历史：在标签页中或 Git 面板中。
+    Log,
+    /// 普通模式中的「在文件中查找」对话框：字母键在结果中移动，不输入查询。
+    Dialog,
+    /// 辅助栏的「搜索」标签中的查找结果。
+    Dock,
+    /// 编辑区中不显示文字、Vim 层不处理的视图：只读的预览、PDF、表格、十六进制视图等。只上下
+    /// 移动和翻页。
+    View,
 }
 
 impl App {
-    /// Vim 模式下把列表中的按键 `key` 换成对应的方向键并交给列表处理，返回按键是否已处理。
+    /// 返回焦点所在、可以用 Vim 的按键移动的位置；不是这类位置时返回 `None`。
+    fn vim_listed(&self) -> Option<Listed> {
+        match self.focus {
+            Focus::Tree => Some(Listed::Tree),
+            Focus::Results => Some(Listed::Results),
+            Focus::Outline => Some(Listed::Outline),
+            Focus::CommitList => Some(Listed::Changes),
+            Focus::SearchDialog | Focus::SearchMask if self.search_dialog_normal() => {
+                Some(Listed::Dialog)
+            }
+            Focus::SearchDock => Some(Listed::Dock),
+            Focus::GitPanel if self.log_active() => Some(Listed::Log),
+            Focus::Editor if self.log_active() && !self.git.panel.docked => Some(Listed::Log),
+            Focus::Editor
+                if self
+                    .editor
+                    .active()
+                    .is_some_and(|doc| !doc.shows_text() && !doc.terminal)
+                    && !self.vim_applies()
+                    && !self.diff_active()
+                    && !self.combined_active() =>
+            {
+                Some(Listed::View)
+            }
+            _ => None,
+        }
+    }
+
+    /// Vim 模式下把列表或只读视图中的按键 `key` 换成对应的方向键并交给原有的处理，返回按键
+    /// 是否已处理。
     ///
-    /// `j` `k` 上下移动，`gg` `G` 到首尾，`h` `l` 收起展开，`o` 打开；`Ctrl-W` 之后的 `h` `l`
-    /// `j` `k` `w` 移动焦点。其余的按键不处理。
+    /// `j` `k` 上下移动，`gg` `G` 到首尾，`Ctrl-D` `Ctrl-U` `Ctrl-F` `Ctrl-B` 翻页；列表中另有
+    /// `o` 打开，可以折叠的列表中另有 `h` `l` 收起展开，文件树中另有文件操作（见
+    /// [`TREE_KEYS`]）。普通模式中的查找对话框里 `i` `a` 回到输入，`I` `A` 回到输入的开头、
+    /// 末尾，其余字符不输入。`Ctrl-W` 之后的 `h` `l` `j` `k` `w` 移动焦点。其余的按键不处理。
     pub(in crate::app) fn vim_list_key(&mut self, key: &Key, base: &str) -> bool {
-        let (focus, modifiers) = (self.focus, self.pointer.modifiers);
+        let modifiers = self.pointer.modifiers;
+        let listed = self.vim_listed();
         let mac = cfg!(target_os = "macos");
-        let ctrl_w = winc_vim::Key::ctrl('w');
-        let takes_ctrl_w = super::claims(ctrl_w, mac, &self.config.vim_handle_keys);
+        let handle = &self.config.vim_handle_keys;
+        let claims = |c: char| super::claims(winc_vim::Key::ctrl(c), mac, handle);
         let Some(state) = &mut self.vim else {
             return false;
         };
         let prefix = state.list_prefix.take();
-        if !is_list(focus) || modifiers.super_key() || modifiers.alt_key() {
+        let Some(listed) = listed.filter(|_| !modifiers.super_key() && !modifiers.alt_key()) else {
             return false;
-        }
+        };
         let Key::Character(text) = key else {
             return false;
         };
         let typed = text.chars().next().unwrap_or(' ');
-        let named = match (prefix, modifiers.control_key(), typed) {
-            (Some('w'), _, _) => {
+        let ctrl = modifiers.control_key();
+        if listed == Listed::Tree
+            && prefix.is_none()
+            && !ctrl
+            && let Some(&(_, action)) = TREE_KEYS.iter().find(|(key, _)| *key == typed)
+        {
+            self.vim_tree_action(action);
+            return true;
+        }
+        if listed == Listed::Dialog
+            && prefix.is_none()
+            && !ctrl
+            && matches!(typed, 'i' | 'a' | 'I' | 'A')
+        {
+            let query = &mut self.search_dialog.query;
+            match typed {
+                'I' => query.set_caret(0, false),
+                'A' => query.set_caret(query.text().len(), false),
+                _ => {}
+            }
+            self.search_dialog.vim_normal = false;
+            self.reset_blink();
+            self.request_redraw();
+            return true;
+        }
+        let list = listed != Listed::View;
+        let folds = !matches!(listed, Listed::View | Listed::Dialog | Listed::Dock);
+        let named = match (prefix, ctrl, base) {
+            (Some('w'), ..) => {
                 let focusing = match base {
                     "h" => Some(Focusing::Left),
                     "l" => Some(Focusing::Right),
@@ -59,39 +181,109 @@ impl App {
                 }
                 return true;
             }
-            // `Ctrl-W` 的归属与编辑区相同。
-            (_, true, _) if base == "w" && takes_ctrl_w => {
+            // `Ctrl` 键的归属与编辑区相同。
+            (_, true, "w") if claims('w') => {
                 state.list_prefix = Some('w');
                 return true;
             }
+            (None, true, "d") if claims('d') => NamedKey::PageDown,
+            (None, true, "f") if claims('f') => NamedKey::PageDown,
+            (None, true, "u") if claims('u') => NamedKey::PageUp,
+            (None, true, "b") if claims('b') => NamedKey::PageUp,
             (_, true, _) => return false,
-            (Some('g'), _, 'g') => NamedKey::Home,
-            (Some('g'), _, _) => return true,
-            (None, _, 'g') => {
+            (Some('g'), _, _) if typed == 'g' => NamedKey::Home,
+            (Some('g'), ..) => return true,
+            (None, ..) if typed == 'g' => {
                 state.list_prefix = Some('g');
                 return true;
             }
-            (None, _, 'j') => NamedKey::ArrowDown,
-            (None, _, 'k') => NamedKey::ArrowUp,
-            (None, _, 'h') => NamedKey::ArrowLeft,
-            (None, _, 'l') => NamedKey::ArrowRight,
-            (None, _, 'G') => NamedKey::End,
-            (None, _, 'o') => NamedKey::Enter,
+            (None, ..) => match typed {
+                'j' => NamedKey::ArrowDown,
+                'k' => NamedKey::ArrowUp,
+                'G' => NamedKey::End,
+                'h' if folds => NamedKey::ArrowLeft,
+                'l' if folds => NamedKey::ArrowRight,
+                'o' if list => NamedKey::Enter,
+                // 普通模式中的对话框不输入查询。
+                _ => return listed == Listed::Dialog,
+            },
             _ => return false,
         };
         let key = Key::Named(named);
-        match focus {
-            Focus::Tree => self.on_key_tree(&key),
-            Focus::Results => self.results_key(&key),
-            Focus::Outline => self.outline_key(&key),
-            _ => self.commit_list_key(&key),
+        // 换成的方向键不带原按键的修饰键（例如 `G` 带来的 `Shift` 不应扩选，
+        // `Ctrl-D` 带来的 `Ctrl` 不应算作组合键）；文件树的可视选择中带 `Shift`，扩展选区。
+        let visual = listed == Listed::Tree && state.tree_visual;
+        self.pointer.modifiers = match visual {
+            true => ModifiersState::SHIFT,
+            false => ModifiersState::empty(),
+        };
+        match listed {
+            Listed::Tree => self.on_key_tree(&key),
+            Listed::Results => self.results_key(&key),
+            Listed::Outline => self.outline_key(&key),
+            Listed::Changes => self.commit_list_key(&key),
+            Listed::Log => self.log_key(&key),
+            Listed::Dialog | Listed::Dock => self.search_list_key(&key),
+            Listed::View => {
+                let event = crate::app::input::keyboard::EditorKey {
+                    key: &key,
+                    text: None,
+                    repeat: false,
+                };
+                self.on_key_editor(&event, false);
+            }
+        }
+        self.pointer.modifiers = modifiers;
+        self.request_redraw();
+        true
+    }
+
+    /// 执行文件树中的文件操作 `action`，作用于选中的行。
+    fn vim_tree_action(&mut self, action: TreeAction) {
+        match action {
+            TreeAction::NewFile => self.start_new_entry(false),
+            TreeAction::NewFolder => self.start_new_entry(true),
+            TreeAction::Rename => {
+                self.run_action(Action::RenameFile);
+            }
+            TreeAction::Delete => {
+                self.end_tree_visual();
+                self.run_action(Action::DeleteFile);
+            }
+            TreeAction::FindInFolder => {
+                self.run_action(Action::FindInFolder);
+            }
+            TreeAction::Filter => self.open_tree_filter(),
+            TreeAction::Visual if self.end_tree_visual() => {}
+            TreeAction::Visual => {
+                // 从选中的行开始：它成为扩展选区的起点。
+                if let Some(ws) = &mut self.editor.workspace {
+                    ws.select(ws.selected.or((!ws.rows().is_empty()).then_some(0)));
+                }
+                if let Some(state) = &mut self.vim {
+                    state.tree_visual = true;
+                }
+            }
         }
         self.request_redraw();
+    }
+
+    /// 结束文件树的可视选择，选区收回到当前行；返回之前是否在可视选择中。
+    pub(in crate::app) fn end_tree_visual(&mut self) -> bool {
+        let Some(state) = self.vim.as_mut().filter(|state| state.tree_visual) else {
+            return false;
+        };
+        state.tree_visual = false;
+        if let Some(ws) = &mut self.editor.workspace {
+            ws.select(ws.selected);
+        }
         true
     }
 
     /// 把焦点移到侧栏、编辑区或终端。
     pub(super) fn vim_focus(&mut self, focusing: Focusing) {
+        use crate::app::terminal::Dock;
+
         let editor = self.editor.active.is_some();
         let to_editor = |app: &mut App| {
             if editor {
@@ -109,9 +301,16 @@ impl App {
                 self.run_action(Action::ToggleTerminal);
             }
             Focusing::Down => {}
-            // 依次轮换：侧栏、编辑区、已打开的终端。
-            Focusing::Next if in_editor && self.terminal.open => {
+            // 依次轮换：侧栏、编辑区、可见的默认面板和另一侧面板。
+            Focusing::Next if in_editor && self.terminal.dock_visible(Dock::Primary) => {
                 self.run_action(Action::ToggleTerminal);
+            }
+            Focusing::Next
+                if self.terminal.dock_visible(Dock::Other)
+                    && (in_editor
+                        || (in_terminal && self.terminal_action_dock() == Dock::Primary)) =>
+            {
+                self.focus_terminal_dock(Dock::Other);
             }
             Focusing::Next if in_editor || in_terminal => {
                 self.run_action(Action::FocusSidebar);
@@ -185,8 +384,11 @@ impl App {
         true
     }
 
-    /// 各窗口共用的历史为空时，读入状态文件中的命令行历史与查找历史。
-    pub(super) fn vim_restore_history(&mut self) {
+    /// 各窗口共用的历史为空时，读入状态文件中的命令行历史与查找历史；Vim 模式关闭时不做任何事。
+    pub(crate) fn vim_restore_history(&mut self) {
+        if self.vim.is_none() {
+            return;
+        }
         let mut shared = shared();
         if shared.search_history().is_empty() && shared.command_history().is_empty() {
             let (searches, commands) = (&self.state.vim_searches, &self.state.vim_commands);
@@ -356,6 +558,22 @@ fn help_text() -> String {
         };
     }
     let _ = writeln!(out, ":>  :<  :&  :&&  :#");
+    let _ = writeln!(out, "\n{}\n", t!("editor-vim-help-lists"));
+    let lists = [
+        ("j k", t!("editor-vim-help-list-move")),
+        ("gg G", t!("editor-vim-help-list-ends")),
+        ("<C-d> <C-u>", t!("editor-vim-help-list-page")),
+        ("h l", t!("editor-vim-help-list-fold")),
+        ("o <CR>", t!("editor-vim-help-list-open")),
+        ("<C-w>{hjklw}", t!("editor-vim-help-list-focus")),
+    ];
+    for (keys, what) in lists {
+        let _ = writeln!(out, "{keys:<14}{what}");
+    }
+    let _ = writeln!(out, "\n{}\n", t!("editor-vim-help-tree"));
+    for (key, action) in TREE_KEYS {
+        let _ = writeln!(out, "{key:<14}{}", action.label());
+    }
     let _ = writeln!(out, "\n{}\n", t!("editor-vim-help-options"));
     for (name, short) in winc_vim::option_list() {
         let _ = if name == short {

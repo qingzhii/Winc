@@ -68,12 +68,20 @@ pub(super) const SWITCH_SLIDE: Duration = TAB_SLIDE;
 pub(super) const POPUP_IN: Duration = Duration::from_millis(150);
 /// 位置浮窗消失的动画时长（取自调参）：短于 [`POPUP_IN`]，浮窗在原位置淡出。
 pub(super) const POPUP_OUT: Duration = Duration::from_millis(110);
+/// 拖动预览中的块时浮层抬起（阴影加深、上移）的时长（取自调参）：短于 [`TREE_ANIMATION`]，
+/// 按下后浮层立即与原位置分开，不推迟拖动的反馈。
+pub(crate) const BLOCK_LIFT: Duration = Duration::from_millis(120);
+/// 拖动放下后各块、各列表项滑到新位置的时长（取自调参）：长于 [`MARKDOWN_MOTION`]，
+/// 移动距离可达数屏，过短时难以分辨被移动的内容去了哪里。
+pub(crate) const DROP_SLIDE: Duration = Duration::from_millis(200);
 /// 可编辑的预览重排后各块滑到新位置、新显示的标记淡入的时长，取 [`TREE_ANIMATION`]。
 pub(crate) const MARKDOWN_MOTION: Duration = TREE_ANIMATION;
 /// PDF 预览与图片预览缩放、PDF 缩略图栏滑入滑出的时长，取 [`TREE_ANIMATION`]。
 pub(crate) const PDF_MOTION: Duration = TREE_ANIMATION;
 /// LaTeX 预览右上角编译状态随文字变宽、变窄的时长，取 [`TREE_ANIMATION`]。
 pub(crate) const LATEX_STATUS_MOTION: Duration = TREE_ANIMATION;
+/// 对话框主按钮随文字（例如连接的进度）变宽、变窄的时长，取 [`TREE_ANIMATION`]。
+pub(crate) const CONFIRM_MOTION: Duration = TREE_ANIMATION;
 /// 设置浮层出现的时长（取自调参）：卡片面积远大于小浮窗，时长相应加长。
 pub(super) const DIALOG_IN: Duration = Duration::from_millis(220);
 /// 设置浮层消失的时长（取自调参），短于 [`DIALOG_IN`]。
@@ -102,17 +110,17 @@ pub struct CardFx {
     /// 出现（`true`）或消失的动画；不在动画中时为 `None`。
     pub motion: Option<(bool, Clock)>,
     /// 最近一帧绘制的卡片（位置为逻辑像素，不含阴影），用于关闭后的淡出。
-    pub shot: Option<(winc_render::Rect, winc_render::Snapshot)>,
+    pub shot: Option<(cpui_render::Rect, cpui_render::Capture)>,
     /// 淡入途中存放卡片下方内容（连同阴影）的缓冲，每帧复用；淡入结束后释放。
-    pub base: Option<winc_render::Snapshot>,
+    pub base: Option<cpui_render::Capture>,
     /// 卡片开着换了一页（见 [`App::turn_card`]）时，换页之前的画面及其淡出的时钟；保留到新
     /// 的一页淡入结束。
-    pub turning: Option<(Clock, winc_render::Rect, winc_render::Snapshot)>,
+    pub turning: Option<(Clock, cpui_render::Rect, cpui_render::Capture)>,
 }
 
 impl CardFx {
     /// 卡片已关闭且正在淡出时，返回动画时钟、卡片位置和最后一帧的卡片画面。
-    pub fn closing(&self) -> Option<(Clock, winc_render::Rect, &winc_render::Snapshot)> {
+    pub fn closing(&self) -> Option<(Clock, cpui_render::Rect, &cpui_render::Capture)> {
         match (self.motion, &self.shot) {
             (Some((false, clock)), Some((rect, shot))) if !self.shown => Some((clock, *rect, shot)),
             _ => None,
@@ -160,6 +168,11 @@ impl Card {
     }
 }
 
+/// 把未加缓动的进度 `t`（0 到 1）换算为三次缓出（先快后慢）的进度。
+pub(super) fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
 /// 一段动画的时钟：从开始起经过 `duration` 结束，进度按三次缓出（先快后慢）计算。
 #[derive(Debug, Clone, Copy)]
 pub struct Clock {
@@ -200,7 +213,7 @@ impl Clock {
 
     /// 返回应用缓出曲线之后的进度：0 表示刚开始，1 表示已结束。
     pub fn progress(&self) -> f32 {
-        1.0 - (1.0 - self.linear()).powi(3)
+        ease_out(self.linear())
     }
 
     /// 返回未加缓动的进度（经过的时间占时长的比例）：0 表示刚开始，1 表示已结束。
@@ -374,10 +387,10 @@ impl App {
         self.git.commit.names.settle();
         self.panels.global.names.settle();
         settle(&mut self.git.commit.shift, |s| s.clock);
-        settle(&mut self.git.commit.actions_slide, |s| s.1);
         settle(&mut self.git.context_row.motion, |m| m.1);
         settle(&mut self.git.commit.motion, |m| m.clock);
         settle(&mut self.git.log.branches_motion, |m| m.1);
+        settle(&mut self.git.log.details_motion, |m| m.1);
         settle(&mut self.git.log.branch_fold, |m| m.clock);
         settle(&mut self.git.log.details_fold, |m| m.clock);
         settle(&mut self.git.log.panel_fold, |m| m.clock);
@@ -419,6 +432,9 @@ impl App {
         settle(&mut self.preview.picture_view.zoom_motion, |m| m.clock);
         settle(&mut self.preview.pdf.strip_motion, |m| m.1);
         settle(&mut self.preview.latex.status_motion, |m| m.2);
+        if let Some(dialog) = &mut self.overlays.form_dialog {
+            settle(&mut dialog.confirm_motion, |m| m.2);
+        }
         settle(&mut self.preview.pdf.tools.motion, |m| m.1);
         settle(&mut self.overlays.picker.fold, |f| f.clock);
         if self.overlays.picker.places_in.is_some_and(|c| c.done()) {
@@ -428,10 +444,7 @@ impl App {
             self.git.branch.finished = None;
         }
         settle(&mut self.overlays.picker.places_out, |g| g.clock);
-        if self.notice.entering.is_some_and(|c| c.done()) {
-            self.notice.entering = None;
-        }
-        settle(&mut self.notice.leaving, |g| g.clock);
+        self.notices.settle();
         settle(&mut self.diff.fade, |f| f.clock);
         if self.diff.pulse.is_some_and(|c| c.done()) {
             self.diff.pulse = None;
@@ -464,8 +477,11 @@ impl App {
         self.tabs.closing.retain(|g| !g.clock.done());
         self.tabs.opening.retain(|(_, c)| !c.done());
         self.terminal.strip.settle();
-        settle(&mut self.terminal.motion, |m| m.clock);
-        settle(&mut self.terminal.grow, |c| *c);
+        for dock in crate::app::terminal::Dock::ALL {
+            let state = self.terminal.dock_mut(dock);
+            settle(&mut state.motion, |m| m.clock);
+            settle(&mut state.grow, |c| *c);
+        }
         settle(&mut self.preview.markdown.motion, |m| m.clock);
         settle(&mut self.http.finished, |f| f.clock);
         self.status.motion.settle();
@@ -509,10 +525,10 @@ impl App {
             || self.panels.tree.labels.moving()
             || self.git.commit.names.moving()
             || self.panels.global.names.moving()
-            || self.git.commit.actions_slide.is_some()
             || self.git.commit.shift.is_some()
             || self.git.commit.motion.is_some()
             || self.git.log.branches_motion.is_some()
+            || self.git.log.details_motion.is_some()
             || self.git.log.branch_fold.is_some()
             || self.git.log.details_fold.is_some()
             || self.git.log.panel_fold.is_some()
@@ -559,13 +575,12 @@ impl App {
             || self.preview.picture_view.zoom_motion.is_some()
             || self.preview.pdf.strip_motion.is_some()
             || self.preview.latex.status_motion.is_some()
+            || (self.overlays.form_dialog.as_ref()).is_some_and(|d| d.confirm_motion.is_some())
             || self.preview.pdf.tools.motion.is_some()
             || self.overlays.picker.fold.is_some()
             || self.overlays.picker.places_in.is_some()
             || self.overlays.picker.places_out.is_some()
-            || self.notice.entering.is_some()
-            || self.notice.leaving.is_some()
-            || (self.notice.action.as_ref()).is_some_and(|action| action.in_progress())
+            || self.notices.animating()
             || self.diff.fade.is_some()
             || self.diff.pulse.is_some()
             || self.panels.sidebar.view_slide.is_some()
@@ -588,12 +603,22 @@ impl App {
             || !self.tabs.closing.is_empty()
             || !self.tabs.opening.is_empty()
             || self.terminal.strip.animating()
-            || self.terminal.motion.is_some()
-            || self.terminal.grow.is_some()
+            || self.terminal.primary.motion.is_some()
+            || self.terminal.primary.grow.is_some()
+            || self.terminal.other.motion.is_some()
+            || self.terminal.other.grow.is_some()
             || self.motion.module_fx.moving()
             || self.motion.tool_fold.moving()
             || self.scrollbars_animating()
             || self.preview.markdown.motion.is_some()
+            || self.preview.markdown.drag.item_motion.is_some()
+            || self
+                .preview
+                .markdown
+                .drag
+                .session
+                .as_ref()
+                .is_some_and(crate::app::preview::markdown::drag::BlockDrag::animating)
             || self.status.motion.moving()
             || self.overlays.tooltip.leaving.is_some()
             || self.tooltip_fading_in()
@@ -612,8 +637,6 @@ impl App {
 
 mod caret;
 pub(crate) use caret::CaretTarget;
-#[cfg(test)]
-pub(in crate::app) use caret::{CARET_MOVE, ease};
 
 mod presence;
 pub use presence::*;
@@ -642,6 +665,8 @@ pub struct Tooltip {
     pub(crate) last: std::cell::RefCell<Option<(Rect, String, TipPlace)>>,
     /// 鼠标离开后正在淡出的提示和淡出的时钟。
     pub(crate) leaving: Option<(Rect, String, TipPlace, Clock)>,
+    /// 输入后暂停诊断提示，直到鼠标再次移动。
+    pub(in crate::app) lsp_dismissed: bool,
 }
 
 /// 悬停提示淡入、淡出的时长，取 [`DETAILS_FADE`]：只为缓和出现和消失，比卡片的动画短。
@@ -663,9 +688,24 @@ impl App {
         self.overlays.tooltip.shown && self.tooltip_opacity() < 1.0
     }
 
+    /// 立即关闭诊断提示，避免跳转或滚动后在鼠标下重新显示。
+    pub(in crate::app) fn dismiss_lsp_tooltip(&mut self) {
+        let tip = &mut self.overlays.tooltip;
+        if matches!(self.pointer.hover, Hover::LspDiagnostic(_)) && tip.since.take().is_some() {
+            tip.last.take();
+            tip.leaving = None;
+            tip.shown = false;
+            tip.lsp_dismissed = true;
+            self.request_redraw();
+        }
+    }
+
     /// 悬停的目标变了：正显示着的提示开始淡出。
     pub(super) fn leave_tooltip(&mut self) {
         let last = self.overlays.tooltip.last.take();
+        if matches!(self.pointer.hover, Hover::LspDiagnostic(_)) {
+            return;
+        }
         if let (true, Some((rect, label, place))) = (self.overlays.tooltip.shown, last) {
             let clock = self.clock(TOOLTIP_FADE);
             self.overlays.tooltip.leaving = clock.map(|c| (rect, label, place, c));

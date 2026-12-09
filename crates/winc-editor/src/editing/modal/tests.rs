@@ -98,40 +98,6 @@ fn comments_toggle_on_whole_lines() {
 }
 
 #[test]
-fn collapsed_folds_are_reported_by_any_line_inside() {
-    let mut d = Document::from_text(DocumentId(1), "def f():\n    a\n    b\nc\n");
-    d.set_language("x.py");
-    assert!(!d.has_collapsed_folds());
-    assert_eq!(d.collapsed_fold_at(1), None);
-    assert!(d.toggle_fold_at(0, 4));
-    assert!(d.has_collapsed_folds());
-    for line in 0..=2 {
-        assert_eq!(d.collapsed_fold_at(line), Some((0, 2)), "{line}");
-    }
-    assert_eq!(d.collapsed_fold_at(3), None);
-}
-
-#[test]
-fn display_rows_follow_the_wrapping() {
-    let mut d = doc("a\naaaa bbbb cccc dddd eeee\nb\n");
-    let start = d.text().line_start(1);
-    // 不换行时显示行就是整行，上下移动交给按文本行的移动。
-    assert_eq!(d.display_row_span(start + 12), start..start + 24);
-    assert_eq!(d.display_vertical(start, 1), None);
-
-    // 宽 10 个显示列：第 1 行断成三段。
-    assert!(d.ensure_wrap(Some(10), 4));
-    assert_eq!(d.display_row_span(start + 12), start + 10..start + 20);
-    assert_eq!(d.display_row_span(start + 22), start + 20..start + 24);
-    assert_eq!(d.display_row_span(0), 0..1);
-    // 上下移动保持在显示行内的同一列，越过首尾时停在边界的显示行。
-    assert_eq!(d.display_vertical(start + 2, 1), Some(start + 12));
-    assert_eq!(d.display_vertical(start + 12, 1), Some(start + 22));
-    assert_eq!(d.display_vertical(start + 12, -2), Some(1));
-    assert_eq!(d.display_vertical(start + 12, 99), Some(d.text().end_pos()));
-}
-
-#[test]
 fn marks_move_with_edits_and_go_away_with_their_line() {
     let mut d = doc("one\ntwo\nthree\n");
     d.set_modal_mark('a', 5);

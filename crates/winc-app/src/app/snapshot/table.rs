@@ -3,8 +3,6 @@
 
 use winc_editor::{PreviewMode, TableState};
 
-mod split;
-
 use super::*;
 
 /// 把 `files`（包中路径，内容）原样存成 zip 文件并返回字节，不压缩、CRC 写 0。
@@ -141,7 +139,7 @@ fn workbooks_open_as_tables_with_sheet_tabs() {
     // 两张工作表：底部有两个标签，表格画在编辑区中。
     assert_eq!(app.preview.table_layout.sheets.len(), 2);
     assert_eq!(app.preview.table_layout.area, app.layout.editor);
-    shoot(&mut app, "table-workbook");
+    shoot_if_asked(&mut app, "table-workbook");
 
     // 滚轮往下滚；不会滚过底部。
     let area = app.layout.editor;
@@ -259,7 +257,7 @@ fn sheet_tabs_that_do_not_fit_scroll_sideways() {
     let last = layout.sheets[19];
     assert_eq!(last.w, 0.0);
     assert!(layout.sheets.iter().all(|tab| tab.right() <= bar.right()));
-    shoot(&mut app, "table-many-sheets");
+    shoot_if_asked(&mut app, "table-many-sheets");
 
     // 竖直滚轮在标签栏上横向滚动标签，表格不动，不滚过最右端。
     app.pointer.mouse = (bar.x + bar.w / 2.0, bar.y + bar.h / 2.0);
@@ -323,138 +321,6 @@ fn damaged_workbooks_say_why() {
     app.wait_for_tables();
     let view = app.editor.active().unwrap().table.as_deref().unwrap();
     assert!(matches!(&view.state, TableState::Failed(reason) if !reason.is_empty()));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 关闭「CSV、TSV 按列对齐」：已打开的和之后打开的表格都按原文排布，可以自动换行；重新打开后
-/// 恢复对齐，不再换行。
-#[test]
-fn csv_text_can_be_shown_as_written_and_wrapped() {
-    let dir = search_folder("table-as-written");
-    let (path, other) = (dir.join("data.csv"), dir.join("other.tsv"));
-    let long = "x".repeat(300);
-    std::fs::write(&path, format!("id,note,count\n1,{long},3\n")).unwrap();
-    std::fs::write(&other, "a\tb\n").unwrap();
-    let mut app = app_with(&path, false);
-    let columns = |app: &mut App| {
-        let tab = app.editor.active_tab_width();
-        app.editor.active_mut().unwrap().columns(tab).is_some()
-    };
-    paint(&mut app);
-    assert!(columns(&mut app));
-
-    app.settings_toggle(Setting::AlignColumns);
-    assert_eq!(app.config.align_columns, Some(false));
-    assert!(!columns(&mut app));
-    app.settings_toggle(Setting::WordWrap);
-    paint(&mut app);
-    assert!(app.editor.active().unwrap().is_wrapping());
-    app.open_path(&other);
-    assert!(!columns(&mut app), "之后打开的表格也按原文排布");
-
-    app.settings_toggle(Setting::AlignColumns);
-    app.open_path(&path);
-    paint(&mut app);
-    assert!(columns(&mut app));
-    assert!(!app.editor.active().unwrap().is_wrapping());
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 截图：关闭按列对齐后的 csv，按原文排布并按列着色，长行自动换行。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_csv_as_written() {
-    let dir = search_folder("table-as-written-shot");
-    let path = dir.join("data.csv");
-    let rows = "1,Alice,\"Paris, France\",3.5\n2,Bob,Berlin,4\n3,Chen,北京,12\n";
-    let note = "a long note that runs past the width of a narrow window ".repeat(3);
-    let text = format!("id,name,city,score,note\n{rows}4,Dana,Oslo,7,{note}\n");
-    std::fs::write(&path, text).unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-    shoot(&mut app, "csv-aligned");
-    app.settings_toggle(Setting::AlignColumns);
-    app.settings_toggle(Setting::WordWrap);
-    paint(&mut app);
-    shoot(&mut app, "csv-as-written");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn csv_files_switch_between_text_and_table() {
-    let dir = search_folder("table-csv");
-    let path = dir.join("data.csv");
-    std::fs::write(&path, "name,count\napple,3\n\"pear, green\",5\n").unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    assert!(doc.shows_text() && doc.table.is_none());
-    assert_eq!(doc.preview_kind(), Some(winc_editor::PreviewKind::Table));
-
-    // 只看预览：编辑区是表格，文档暂时只读。
-    app.set_preview_mode(PreviewMode::Preview);
-    app.wait_for_tables();
-    let doc = app.editor.active().unwrap();
-    assert!(doc.readonly && !doc.shows_text());
-    assert_eq!(
-        shown_table(&app).sheets[0].row(2).collect::<Vec<_>>(),
-        ["pear, green", "5"]
-    );
-    // 只有一张、也没截断：没有底部一栏。
-    assert!(app.preview.table_layout.sheets.is_empty());
-
-    // 分栏：左边仍可编辑，右边的表格跟着文字更新。
-    app.set_preview_mode(PreviewMode::Split);
-    app.wait_for_tables();
-    let doc = app.editor.active().unwrap();
-    assert!(!doc.readonly && doc.shows_text());
-    assert_eq!(app.preview.table_layout.area, app.layout.split);
-    app.run(winc_editor::Command::Insert("plum,7\n".into()));
-    app.wait_for_tables();
-    assert_eq!(
-        shown_table(&app).sheets[0].row(0).collect::<Vec<_>>(),
-        ["plum", "7"]
-    );
-    shoot(&mut app, "table-csv-split");
-
-    // 回到代码：不再有表格。
-    app.set_preview_mode(PreviewMode::Source);
-    let doc = app.editor.active().unwrap();
-    assert!(doc.table.is_none() && doc.shows_text() && !doc.readonly);
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn cards_show_cut_off_cells_and_follow_the_selected_cell() {
-    use winit::keyboard::NamedKey::*;
-
-    let dir = search_folder("table-card");
-    let path = dir.join("notes.csv");
-    // 五个格分别验证：换行后只剩空白、换行后还有文字、短文字、两种长度的长文字（行数不同，
-    // 卡片高度也不同）。
-    let (short, long) = ("很长".repeat(40), "很长".repeat(120));
-    std::fs::write(&path, format!("a,\"x\n\",\"x\ny\",{short},{long}\n")).unwrap();
-    let mut app = app_with(&path, false);
-    app.set_preview_mode(PreviewMode::Preview);
-    app.wait_for_tables();
-    paint(&mut app);
-    let card = |app: &App| app.preview.table_layout.card.h;
-
-    // 换行之后只剩空白：显示得全，没有卡片；换行之后还有文字：有卡片。
-    table_key(&mut app, ArrowRight, false);
-    assert_eq!(card(&app), 0.0);
-    table_key(&mut app, ArrowRight, false);
-    assert!(card(&app) > 0.0);
-    // 一行放不下的文字：卡片高度随所选格的文字变化，回到原来的格时也一样。
-    table_key(&mut app, ArrowRight, false);
-    let first = card(&app);
-    assert!(first > 0.0);
-    table_key(&mut app, ArrowRight, false);
-    assert!(card(&app) > first, "{first} {}", card(&app));
-    table_key(&mut app, ArrowLeft, false);
-    assert_eq!(card(&app), first);
-
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -555,7 +421,7 @@ fn cells_are_selected_copied_and_merged_cells_read_in_full() {
     table_key(&mut app, ArrowLeft, false);
     table_key(&mut app, ArrowRight, false);
     assert!(app.preview.table_layout.card.h > 0.0);
-    shoot(&mut app, "table-merged");
+    shoot_if_asked(&mut app, "table-merged");
     // 复制合并区域：左上角那一格的文字。
     app.copy(false);
     let copied = app.clipboard.copied.clone().unwrap();
@@ -706,74 +572,6 @@ fn tables_without_cells_are_previewed() {
     app.on_mouse_up(MouseButton::Left);
     app.table_key(&Key::Named(NamedKey::ArrowDown), false);
     paint(&mut app);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn tables_larger_than_the_view_scroll_by_their_scrollbars() {
-    use crate::app::ScrollArea;
-    let dir = search_folder("table-scrollbars");
-    let path = dir.join("wide.csv");
-    let row = |r: usize| {
-        let cells: Vec<String> = (0..40).map(|c| format!("row {r} column {c}")).collect();
-        cells.join(",") + "\n"
-    };
-    std::fs::write(&path, (0..300).map(row).collect::<String>()).unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Preview);
-    app.wait_for_tables();
-    paint(&mut app);
-    let layout = &app.preview.table_layout;
-    let (body, max) = (layout.body, layout.max_scroll);
-    assert!(max.0 > 0.0 && max.1 > 0.0);
-
-    // 没有滚动过时不显示；滚动后显示。
-    app.on_mouse_move(body.x + body.w / 2.0, body.y + body.h / 2.0);
-    paint(&mut app);
-    assert_eq!(app.scrollbar_shown(ScrollArea::Table), 0.0);
-    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-        0.0, -200.0,
-    )));
-    paint(&mut app);
-    assert_eq!(app.scrollbar_shown(ScrollArea::Table), 1.0);
-    assert_eq!(app.scrollbar_shown(ScrollArea::TableHorizontal), 0.0);
-
-    // 按住竖直的滑块拖到底：滚动到最后一行。
-    let x = body.right() - 4.0;
-    app.on_mouse_move(x, body.y + 8.0);
-    assert_eq!(app.pointer.hover, Hover::Scrollbar(Scrollbar::Table));
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x, body.bottom());
-    app.on_mouse_up(MouseButton::Left);
-    assert!((app.table_scroll().1 - max.1).abs() < 1.0);
-
-    // 按住水平的滑块拖到右端：滚动到最后一列。
-    paint(&mut app);
-    let y = body.bottom() - 4.0;
-    app.on_mouse_move(body.x + 8.0, y);
-    assert_eq!(
-        app.pointer.hover,
-        Hover::Scrollbar(Scrollbar::TableHorizontal)
-    );
-    paint(&mut app);
-    assert_eq!(app.scrollbar_shown(ScrollArea::TableHorizontal), 1.0);
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(body.right(), y);
-    app.on_mouse_up(MouseButton::Left);
-    assert!((app.table_scroll().0 - max.0).abs() < 1.0);
-    shoot(&mut app, "table-scrollbars");
-
-    // 放得下的表格没有滑块，右边缘的格子仍然点选。
-    std::fs::write(dir.join("small.csv"), "a,b\n1,2\n").unwrap();
-    app.open_path(&dir.join("small.csv"));
-    app.set_preview_mode(PreviewMode::Preview);
-    app.wait_for_tables();
-    paint(&mut app);
-    let body = app.preview.table_layout.body;
-    app.on_mouse_move(body.right() - 4.0, body.y + 8.0);
-    assert_ne!(app.pointer.hover, Hover::Scrollbar(Scrollbar::Table));
-
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

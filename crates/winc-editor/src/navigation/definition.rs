@@ -10,6 +10,7 @@ use regex::Regex;
 use ropey::Rope;
 use winc_syntax::Language;
 
+use super::symbols::is_c_family;
 use super::usages::token_kinds;
 use crate::workspace::project_search::Query;
 
@@ -113,6 +114,15 @@ enum Check {
     Statement,
     /// 名字之前是类型：不是语句关键字（[`NOT_TYPES`]），也不是乘法 `a * b` 或按位与 `a & b`。
     CDeclaration,
+    /// 不写返回类型的函数（`name(…) {`、`name() {`）：C 和 Objective-C 中只在返回类型单独写在
+    /// 上一行时算定义（[`return_type_above`]）。C 自 C99 起没有不写返回类型的函数定义，
+    /// Objective-C 的方法写作 `- (类型)名字`，其余情况只能是后接代码块的宏调用
+    /// （`each_index(i, n) {`）。`.h` 按 C 识别，C++ 头文件中类内的构造函数因此同样不算。
+    UntypedFunction,
+    /// 返回类型单独写在上一行的 C 系函数定义和原型（`static int` 换行 `parse(…)`）：只在 C 系
+    /// 语言中、上一行是返回类型时算（[`return_type_above`]）；只看一行时不算。函数体内的语句
+    /// 都有缩进，顶格的 `parse(…);` 前面又是返回类型时只能是原型，不是调用。
+    ReturnTypeAbove,
     /// 多行枚举的成员必须位于 `enum` 块内（[`in_enum`]），以区别逐行书写的实参；只看一行时不检查。
     Enumerator,
 }
@@ -148,6 +158,15 @@ fn forms(name: &str, local: bool) -> Vec<(String, Form)> {
             },
         )
     };
+    let untyped_function = |pattern| {
+        (
+            pattern,
+            Form {
+                kind: Kind::Declaration,
+                check: Check::UntypedFunction,
+            },
+        )
+    };
 
     let mut all = vec![
         // 关键字后跟名字：函数、类型、模块和常量的声明。
@@ -164,13 +183,13 @@ fn forms(name: &str, local: bool) -> Vec<(String, Form)> {
         // C 的 `#define` 宏。
         declaration(format!(r"#\s*define\s+(?P<NAME>{escaped}){after}")),
         // shell 函数 `name() {`（`function name` 写法由第一条规则覆盖）。
-        declaration(format!(r"^(?P<NAME>{escaped})\s*\(\)\s*\{{")),
+        untyped_function(format!(r"^(?P<NAME>{escaped})\s*\(\)\s*\{{")),
         // JS 中赋值为函数的写法：`name: function`、`name = (a) =>`、`exports.name = async x =>`。
         declaration(format!(
             r"(?:^|[^\w$])(?P<NAME>{escaped})\s*[:=]\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[\w$]+\s*=>)"
         )),
         // 类中的方法 `name(a, b) {`，名字前可以有修饰词。
-        declaration(format!(
+        untyped_function(format!(
             r"^\s*(?:(?:public|private|protected|static|async|override|get|set)\s+)*(?P<NAME>{escaped})\s*\([^)]*\)\s*\{{"
         )),
         // 至少带一个修饰词的方法（Java、C#、C++）：`public static int name(`。
@@ -196,6 +215,16 @@ fn forms(name: &str, local: bool) -> Vec<(String, Form)> {
                 check: Check::Statement,
             },
         ),
+        // 返回类型单独写在上一行的 C 系函数定义和原型：名字顶格，左花括号和后面的形参可以在
+        // 下一行。形参以名字或 `)` 开头：其他语言顶格的调用常以字符串开头（`test('…', …)`），
+        // 项目搜索不必读入这些文件再排除。
+        (
+            format!(r"^(?P<NAME>{escaped})\s*\(\s*(?:[\w)].*)?$"),
+            Form {
+                kind: Kind::Declaration,
+                check: Check::ReturnTypeAbove,
+            },
+        ),
         // Ruby 的属性：`attr_reader :name, :size`。
         declaration(format!(
             r"\battr_(?:reader|writer|accessor)\b[^#]*:(?P<NAME>{escaped}){after}"
@@ -206,6 +235,10 @@ fn forms(name: &str, local: bool) -> Vec<(String, Form)> {
     all.extend([
         // Haskell 的类型签名 `name :: Int -> Int`。
         declaration(format!(r"^(?P<NAME>{escaped})\s+::\s")),
+        // Jai 声明：双冒号可以紧贴名字。限制右侧，避免把 C++ 的 `name::member` 当作定义。
+        declaration(format!(
+            r#"^\s*(?:using\s+)?(?P<NAME>{escaped})\s*::\s*(?:[(#"\d]|(?:struct|enum|enum_flags|union|interface)\b)"#
+        )),
         // Haskell 带参数的函数定义 `name x y = …`。
         declaration(format!(
             r"^(?P<NAME>{escaped})(?:\s+[a-z_][\w']*)+\s*=(?:[^=]|$)"
@@ -434,18 +467,35 @@ impl Finder {
 
     /// 返回 `line` 中的定义；`line` 不含定义时返回 `None`。
     ///
-    /// 只看这一行，不检查多行枚举成员的上下文，见 [`Self::definition_at`]。
+    /// 只看这一行，不检查多行枚举成员的上下文；返回类型写在上一行的 C 函数需要上一行，不算。
+    /// 见 [`Self::definition_at`]。
     pub fn definition(&self, line: &str) -> Option<Definition> {
-        self.matched(line).map(|(definition, _)| definition)
+        self.matched(line)
+            .filter(|&(_, check)| check != Check::ReturnTypeAbove)
+            .map(|(definition, _)| definition)
     }
 
-    /// 返回 `text` 第 `index` 行（内容为 `line`）中的定义。
+    /// 返回语言为 `language` 的 `text` 中第 `index` 行（内容为 `line`）的定义。
     ///
-    /// 多行枚举的成员必须位于 `enum` 块内；块内的 `NAME = 值,` 算声明而非赋值。
-    pub fn definition_at(&self, text: &Rope, index: usize, line: &str) -> Option<Definition> {
+    /// 多行枚举的成员必须位于 `enum` 块内；块内的 `NAME = 值,` 算声明而非赋值。不写返回类型的
+    /// 函数写法（`name(…) {`）在 C 和 Objective-C 中、顶格的 `name(…)` 在 C 系语言中，只在上一行
+    /// 是返回类型时算定义。
+    pub fn definition_at(
+        &self,
+        text: &Rope,
+        index: usize,
+        line: &str,
+        language: &Language,
+    ) -> Option<Definition> {
         let (mut definition, check) = self.matched(line)?;
         match (check, definition.kind) {
             (Check::Enumerator, _) => in_enum(text, index).then_some(definition),
+            (Check::UntypedFunction, _) if matches!(language.id, "c" | "objective-c") => {
+                (!definition.indented && return_type_above(text, index)).then_some(definition)
+            }
+            (Check::ReturnTypeAbove, _) => {
+                (is_c_family(language) && return_type_above(text, index)).then_some(definition)
+            }
             (_, Kind::Assignment) if definition.indented && in_enum(text, index) => {
                 definition.kind = Kind::Declaration;
                 Some(definition)
@@ -467,7 +517,9 @@ impl Finder {
         let rejected = match form.check {
             Check::Statement => returns_nothing(before),
             Check::CDeclaration => not_a_type(before),
-            Check::None | Check::Enumerator => false,
+            Check::None | Check::UntypedFunction | Check::ReturnTypeAbove | Check::Enumerator => {
+                false
+            }
         };
         if rejected {
             return None;
@@ -496,7 +548,7 @@ impl Finder {
             } else {
                 line.contains(&self.name)
             };
-            if contains && let Some(definition) = self.definition_at(text, i, &line) {
+            if contains && let Some(definition) = self.definition_at(text, i, &line, language) {
                 found.push((i, definition));
             }
         }
@@ -529,6 +581,25 @@ fn returns_nothing(before: &str) -> bool {
         .next()
         .unwrap_or("");
     NOT_RETURN_TYPES.contains(&word)
+}
+
+/// `text` 中第 `index` 行的上一行是否为单独成行的返回类型（`static int`、`struct node *`、
+/// `const std::string &`、`std::vector<int>`）：顶格书写，不是预处理指令，不含 `;`、`=`、
+/// 花括号，以名字、`*`、`&` 或 `>` 结尾且最后一个单词不是语句关键字。行末注释不计。
+fn return_type_above(text: &Rope, index: usize) -> bool {
+    let Some(above) = index.checked_sub(1) else {
+        return false;
+    };
+    let content: String = text.line(above).chars().collect();
+    let mut code = content.split("//").next().unwrap_or_default().trim_end();
+    if let Some(open) = code.strip_suffix("*/").and_then(|c| c.rfind("/*")) {
+        code = code[..open].trim_end();
+    }
+    let first = code.chars().next();
+    first.is_some_and(|c| !c.is_whitespace() && c != '#')
+        && !code.contains([';', '=', '{', '}'])
+        && code.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '*' | '&' | '>'))
+        && !returns_nothing(code)
 }
 
 /// 名字之前的部分 `before` 是否表明不是声明：最后一个单词是语句关键字（[`NOT_TYPES`]），或只有

@@ -1,23 +1,30 @@
 //! Markdown 预览的测试：三段切换、后台解析、分栏联动滚动、点击链接、本地与远程图片、全屏查看
-//! mermaid 图、截图与计时。
+//! mermaid 图。
 
 use winc_editor::PreviewMode;
 
 use super::*;
 
 mod blank_lines;
+mod drag;
+mod drag_drop;
 mod epub;
 mod images;
+mod insert;
 mod latex;
+mod links;
 mod live;
 mod markdown;
 mod navigation;
+mod new_paragraphs;
 mod options;
 mod pdf;
 #[cfg(any(target_os = "macos", windows))]
 mod pdf_places;
 mod reading;
+mod split_position;
 mod tables;
+mod vim;
 mod writing;
 
 /// 覆盖常用 Markdown 写法的 README 样本。
@@ -126,38 +133,6 @@ fn caret_screen_y(app: &App) -> f32 {
     app.preview.markdown.area.y + y - app.preview.markdown.scroll()
 }
 
-#[test]
-fn clicking_where_markers_appear_does_not_select() {
-    let (mut app, dir) = live_doc(
-        "md-reveal-click",
-        "# winc 模块设计\n\n正文 **粗** 字\n\n| 名 |\n|---|\n| **甲** |\n\n```rust\nfn main() {}\n```\n",
-    );
-    // 点击标题开头、粗体、表格、代码块：按下时不显示标记（文字不移动），松开后才显示，
-    // 因此单击不会选中一段文字。
-    for (needle, marker) in [
-        ("winc", "# winc"),
-        ("粗", "**粗**"),
-        ("甲", "**甲**"),
-        ("main", "fn main() {}"),
-    ] {
-        let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-        let at = shown[..shown.find(needle).unwrap()].chars().count();
-        let (x, y) = point_of(&app, at);
-        app.on_mouse_move(x - 1.0, y);
-        app.on_mouse_down(MouseButton::Left);
-        paint(&mut app);
-        app.on_mouse_move(x, y);
-        app.on_mouse_up(MouseButton::Left);
-        settle(&mut app);
-        assert!(app.editor.active().unwrap().selection.is_empty());
-        assert!(after_caret(&app, 1) == needle[..needle.chars().next().unwrap().len_utf8()]);
-        let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-        assert!(shown.contains(marker), "{shown}");
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 打开内容为 `text` 的 Markdown 文件，只看预览，等待解析、排版完成。
 fn live_doc(name: &str, text: &str) -> (App, PathBuf) {
     let dir = sample_folder(name);
@@ -236,11 +211,11 @@ fn details_open_and_close_on_click() {
     assert!(!shown(&app));
     let height = app.preview.markdown.height;
     let toggle = |app: &mut App| {
-        let (rect, _) = app
+        let (rect, ..) = app
             .hits
             .markdown_links
             .iter()
-            .find(|(_, url)| url.starts_with(crate::app::preview::markdown::laid::DETAILS))
+            .find(|(_, url, _)| url.starts_with(crate::app::preview::markdown::laid::DETAILS))
             .cloned()
             .expect("折叠块的标题能点");
         super::click(app, (rect.x + 4.0, rect.y + 4.0));
@@ -281,38 +256,6 @@ fn point_of(app: &App, offset: usize) -> (f32, f32) {
     panic!("预览上未找到第 {offset} 个字符");
 }
 
-/// GFM 补充写法的样本：front matter、短代码表情、上下标、`<details>` 折叠块、脚注，用于截图。
-const EXTRAS: &str = r#"---
-title: 发布说明
-version: "1.2"
----
-
-# 新东西 :tada: :rocket:
-
-水的分子式是 H<sub>2</sub>O，面积 10 m<sup>2</sup>，再看脚注[^n]。
-
-<details>
-<summary>点开看 <b>细节</b></summary>
-
-- 收起时只显示标题
-- 点一下展开
-
-</details>
-
-<details open>
-<summary>默认展开的</summary>
-
-藏在里面的一段话。
-
-</details>
-
-```sh
-cargo xtask test
-```
-
-[^n]: 脚注末尾可以跳回去。
-"#;
-
 /// 公式、内联 HTML 与 mermaid 图的样本，用于截图。
 const RICH: &str = r#"# 公式
 
@@ -342,71 +285,6 @@ $$
 
 <ul><li>HTML 列表一</li><li>二</li></ul>
 "#;
-
-/// README 顶部常见的 HTML：居中的标题和图标、徽章、按百分比并排的截图、表格里的图。
-const HTML_README: &str = r#"<h1 align="center">
-  <img src="logo.svg" width="64"><br>
-  DEEIX Chat
-</h1>
-
-<p align="center">
-  <a href="https://example.com"><img src="badge.svg" alt="build"></a>
-  <a href="https://example.com"><img src="badge.svg" alt="license"></a>
-</p>
-
-<p align="center">
-  <img src="wide.svg" alt="一" width="49.45%" />
-  <img src="wide.svg" alt="二" width="49.45%" />
-</p>
-
-<p align="center">
-  <img src="wide.svg" width="32.3%" />
-  <img src="wide.svg" width="32.3%" />
-  <img src="wide.svg" width="32.3%" />
-</p>
-
-按 <kbd>⌘</kbd> + <kbd>K</kbd>，<u>下划线</u>，<ins>插入</ins>，<mark>高亮</mark>，<small>小字</small>，H<sub>2</sub>O。
-
-<div align="right">右对齐的一段</div>
-
-<table>
-  <thead><tr><th>功能</th><th>截图</th></tr></thead>
-  <tbody>
-    <tr><td>聊天</td><td><img src="wide.svg" width="160"></td></tr>
-  </tbody>
-</table>
-"#;
-
-const BADGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20"><rect width="90" height="20" rx="3" fill="#4c1"/></svg>"##;
-
-const WIDE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#6a8fd8"/><circle cx="800" cy="500" r="300" fill="#f2c94c"/></svg>"##;
-
-fn html_readme(name: &str, dark: bool) -> (App, PathBuf) {
-    let dir = sample_folder(name);
-    std::fs::write(dir.join("logo.svg"), LOGO).unwrap();
-    std::fs::write(dir.join("badge.svg"), BADGE).unwrap();
-    std::fs::write(dir.join("wide.svg"), WIDE).unwrap();
-    let path = dir.join("README.md");
-    std::fs::write(&path, HTML_README).unwrap();
-    let mut app = app_with(&path, dark);
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Preview);
-    settle(&mut app);
-    (app, dir)
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_html_readme() {
-    for dark in [false, true] {
-        let (mut app, dir) = html_readme("md-html", dark);
-        shoot(
-            &mut app,
-            &format!("md-html-{}", if dark { "dark" } else { "light" }),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
 
 /// mermaid 图的样本，每项为一个文档：
 ///
@@ -571,229 +449,6 @@ stateDiagram-v2
 "#,
 ];
 
-/// 宽度超过一行的流程图：多个子图并排，节点文字较长，结构来自实际的架构图。
-const WIDE_DIAGRAM: &str = "```mermaid
-flowchart TD
-  subgraph FE[前端构建]
-    Next[Next.js 16 / React 19<br/>Chat UI / Admin Console]
-  end
-  User[用户 / 管理员浏览器]
-  subgraph Go[Go 单运行时]
-    Static[静态资源托管]
-    Gin[Gin HTTP API]
-    App[Application<br/>权限 / 路由 / 文件 / 计费 / 审计]
-    Infra[Infra Adapters<br/>协议 / 数据 / 缓存 / 存储]
-  end
-  subgraph Ext[外部能力]
-    Models[模型服务商<br/>OpenAI / Anthropic / Google / xAI / OpenRouter]
-    Tools[工具服务<br/>MCP / 官方原生工具]
-    Extractors[可选文件处理<br/>Tika / Docling / OCR]
-  end
-  subgraph Data[数据与存储]
-    DB[PostgreSQL + pgvector<br/>或 SQLite + sqlite-vec]
-    Cache[Redis 或进程内缓存]
-    Storage[本地文件 / S3 兼容存储]
-  end
-  Next --> Static
-  User --> Static
-  User --> Gin
-  Gin --> App
-  App --> Infra
-  Infra --> Models
-  Infra --> Tools
-  Infra --> Extractors
-  Infra --> DB
-  Infra --> Cache
-  Infra --> Storage
-```
-";
-
-/// 类图、实体关系图、思维导图、Git 提交图、甘特图的样本，每项为一个文档。
-const MORE_DIAGRAMS: [&str; 5] = [
-    r#"```mermaid
-classDiagram
-  direction LR
-  class Shape {
-    <<interface>>
-    +area() double
-    +perimeter() double
-  }
-  class Circle {
-    -double radius
-    +area() double
-  }
-  class Square {
-    -double side
-    +area() double
-  }
-  class Canvas {
-    +List~Shape~ shapes
-    +draw()
-  }
-  class Palette
-  Shape <|.. Circle
-  Shape <|.. Square
-  Canvas "1" *-- "many" Shape : 包含
-  Canvas o-- Palette
-  Canvas ..> Logger : 使用
-```
-"#,
-    r#"```mermaid
-erDiagram
-  SHELF ||--o{ BOOK : holds
-  BOOK ||--|{ PAGE : contains
-  BOOK }o..o| SERIES : "belongs to"
-  SHELF {
-    int id PK
-    string label
-  }
-  BOOK {
-    string isbn PK "编号"
-    int shelf_id FK
-    string title
-    int pages
-  }
-  PAGE {
-    int number PK
-    string isbn FK
-  }
-```
-"#,
-    r#"```mermaid
-mindmap
-  root((学习计划))
-    基础
-      数据结构
-      算法
-        排序
-        查找
-    工具
-      [编辑器]
-      (版本控制)
-    实践
-      小项目
-      代码评审
-    阅读
-      {{技术书籍}}
-      文档
-```
-"#,
-    r#"```mermaid
-gitGraph
-  commit id: "init"
-  commit id: "readme"
-  branch develop
-  checkout develop
-  commit id: "parser"
-  branch feature
-  checkout feature
-  commit id: "layout"
-  commit id: "draw" type: HIGHLIGHT
-  checkout develop
-  merge feature
-  checkout main
-  commit id: "hotfix" type: REVERSE
-  merge develop tag: "v1.0"
-  cherry-pick id: "parser"
-```
-"#,
-    r#"```mermaid
-gantt
-  title 版本计划
-  dateFormat YYYY-MM-DD
-  section 设计
-  需求整理 :done, a1, 2024-03-01, 4d
-  界面草图 :done, a2, after a1, 3d
-  section 开发
-  解析器 :active, b1, 2024-03-08, 6d
-  布局 :crit, b2, after b1, 5d
-  绘制 :b3, after b2, 4d
-  section 发布
-  测试 :c1, after b3, 3d
-  发布 :milestone, after c1, 0d
-```
-"#,
-];
-
-/// 打开内容为 `DIAGRAMS[k]` 的文档，切换到只看预览，鼠标移到第一张图上后点击全屏按钮。
-fn diagram_view_app(name: &str, k: usize, dark: bool) -> (App, PathBuf) {
-    let dir = sample_folder(name);
-    let path = dir.join("MERMAID.md");
-    std::fs::write(&path, DIAGRAMS[k]).unwrap();
-    let mut app = app_with(&path, dark);
-    paint(&mut app);
-    app.set_preview_mode(PreviewMode::Preview);
-    settle(&mut app);
-    let diagram = *app.hits.markdown_codes.first().expect("画出了图");
-    app.on_mouse_move(diagram.x + diagram.w / 2.0, diagram.y + 20.0);
-    paint(&mut app);
-    let expand = crate::app::preview::markdown::laid::EXPAND;
-    let (button, _) = app
-        .hits
-        .markdown_links
-        .iter()
-        .find(|(_, url)| url == expand)
-        .cloned()
-        .expect("鼠标在图上时有全屏按钮");
-    click(
-        &mut app,
-        (button.x + button.w / 2.0, button.y + button.h / 2.0),
-    );
-    paint(&mut app);
-    (app, dir)
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_github_extras() {
-    for dark in [false, true] {
-        let dir = sample_folder("md-extras");
-        let path = dir.join("EXTRAS.md");
-        std::fs::write(&path, EXTRAS).unwrap();
-        let mut app = app_with(&path, dark);
-        paint(&mut app);
-        app.set_preview_mode(PreviewMode::Preview);
-        settle(&mut app);
-        let code = *app.hits.markdown_codes.first().unwrap();
-        app.on_mouse_move(code.x + 20.0, code.y + 10.0);
-        shoot(
-            &mut app,
-            &format!("md-extras-{}", if dark { "dark" } else { "light" }),
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// 计时：`DIAGRAMS` 重复 5 遍组成的文档首次排版的耗时，以及只看预览时滚动 50 帧的耗时；
-/// 同一文档的图按普通代码块显示时的耗时作为对照。
-#[test]
-#[ignore = "计时，手动运行"]
-fn time_mermaid() {
-    for lang in ["mermaid", "text"] {
-        let text = DIAGRAMS
-            .join("\n\n")
-            .repeat(5)
-            .replace("```mermaid", &format!("```{lang}"));
-        let dir = sample_folder("md-time-mermaid");
-        let path = dir.join("MERMAID.md");
-        std::fs::write(&path, &text).unwrap();
-        let mut app = app_with(&path, false);
-        paint(&mut app);
-        app.set_preview_mode(PreviewMode::Preview);
-        app.wait_for_markdown();
-        let started = std::time::Instant::now();
-        paint(&mut app);
-        eprintln!("mermaid 第一次排版 {:?}", started.elapsed());
-        let started = std::time::Instant::now();
-        for i in 0..50 {
-            app.preview.markdown.scroll_to((i * 173) as f32);
-            paint(&mut app);
-        }
-        eprintln!("{lang} 滚 50 次 {:?}", started.elapsed());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// 打印解析结果中各部分占用的堆内存（按容量计算）。
 #[cfg(target_os = "macos")]
 fn heap_breakdown(md: &winc_preview::markdown::Markdown) {
@@ -880,51 +535,24 @@ fn heap_breakdown(md: &winc_preview::markdown::Markdown) {
 }
 
 #[test]
-fn the_chosen_preview_mode_applies_to_files_opened_later() {
-    use winc_editor::PreviewMode;
-
-    let dir = sample_folder("preview-mode-remembered");
-    let (a, b, c) = (dir.join("a.md"), dir.join("b.md"), dir.join("c.md"));
-    for path in [&a, &b, &c] {
-        std::fs::write(path, "# 标题\n").unwrap();
-    }
-    let mut app = app_with(&a, false);
-    paint(&mut app);
-    let mode = |app: &App| app.editor.active().unwrap().preview_mode();
-    assert_eq!(mode(&app), PreviewMode::Source);
-
-    // 选择只看预览：记入状态，之后打开的 Markdown 文件同样只看预览。
-    app.choose_preview_mode(PreviewMode::Preview);
-    let saved = |app: &App| app.state.preview_modes.get("markdown").cloned();
-    assert_eq!(saved(&app).as_deref(), Some("preview"));
-    app.open_path(&b);
-    paint(&mut app);
-    assert_eq!(mode(&app), PreviewMode::Preview);
-
-    // 改回源代码：状态清空，之后打开的文件显示源代码。
-    app.choose_preview_mode(PreviewMode::Source);
-    assert_eq!(saved(&app), None);
-    app.open_path(&c);
-    paint(&mut app);
-    assert_eq!(mode(&app), PreviewMode::Source);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn each_kind_of_file_keeps_its_own_preview_mode() {
     use winc_editor::PreviewMode;
 
     let dir = sample_folder("preview-mode-per-kind");
     let (a, b, table) = (dir.join("a.md"), dir.join("b.md"), dir.join("t.csv"));
-    std::fs::write(&a, "# 标题\n").unwrap();
-    std::fs::write(&b, "# 标题\n").unwrap();
+    let c = dir.join("c.md");
+    for path in [&a, &b, &c] {
+        std::fs::write(path, "# 标题\n").unwrap();
+    }
     std::fs::write(&table, "a,b\n1,2\n").unwrap();
     let mut app = app_with(&a, false);
     paint(&mut app);
     let mode = |app: &App| app.editor.active().unwrap().preview_mode();
 
-    // Markdown 选了只看预览，表格选回源代码：各记各的。
+    // Markdown 选了只看预览（记入状态），表格选回源代码：各记各的。
     app.choose_preview_mode(PreviewMode::Preview);
+    let saved = |app: &App| app.state.preview_modes.get("markdown").cloned();
+    assert_eq!(saved(&app).as_deref(), Some("preview"));
     app.open_path(&table);
     paint(&mut app);
     assert_eq!(mode(&app), PreviewMode::Source);
@@ -943,9 +571,17 @@ fn each_kind_of_file_keeps_its_own_preview_mode() {
             PreviewMode::Source,
             PreviewMode::Preview,
             PreviewMode::Source,
+            PreviewMode::Source,
             PreviewMode::Source
         ]
     );
+
+    // Markdown 改回源代码：状态清空，之后打开的文件显示源代码。
+    app.choose_preview_mode(PreviewMode::Source);
+    assert_eq!(saved(&app), None);
+    app.open_path(&c);
+    paint(&mut app);
+    assert_eq!(mode(&app), PreviewMode::Source);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1126,65 +762,6 @@ fn open_pdf(path: &Path, dark: bool) -> App {
     app
 }
 
-/// 跳到脚注和跳回引用处时，目标位于预览上部三分之一处（滚动不到时尽量靠近），上方保留一段
-/// 上下文；跳到标题时标题仍在顶部。测试中没有动画时钟，标示目标的底色不在此检查。
-#[test]
-fn footnote_jumps_keep_context_above_and_mark_the_target() {
-    let mut text = String::from("# 标题\n\n");
-    for i in 1..=40 {
-        if i == 20 {
-            text.push_str("这一段引用了一个脚注[^a]。\n\n");
-        } else {
-            text.push_str(&format!("第 {i} 段正文。\n\n"));
-        }
-    }
-    text.push_str("[^a]: 脚注的内容。\n");
-    let (mut app, dir) = live_doc("md-footnote-jump", &text);
-    let max = app.preview.markdown.height - app.preview.markdown.area.h;
-    let third = app.preview.markdown.area.h / 3.0;
-
-    app.jump_to_anchor("fn-1");
-    let note = crate::app::preview::markdown::laid::anchor_top(&app, "fn-1").unwrap();
-    assert_eq!(
-        app.preview.markdown.scroll(),
-        (note - third).clamp(0.0, max)
-    );
-
-    app.jump_to_anchor("fnref-1");
-    let back = crate::app::preview::markdown::laid::anchor_top(&app, "fnref-1").unwrap();
-    assert_eq!(
-        app.preview.markdown.scroll(),
-        (back - third).clamp(0.0, max)
-    );
-
-    // 标题仍然滚动到顶部。
-    app.jump_to_anchor("标题");
-    assert_eq!(app.preview.markdown.scroll(), 0.0);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 光标移到分隔线上：显示原文，高度不变，下方内容不移动；列表里的分隔线只显示这一行的原文，
-/// 列表的其余项仍按排版显示。
-#[test]
-fn rules_show_their_source_in_place() {
-    let text = "前文\n\n---\n\n1. 一\n2. ---\n\n后文\n";
-    let (mut app, dir) = live_doc("md-rule-live", text);
-    put_caret(&mut app, "前文", true);
-    let height = app.preview.markdown.height;
-    put_caret(&mut app, "\n---", false);
-    let doc = app.editor.active_mut().unwrap();
-    doc.selection = winc_core::Selection::point(doc.selection.head + 1);
-    settle(&mut app);
-    assert!((app.preview.markdown.height - height).abs() < 0.5);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("---") && shown.contains("一"), "{shown}");
-    put_caret(&mut app, "2. ---", true);
-    assert!((app.preview.markdown.height - height).abs() < 0.5);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("一") && !shown.contains("1."), "{shown}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 段落之后的空行上组字时，组字文字画在光标处；尚未点击预览就开始组字时同样显示。
 #[test]
 fn composing_on_a_blank_line_shows_the_text() {
@@ -1209,56 +786,5 @@ fn composing_on_a_blank_line_shows_the_text() {
     paint(&mut app);
     assert!(app.ime.cursor.is_some());
     assert!(full_text(&app).unwrap().contains("ni"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 正文中排入行内的组字：光标和候选框位于输入法报告的光标处，组字折行时同样如此。
-#[test]
-fn the_caret_in_inline_composition_follows_the_input_method() {
-    use winit::event::Ime;
-
-    let (mut app, dir) = live_doc("md-preedit-caret", "你好\n");
-    put_caret(&mut app, "你好", true);
-    let at = |app: &mut App, text: &str, cursor: Option<(usize, usize)>| {
-        app.on_ime(Ime::Preedit(text.into(), cursor));
-        paint(app);
-        let rect = app.ime.cursor.unwrap();
-        (rect.x, rect.y)
-    };
-    let start = at(&mut app, "nihao", Some((0, 0)));
-    let middle = at(&mut app, "nihao", Some((2, 2)));
-    let end = at(&mut app, "nihao", Some((5, 5)));
-    assert!(
-        start.0 < middle.0 && middle.0 < end.0,
-        "{start:?} {middle:?} {end:?}"
-    );
-    assert!(start.1 == middle.1 && middle.1 == end.1);
-
-    // 组字长到折行：光标在开头时位于第一行，在末尾时位于下面的行。
-    let long = "zhongwenshurufadezuzijieguo".repeat(8);
-    let first = at(&mut app, &long, Some((0, 0)));
-    let last = at(&mut app, &long, Some((long.len(), long.len())));
-    assert!(last.1 > first.1, "{first:?} {last:?}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：编辑区和 Markdown 预览中的 emoji 序列（变体选择符、肤色、组合、国旗、键帽）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_emoji_sequences() {
-    let dir = sample_folder("emoji-sequences");
-    let path = dir.join("emoji.md");
-    let text = "# Emoji 😀 ⭐ ✅\n\n\
-        heart ❤\u{fe0f} warn ⚠\u{fe0f} sun ☀\u{fe0f}|end\n\n\
-        skin 👍\u{1f3fd} 👋\u{1f3fb} 🧑\u{1f3ff}\u{200d}💻|end\n\n\
-        family 👨\u{200d}👩\u{200d}👧 👩\u{200d}❤\u{fe0f}\u{200d}👨 🏳\u{fe0f}\u{200d}🌈|end\n\n\
-        flags 🇨🇳 🇯🇵 🇺🇸 keycap 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3}|end\n\n\
-        text ☺ ✔ ❤ ☺\u{fe0e} plain 中文 abc|end\n";
-    std::fs::write(&path, text).unwrap();
-    let mut app = app_with(&path, false);
-    shoot(&mut app, "emoji-sequences-editor");
-    app.set_preview_mode(PreviewMode::Preview);
-    settle(&mut app);
-    shoot(&mut app, "emoji-sequences-preview");
     let _ = std::fs::remove_dir_all(&dir);
 }

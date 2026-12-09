@@ -54,6 +54,8 @@ pub(super) enum Source {
     Tree(Filter, bool),
     /// 只搜索这些文件（重新搜索一批文件）。
     Files(Vec<PathBuf>),
+    /// 只搜索打开的文件和未命名的文档（整体搜索，见 [`ProjectSearch::start_in_open`]）。
+    Open(Vec<PathBuf>, Vec<Untitled>),
     /// 只搜索根目录和附加目录下的依赖目录，其中被忽略的文件也搜索。
     Dependencies,
 }
@@ -138,7 +140,7 @@ impl Walk {
                     .map(|request| request.dependencies())
                     .collect(),
             ),
-            Source::Files(files) => {
+            Source::Files(files) | Source::Open(files, _) => {
                 // 有未保存修改的远端文件按内存中的内容搜索，和本机的文件一起处理。
                 let (here, there): (Vec<PathBuf>, Vec<PathBuf>) = (files.iter().cloned())
                     .partition(|file| {
@@ -147,6 +149,13 @@ impl Walk {
                 (Scope::Files(here), self.file_requests(there))
             }
         };
+        if let Source::Open(_, untitled) = &self.source
+            && self.search_untitled(untitled, sender).is_break()
+        {
+            let _ = sender.send(Message::Done);
+            (self.wake)();
+            return;
+        }
 
         thread::scope(|threads| {
             for request in &requests {
@@ -177,17 +186,45 @@ impl Walk {
         (self.wake)();
     }
 
+    /// 按内存中的内容搜索未命名的文档，结果以 [`untitled_key`] 为键、以名字为相对路径；达到
+    /// 上限、或界面线程已不再接收时返回 `Break`。
+    fn search_untitled(&self, untitled: &[Untitled], sender: &Sender<Message>) -> ControlFlow<()> {
+        let searcher = Searcher::new(&self.matcher, &self.run.budget);
+        for doc in untitled {
+            if self.run.budget.stopped() {
+                return ControlFlow::Break(());
+            }
+            if let Some(matches) = searcher.text(&doc.text) {
+                let (path, name) = (untitled_key(doc.id), doc.name.clone());
+                self.send(path, name, matches, false, sender)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     /// 记入一个文件的匹配并送给界面线程；达到上限、或界面线程已不再接收时返回 `Break`。
     pub(super) fn emit(
         &self,
         path: PathBuf,
+        matches: Vec<LineMatch>,
+        lossy: bool,
+        sender: &Sender<Message>,
+    ) -> ControlFlow<()> {
+        let relative = crate::workspace::tree::labelled_path(&self.root, &self.extra, &path);
+        self.send(path, relative, matches, lossy, sender)
+    }
+
+    /// 同 [`Self::emit`]，相对路径 `relative` 由调用方给出。
+    fn send(
+        &self,
+        path: PathBuf,
+        relative: String,
         mut matches: Vec<LineMatch>,
         lossy: bool,
         sender: &Sender<Message>,
     ) -> ControlFlow<()> {
         let flow = self.run.budget.take(&mut matches);
         if !matches.is_empty() {
-            let relative = crate::workspace::tree::labelled_path(&self.root, &self.extra, &path);
             let file = FileResult {
                 path,
                 relative,

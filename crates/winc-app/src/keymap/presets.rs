@@ -1,10 +1,13 @@
-//! 内置的键位方案：IDEA 和 VS Code，取各自在三个系统上的默认快捷键。
+//! 内置的键位方案：IDEA、VS Code 和 Eclipse，取各自在三个系统上的默认快捷键。
 //!
 //! 每张表一行是一个命令在一个生效范围内的键，分 macOS 和其他系统两列，Linux 上与 Windows
-//! 不同的键另列一张表。两套方案都没有的命令（终端面板内的切换、查找条的开关等）的键写在
-//! [`COMMON`]，两套方案共用；同一范围内同一个键在方案自己的表中另有用途时，以方案为准。
+//! 不同的键另列一张表。各方案都没有的命令（终端面板内的切换、查找条的开关等）的键写在
+//! [`COMMON`]，各方案共用；同一范围内同一个键在方案自己的表中另有用途时，以方案为准。
 
 use super::*;
+
+mod eclipse;
+use eclipse::{ECLIPSE, RESERVED};
 
 /// 内置的键位方案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,17 +17,20 @@ pub enum Preset {
     Idea,
     /// VS Code 的默认快捷键。
     VsCode,
+    /// Eclipse 的默认快捷键。
+    Eclipse,
 }
 
 impl Preset {
     /// 全部方案，按设置中列出的顺序。
-    pub const ALL: [Preset; 2] = [Preset::Idea, Preset::VsCode];
+    pub const ALL: [Preset; 3] = [Preset::Idea, Preset::VsCode, Preset::Eclipse];
 
     /// 返回配置文件中的写法。
     pub fn key(self) -> &'static str {
         match self {
             Preset::Idea => "idea",
             Preset::VsCode => "vscode",
+            Preset::Eclipse => "eclipse",
         }
     }
 
@@ -38,6 +44,7 @@ impl Preset {
         match self {
             Preset::Idea => "IntelliJ IDEA",
             Preset::VsCode => "VS Code",
+            Preset::Eclipse => "Eclipse",
         }
     }
 
@@ -46,11 +53,7 @@ impl Preset {
     /// [`COMMON`] 中的键在同一范围内被方案自己的表占用时不绑定，例如 VS Code 方案在 Windows、
     /// Linux 上用 `Ctrl+Shift+5` 拆分终端，共用的「聚焦第 5 个终端」不再用它。
     pub fn bindings(self, os: Os) -> Vec<Binding> {
-        let (table, linux) = match self {
-            Preset::Idea => (IDEA, IDEA_LINUX),
-            Preset::VsCode => (VSCODE, VSCODE_LINUX),
-        };
-        let own = rows_bindings(table, linux, os);
+        let own = self.own_bindings(os);
         let taken = |b: &Binding| {
             (own.iter()).any(|o| (o.first, o.second, o.when) == (b.first, b.second, b.when))
         };
@@ -59,8 +62,42 @@ impl Preset {
             .filter(|b| !taken(b))
             .collect();
         out.extend(own);
-        out.sort_by_key(|b| b.when.breadth());
+        // 同一范围内鼠标键排在按键之后：「快捷键」页和菜单里先写按键。
+        out.sort_by_key(|b| (b.when.breadth(), b.first.key.is_mouse()));
         out
+    }
+}
+
+impl Preset {
+    /// 返回方案自己的表在 `os` 上的绑定，不含 [`COMMON`]。
+    ///
+    /// Eclipse 方案中没有的命令沿用 IDEA 方案的键：同一命令在同一范围内没有 Eclipse 的键，且
+    /// 这个键在 Eclipse 方案中没有别的用途，也不是 Eclipse 惯用于其他命令的键（[`RESERVED`]）。
+    fn own_bindings(self, os: Os) -> Vec<Binding> {
+        match self {
+            Preset::Idea => rows_bindings(IDEA, IDEA_LINUX, os),
+            Preset::VsCode => rows_bindings(VSCODE, VSCODE_LINUX, os),
+            Preset::Eclipse => {
+                let mut own = rows_bindings(ECLIPSE, &[], os);
+                let reserved = match os {
+                    Os::Mac => RESERVED.0,
+                    Os::Windows | Os::Linux => RESERVED.1,
+                };
+                let reserved: Vec<_> = reserved.iter().filter_map(|k| parse_spec(k)).collect();
+                let free = |b: &Binding| {
+                    !reserved.contains(&(b.first, b.second))
+                        && !(own.iter()).any(|o| {
+                            (o.action, o.when) == (b.action, b.when)
+                                || (o.first, o.second) == (b.first, b.second)
+                        })
+                };
+                let inherited: Vec<Binding> = (rows_bindings(IDEA, IDEA_LINUX, os).into_iter())
+                    .filter(free)
+                    .collect();
+                own.extend(inherited);
+                own
+            }
+        }
     }
 }
 
@@ -118,17 +155,14 @@ const fn row(
 use Action::*;
 use When::*;
 
-/// 两套方案共用的键：终端面板、查找条和搜索面板的开关、「快捷键」页。
+/// 两套方案共用的键：预览的显示方式、终端面板、查找条和搜索面板的开关、「快捷键」页。
+///
+/// 预览的显示方式在 Windows、Linux 上用 `Shift+Alt`：Windows 把 `AltGr` 当作 `Ctrl+Alt`，
+/// 不少键盘布局用 `AltGr` 加数字输入 `~`、`^` 等字符。
 pub(super) const COMMON: &[PresetRow] = &[
-    row(FocusTerminal1, Terminal, &["ctrl+1"], &["ctrl+shift+1"]),
-    row(FocusTerminal2, Terminal, &["ctrl+2"], &["ctrl+shift+2"]),
-    row(FocusTerminal3, Terminal, &["ctrl+3"], &["ctrl+shift+3"]),
-    row(FocusTerminal4, Terminal, &["ctrl+4"], &["ctrl+shift+4"]),
-    row(FocusTerminal5, Terminal, &["ctrl+5"], &["ctrl+shift+5"]),
-    row(FocusTerminal6, Terminal, &["ctrl+6"], &["ctrl+shift+6"]),
-    row(FocusTerminal7, Terminal, &["ctrl+7"], &["ctrl+shift+7"]),
-    row(FocusTerminal8, Terminal, &["ctrl+8"], &["ctrl+shift+8"]),
-    row(FocusTerminal9, Terminal, &["ctrl+9"], &["ctrl+shift+9"]),
+    row(ShowPreviewSource, Editor, &["alt+cmd+1"], &["shift+alt+1"]),
+    row(ShowPreviewSplit, Editor, &["alt+cmd+2"], &["shift+alt+2"]),
+    row(ShowPreviewOnly, Editor, &["alt+cmd+3"], &["shift+alt+3"]),
     row(NewTerminal, Terminal, &["cmd+t"], &["ctrl+shift+t"]),
     row(CloseTerminal, Terminal, &["cmd+w"], &["ctrl+shift+w"]),
     row(FindInTerminal, Terminal, &["cmd+f"], &["ctrl+shift+f"]),
@@ -164,6 +198,9 @@ pub(super) const COMMON: &[PresetRow] = &[
     row(FoldOutput, Terminal, &["alt+cmd+["], &[]),
     row(UnfoldOutput, Terminal, &["alt+cmd+]"], &[]),
     row(RecordKeys, KeysPage, &["alt+cmd+k"], &["alt+k"]),
+    // 鼠标侧面的后退、前进键；与键盘上的键同一范围，在「快捷键」页中列在同一行。
+    row(GoBack, Global, &["mouse_back"], &["mouse_back"]),
+    row(GoForward, Global, &["mouse_forward"], &["mouse_forward"]),
     row(PreviewSelected, Tree, &["space"], &["space"]),
     row(ToggleCase, Panel, &["alt+cmd+c"], &["alt+c"]),
     row(ToggleWord, Panel, &["alt+cmd+w"], &["alt+w"]),
@@ -238,6 +275,7 @@ pub(super) const COMMON: &[PresetRow] = &[
         &["ctrl+shift+]"],
     ),
     row(MarkdownImage, Markdown, &["ctrl+cmd+i"], &["ctrl+shift+i"]),
+    row(MarkdownToggleTask, Markdown, &["alt+cmd+x"], &["alt+x"]),
     row(MarkdownFocusMode, Markdown, &["f8"], &["f8"]),
     row(MarkdownTypewriterMode, Markdown, &["f9"], &["f9"]),
     row(
@@ -246,6 +284,9 @@ pub(super) const COMMON: &[PresetRow] = &[
         &["alt+shift+cmd+v"],
         &["ctrl+alt+shift+v"],
     ),
+    // 两套方案在 macOS 上都用 ⌃⌘F，与菜单栏「窗口」菜单中的「进入全屏幕」相同。Windows、Linux
+    // 上只有 VS Code 方案用 F11，IDEA 方案的 F11 是书签（见 `ToggleBookmark`）。
+    row(ToggleFullScreen, Global, &["ctrl+cmd+f"], &[]),
 ];
 
 /// 共用的键在 Linux 上与 Windows 不同的部分。
@@ -299,7 +340,7 @@ pub(super) const IDEA: &[PresetRow] = &[
     row(ChangesRollback, Changes, &["alt+cmd+z"], &["ctrl+alt+z"]),
     row(
         MaximizeTerminal,
-        Terminal,
+        Everywhere,
         &["shift+cmd+'"],
         &["ctrl+shift+'"],
     ),
@@ -410,6 +451,8 @@ pub(super) const IDEA: &[PresetRow] = &[
         &["ctrl+shift+alt+c"],
     ),
     row(HighlightWord, Editor, &["shift+cmd+f7"], &["ctrl+shift+f7"]),
+    row(LspHover, Editor, &["f1"], &["ctrl+q"]),
+    row(LspComplete, Editor, &["ctrl+space"], &["ctrl+space"]),
     row(NextDifference, Editor, &["f7"], &["f7"]),
     row(PreviousDifference, Editor, &["shift+f7"], &["shift+f7"]),
     row(
@@ -440,6 +483,8 @@ pub(super) const IDEA: &[PresetRow] = &[
         &["alt+insert", "ctrl+shift+alt+insert"],
     ),
     row(Save, Global, &["cmd+s"], &["ctrl+s"]),
+    // 「最近的文件」：本窗口在当前目录中最近打开过的文件。
+    row(OpenRecentFile, Global, &["cmd+e"], &["ctrl+e"]),
     row(CloseTab, Global, &["cmd+w"], &["ctrl+f4"]),
     row(
         NextTab,
@@ -476,11 +521,36 @@ pub(super) const IDEA: &[PresetRow] = &[
     row(ShowCommit, Global, &["cmd+k"], &["ctrl+k"]),
     row(GitShowLog, Global, &["cmd+9"], &["alt+9"]),
     row(GitRewordCommit, Editor, &["f2"], &["f2"]),
+    // 排在编辑提交说明之后：日志中的 F2 编辑提交说明，其余位置转到下一处问题。
+    row(LspNextProblem, Editor, &["f2"], &["f2"]),
+    row(LspPreviousProblem, Editor, &["shift+f2"], &["shift+f2"]),
+    row(LatexFocusMode, Editor, &["f8"], &["f8"]),
+    row(LspRename, Editor, &["shift+f6"], &["shift+f6"]),
+    row(LspCodeActions, Editor, &["alt+enter"], &["alt+enter"]),
+    // 编辑区中优先于查找条的「全部替换」（`⌥⌘↩`），焦点在查找条里时仍是全部替换。
+    row(InsertLineBelow, Editor, &["shift+enter"], &["shift+enter"]),
+    row(
+        InsertLineAbove,
+        Editor,
+        &["alt+cmd+enter"],
+        &["ctrl+alt+enter"],
+    ),
     row(GitGoToChildCommit, Editor, &["left"], &["left"]),
     row(GitGoToParentCommit, Editor, &["right"], &["right"]),
     row(GitPull, Global, &["cmd+t"], &["ctrl+t"]),
     row(GitPush, Global, &["shift+cmd+k"], &["ctrl+shift+k"]),
     row(ToggleTerminal, Everywhere, &["alt+f12"], &["alt+f12"]),
+    // 切换到第几个终端在所有区域生效：这些键在本方案中没有别的用途（`Ctrl+Shift+1` 的替换当前
+    // 匹配只在查找条打开时执行）。
+    row(FocusTerminal1, Everywhere, &["ctrl+1"], &["ctrl+shift+1"]),
+    row(FocusTerminal2, Everywhere, &["ctrl+2"], &["ctrl+shift+2"]),
+    row(FocusTerminal3, Everywhere, &["ctrl+3"], &["ctrl+shift+3"]),
+    row(FocusTerminal4, Everywhere, &["ctrl+4"], &["ctrl+shift+4"]),
+    row(FocusTerminal5, Everywhere, &["ctrl+5"], &["ctrl+shift+5"]),
+    row(FocusTerminal6, Everywhere, &["ctrl+6"], &["ctrl+shift+6"]),
+    row(FocusTerminal7, Everywhere, &["ctrl+7"], &["ctrl+shift+7"]),
+    row(FocusTerminal8, Everywhere, &["ctrl+8"], &["ctrl+shift+8"]),
+    row(FocusTerminal9, Everywhere, &["ctrl+9"], &["ctrl+shift+9"]),
     row(RunConfiguration, Global, &["ctrl+r"], &["shift+f10"]),
     row(StopConfiguration, Global, &["cmd+f2"], &["ctrl+f2"]),
     row(
@@ -676,6 +746,7 @@ pub(super) const VSCODE: &[PresetRow] = &[
         &[],
     ),
     row(RevealInFinder, NotEditor, &["alt+cmd+r"], &["shift+alt+r"]),
+    // 与侧栏开关同键：没有选区时让给侧栏开关。
     row(MarkdownBold, Markdown, &["cmd+b"], &["ctrl+b"]),
     row(MarkdownItalic, Markdown, &["cmd+i"], &["ctrl+i"]),
     row(CopyActivePath, Global, &["cmd+k p"], &["ctrl+k p"]),
@@ -705,8 +776,16 @@ pub(super) const VSCODE: &[PresetRow] = &[
     row(NewWindow, Global, &["shift+cmd+n"], &["ctrl+shift+n"]),
     row(OpenFile, Global, &["cmd+o"], &["ctrl+o"]),
     row(OpenRecent, Global, &["ctrl+r"], &["ctrl+r"]),
+    // 「打开最近的文件」没有对应的命令，不绑定：`Ctrl+E` 在本方案中是快速打开。
     row(Save, Global, &["cmd+s"], &["ctrl+s"]),
     row(SaveAs, Global, &["shift+cmd+s"], &["ctrl+shift+s"]),
+    row(SaveAll, Global, &["alt+cmd+s"], &["ctrl+k s"]),
+    row(
+        SaveWithoutFormatting,
+        Global,
+        &["cmd+k s"],
+        &["ctrl+k ctrl+shift+s"],
+    ),
     row(CloseTab, Global, &["cmd+w"], &["ctrl+f4", "ctrl+w"]),
     row(CloseWindow, Global, &["shift+cmd+w"], &["ctrl+shift+w"]),
     row(CloseOtherTabs, Global, &["alt+cmd+t"], &[]),
@@ -777,6 +856,12 @@ pub(super) const VSCODE: &[PresetRow] = &[
     row(ReplaceInFiles, Global, &["shift+cmd+h"], &["ctrl+shift+h"]),
     row(NextResult, Global, &["f4"], &["f4"]),
     row(PreviousResult, Global, &["shift+f4"], &["shift+f4"]),
+    // 排在下一处问题之前：编辑 LaTeX 源码时 F8 切换专注模式，其余文件转到下一处问题。
+    row(LatexFocusMode, Editor, &["f8"], &["f8"]),
+    row(LspNextProblem, Editor, &["f8"], &["f8"]),
+    row(LspPreviousProblem, Editor, &["shift+f8"], &["shift+f8"]),
+    row(LspHover, Editor, &["cmd+k cmd+i"], &["ctrl+k ctrl+i"]),
+    row(LspComplete, Editor, &["ctrl+space"], &["ctrl+space"]),
     row(NextDifference, Editor, &["f7", "alt+f5"], &["f7", "alt+f5"]),
     row(
         PreviousDifference,
@@ -796,10 +881,39 @@ pub(super) const VSCODE: &[PresetRow] = &[
     row(ShowCommit, Global, &["ctrl+shift+g"], &["ctrl+shift+g"]),
     // 本方案没有这个命令；F2 是重命名，编辑提交说明与之相当。
     row(GitRewordCommit, Editor, &["f2"], &["f2"]),
+    row(LspRename, Editor, &["f2"], &["f2"]),
+    row(LspCodeActions, Editor, &["cmd+."], &["ctrl+."]),
+    row(InsertLineBelow, Editor, &["cmd+enter"], &["ctrl+enter"]),
+    row(
+        InsertLineAbove,
+        Editor,
+        &["shift+cmd+enter"],
+        &["ctrl+shift+enter"],
+    ),
     // 本方案没有提交日志，转到子提交、父提交沿用 IDEA 方案的键。
     row(GitGoToChildCommit, Editor, &["left"], &["left"]),
     row(GitGoToParentCommit, Editor, &["right"], &["right"]),
     row(ToggleTerminal, Everywhere, &["ctrl+`"], &["ctrl+`"]),
+    // 切换到第几个终端：macOS 上的 `Ctrl+数字` 在终端以外切换编辑器标签，只在终端里生效；其他
+    // 系统上在所有区域生效，终端里的 `Ctrl+Shift+5` 仍是拆分终端。
+    row(FocusTerminal1, Terminal, &["ctrl+1"], &[]),
+    row(FocusTerminal1, Everywhere, &[], &["ctrl+shift+1"]),
+    row(FocusTerminal2, Terminal, &["ctrl+2"], &[]),
+    row(FocusTerminal2, Everywhere, &[], &["ctrl+shift+2"]),
+    row(FocusTerminal3, Terminal, &["ctrl+3"], &[]),
+    row(FocusTerminal3, Everywhere, &[], &["ctrl+shift+3"]),
+    row(FocusTerminal4, Terminal, &["ctrl+4"], &[]),
+    row(FocusTerminal4, Everywhere, &[], &["ctrl+shift+4"]),
+    row(FocusTerminal5, Terminal, &["ctrl+5"], &[]),
+    row(FocusTerminal5, Everywhere, &[], &["ctrl+shift+5"]),
+    row(FocusTerminal6, Terminal, &["ctrl+6"], &[]),
+    row(FocusTerminal6, Everywhere, &[], &["ctrl+shift+6"]),
+    row(FocusTerminal7, Terminal, &["ctrl+7"], &[]),
+    row(FocusTerminal7, Everywhere, &[], &["ctrl+shift+7"]),
+    row(FocusTerminal8, Terminal, &["ctrl+8"], &[]),
+    row(FocusTerminal8, Everywhere, &[], &["ctrl+shift+8"]),
+    row(FocusTerminal9, Terminal, &["ctrl+9"], &[]),
+    row(FocusTerminal9, Everywhere, &[], &["ctrl+shift+9"]),
     // 焦点在终端里也开关面板；终端应用优先时 Ctrl+J 交给程序（换行）。
     row(ToggleTerminalPanel, Everywhere, &["cmd+j"], &["ctrl+j"]),
     row(StopConfiguration, Global, &["shift+f5"], &["shift+f5"]),
@@ -819,6 +933,8 @@ pub(super) const VSCODE: &[PresetRow] = &[
         &["ctrl+-", "ctrl+shift+-", "ctrl+numpad_subtract"],
     ),
     row(ResetZoom, Everywhere, &["cmd+numpad0"], &["ctrl+numpad0"]),
+    // Windows、Linux 上的全屏；macOS 上的 ⌃⌘F 见 `COMMON`。
+    row(ToggleFullScreen, Global, &[], &["f11"]),
     row(RunConfiguration, Global, &["ctrl+f5"], &["ctrl+f5"]),
     row(SendHttpRequest, Editor, &["alt+cmd+r"], &["ctrl+alt+r"]),
     // macOS 上与系统文本框相同的 `⌃` 字母键。

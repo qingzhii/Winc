@@ -648,11 +648,11 @@ fn system() -> String {
 fn deployment(dir: &str, digest: &str) -> remote::Deploy {
     remote::Deploy {
         dir: dir.to_owned(),
-        programs: vec![remote::Program {
-            system: system(),
-            digest: digest.to_owned(),
-            content: std::fs::read(env!("CARGO_BIN_EXE_winc-server")).unwrap(),
-        }],
+        programs: vec![remote::Program::with_content(
+            system(),
+            digest.to_owned(),
+            std::fs::read(env!("CARGO_BIN_EXE_winc-server")).unwrap(),
+        )],
     }
 }
 
@@ -672,6 +672,7 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
     let home = dir.join("it's home");
     let deploy = deployment(home.to_str().unwrap(), "0af3");
     let installed = home.join("0af3/winc-server");
+    let program = std::fs::read(env!("CARGO_BIN_EXE_winc-server")).unwrap();
     std::fs::write(dir.join("note.txt"), "here").unwrap();
 
     // 第一次连接：上传目录和程序都不存在，上传后启动，连接可用。
@@ -683,7 +684,7 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
         fs::read(through(&target, &dir.join("note.txt"))).unwrap(),
         b"here"
     );
-    assert!(std::fs::read(&installed).unwrap() == deploy.programs[0].content);
+    assert!(std::fs::read(&installed).unwrap() == program);
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode(&installed), mode(&home)), (0o700, 0o700));
     // 目录中只有程序本身，没有留下临时文件。
@@ -697,26 +698,45 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
     }
     std::fs::write(home.join("bbbb/kept by someone"), "").unwrap();
     std::fs::write(home.join("readme"), "").unwrap();
+    // 中断的上传留下的临时文件，名字以写入它的进程号结尾：进程已不存在的（进程号取不会出现的
+    // 最大值），以及仍在进行的（本进程）。
+    let (gone, running) = (
+        "winc-server.2147483647",
+        format!("winc-server.{}", std::process::id()),
+    );
+    std::fs::create_dir(home.join("cccc")).unwrap();
+    for temporary in [home.join("cccc").join(gone), home.join("0af3").join(gone)] {
+        std::fs::write(temporary, "partial").unwrap();
+    }
+    std::fs::write(home.join("0af3").join(&running), "partial").unwrap();
 
-    // 第二次连接：程序已在，不再上传。这里给出的内容长度相同但不是程序，若被上传则无法启动。
+    // 第二次连接：程序已在，不再取出、上传；若要取出则连接失败。
     let mut reused = deploy.clone();
-    reused.programs[0].content = vec![0; deploy.programs[0].content.len()];
+    reused.programs[0].fetch = std::sync::Arc::new(|| Err("fetched again".to_owned()));
     let connection =
         Connection::deploy(bootstrap(&reused), &reused, &remote::Abort::default()).unwrap();
-    assert!(std::fs::read(&installed).unwrap() == deploy.programs[0].content);
+    assert!(std::fs::read(&installed).unwrap() == program);
     // 等服务进程退出：它还在运行时程序文件不能改写。
     connection.close();
     // 已有的程序残缺（字节数不符）：重新上传后仍然启动。
     std::fs::write(&installed, "damaged").unwrap();
     std::fs::set_permissions(&installed, PermissionsExt::from_mode(0o700)).unwrap();
     drop(Connection::deploy(bootstrap(&deploy), &deploy, &remote::Abort::default()).unwrap());
-    assert!(std::fs::read(&installed).unwrap() == deploy.programs[0].content);
-    // 连接时只清理旧版本：名字是摘要、其中只有程序本身的目录。其余的都不动。
-    let mut left: Vec<_> = (std::fs::read_dir(&home).unwrap())
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
-    assert_eq!(left, ["0af3", "bbbb", "notes", "readme"]);
+    assert!(std::fs::read(&installed).unwrap() == program);
+    // 连接时只清理名字是摘要的目录：删除进程已不存在的临时文件，删除只有程序本身或因此变空的
+    // 旧版本目录。其余的都不动。
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = (std::fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&home), ["0af3", "bbbb", "notes", "readme"]);
+    assert_eq!(
+        names(&home.join("0af3")),
+        ["winc-server".to_owned(), running]
+    );
     assert!(home.join("bbbb/winc-server").is_file() && home.join("notes/winc-server").is_file());
 
     // 以 `~/` 开头的上传目录相对于主目录。
@@ -753,8 +773,11 @@ fn a_connection_that_cannot_start_the_server_reports_why() {
     );
 
     // 上传的内容不是可以运行的程序：启动失败，而不是停在等待应答上；原因取自错误输出。
+    // 样本指定不存在的解释器，内核以 `ENOENT` 拒绝执行，`sh` 不会把内容当作脚本运行，
+    // 结果与 `PATH` 中有哪些命令无关。
     let mut broken = deployment(dir.join("broken").to_str().unwrap(), "0af3");
-    broken.programs[0].content = b"not a program".to_vec();
+    let script = b"#!/nonexistent/interpreter\n".to_vec();
+    broken.programs[0] = remote::Program::with_content(system(), "0af3".to_owned(), script);
     let error = Connection::deploy(bootstrap(&broken), &broken, &remote::Abort::default());
     let error = error.unwrap_err();
     assert!(
@@ -913,6 +936,7 @@ fn the_server_searches_a_folder_and_stops_when_asked() {
         root: dir.as_os_str().as_bytes().to_vec(),
         paths: vec![dir.as_os_str().as_bytes().to_vec()],
         skip: Vec::new(),
+        exclude: host::Exclusion::default(),
     };
     let start = |request: &Request| {
         let exec = remote::Exec::this_server()
@@ -1190,8 +1214,8 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
     let target = connect("paced");
     let dir = scratch("paced");
     let far = through(&target, &dir);
-    // 共 16 MiB，每写出 4 KiB 在文件里记一次进度。
-    let script = "i=0; while [ $i -lt 4096 ]; do head -c 4096 /dev/zero; i=$((i+1)); \
+    // 共 16 MiB，每写出 64 KiB 在文件里记一次进度。
+    let script = "i=0; while [ $i -lt 256 ]; do head -c 65536 /dev/zero; i=$((i+1)); \
                   echo $i > progress; done";
     let mut running = remote::spawn(&far, &sh(script)).unwrap();
     let progress = || {
@@ -1214,8 +1238,8 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
             seen = (now, Instant::now());
         }
     }
-    // 上限 2 MiB，加上两端管道里的：远不到全部的 4096 次。
-    assert!((1..1024).contains(&seen.0), "停在第 {} 次", seen.0);
+    // 上限 2 MiB，加上两端管道里的：远不到全部的 256 次。
+    assert!((1..64).contains(&seen.0), "停在第 {} 次", seen.0);
 
     let mut total = 0;
     let mut buffer = vec![0; 64 << 10];
@@ -1227,9 +1251,9 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
         assert!(buffer[..read].iter().all(|&byte| byte == 0));
         total += read;
     }
-    assert_eq!(total, 4096 * 4096);
+    assert_eq!(total, 256 * 65536);
     assert_eq!(running.code(), Some(Some(0)));
-    assert_eq!(progress(), 4096);
+    assert_eq!(progress(), 256);
     remote::disconnect(&target);
 }
 
@@ -1398,5 +1422,35 @@ fn measure_other_requests_during_a_large_read() {
         at(95),
         at(100),
     );
+    remote::disconnect(&target);
+}
+
+/// 保持输入打开的命令：写入的内容随到随达，标准错误随到随交，关闭输入后命令读到结尾并结束。
+#[test]
+fn an_open_stdin_streams_input_and_forwards_stderr() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+
+    let target = connect("open-stdin");
+    let dir = scratch("open-stdin");
+    let far = through(&target, &dir);
+    let script = "while IFS= read -r line; do echo \"$line\"; echo \"err:$line\" >&2; done";
+    let mut running = remote::spawn(&far, &sh(script).keep_stdin()).unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&errors);
+    running.forward_stderr(move |data| sink.lock().unwrap().extend_from_slice(data));
+    let mut input = running.input();
+    let mut lines = BufReader::new(running);
+    for word in ["one", "two"] {
+        writeln!(input, "{word}").unwrap();
+        let mut line = String::new();
+        lines.read_line(&mut line).unwrap();
+        assert_eq!(line, format!("{word}\n"));
+    }
+    input.close();
+    let mut rest = String::new();
+    assert_eq!(lines.read_line(&mut rest).unwrap(), 0);
+    assert_eq!(lines.get_ref().code(), Some(Some(0)));
+    assert_eq!(&*errors.lock().unwrap(), b"err:one\nerr:two\n");
     remote::disconnect(&target);
 }

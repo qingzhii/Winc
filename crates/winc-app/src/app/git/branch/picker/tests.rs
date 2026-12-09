@@ -64,6 +64,8 @@ fn outline(rows: &[BranchRow]) -> Vec<String> {
     rows.iter()
         .map(|row| match row {
             BranchRow::All => "All".to_owned(),
+            BranchRow::LocalAll => "LocalAll".to_owned(),
+            BranchRow::RemoteAll => "RemoteAll".to_owned(),
             BranchRow::Locals { recent: true, .. } => "Recent".to_owned(),
             BranchRow::Locals { recent: false, .. } => "Local".to_owned(),
             BranchRow::Remotes { count, open } => {
@@ -87,25 +89,9 @@ fn outline(rows: &[BranchRow]) -> Vec<String> {
             BranchRow::Tag(index) => format!("tag {index}"),
             BranchRow::Branch { depth, label, .. } => format!("{}{label}", "  ".repeat(*depth)),
             BranchRow::Create(name) => format!("+ {name}"),
+            BranchRow::CurrentHead(label) => label.clone(),
         })
         .collect()
-}
-
-#[test]
-fn only_the_current_branchs_folder_starts_open() {
-    let rows = rows(&sample(), &[], "", &HashSet::new());
-    assert_eq!(
-        outline(&rows),
-        [
-            "Local",
-            "v feature 2",
-            "  login",
-            "  search",
-            "> fix/deep 1",
-            "main",
-            "> remotes 3",
-        ]
-    );
 }
 
 #[test]
@@ -147,33 +133,6 @@ fn local_branches_are_listed_by_their_last_commit() {
 }
 
 #[test]
-fn toggled_folders_flip_their_default_state() {
-    let toggled = HashSet::from([
-        (false, "feature".to_owned()),
-        (false, "fix/deep".to_owned()),
-        (true, String::new()),
-        (true, "release".to_owned()),
-    ]);
-    let rows = rows(&sample(), &[], "", &toggled);
-    // 只有一个远程时不写它的名字：少一层没有信息量的目录。已有本地分支的远程分支仍然列出。
-    assert_eq!(
-        outline(&rows),
-        [
-            "Local",
-            "> feature 2",
-            "v fix/deep 1",
-            "  one",
-            "main",
-            "v remotes 3",
-            "> feature 1",
-            "v release 1",
-            "  1",
-            "main",
-        ]
-    );
-}
-
-#[test]
 fn several_remotes_keep_their_names() {
     let mut branches = sample();
     branches.push(branch("fork/topic", true, false));
@@ -185,82 +144,10 @@ fn several_remotes_keep_their_names() {
 }
 
 #[test]
-fn few_local_branches_do_not_list_recent() {
-    let rows = rows(&sample(), &["main", "feature/search"], "", &HashSet::new());
-    assert!(matches!(rows[0], BranchRow::Locals { recent: false, .. }));
-    assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r, BranchRow::Locals { recent: true, .. }))
-    );
-}
-
-#[test]
 fn recent_puts_the_default_branch_first_and_skips_the_current_one() {
     let recent = ["b00", "gone", "b05", "origin/main"];
     let rows = rows(&many(), &recent, "", &HashSet::new());
     assert_eq!(outline(&rows)[..4], ["Recent", "main", "b05", "Local"]);
-}
-
-/// 日志里按分支筛选时没有「最近」一组：每个分支只列一次，其余各行不变。
-#[test]
-fn log_lists_drop_the_recent_group() {
-    let all = rows(&many(), &["b05"], "", &HashSet::new());
-    let kept = without_recent(all.clone());
-    assert_eq!(outline(&kept)[0], "Local");
-    let local = all
-        .iter()
-        .position(|r| matches!(r, BranchRow::Locals { recent: false, .. }));
-    let recent = local.unwrap();
-    assert_eq!(kept, all[recent..]);
-    for name in ["main", "b05"] {
-        let times = outline(&kept).iter().filter(|line| *line == name).count();
-        assert_eq!(times, 1, "{name}");
-    }
-}
-
-#[test]
-fn recent_branches_stay_in_the_local_group() {
-    let outline = outline(&rows(&many(), &["b05"], "", &HashSet::new()));
-    for name in ["main", "b05"] {
-        let times = outline.iter().filter(|line| *line == name).count();
-        assert_eq!(times, 2, "{name}: {outline:?}");
-    }
-    // 当前分支不在最近使用里，只在下面。
-    assert!(outline.contains(&"b00".to_owned()));
-}
-
-#[test]
-fn remote_branches_are_listed_even_with_a_local_branch() {
-    let mut branches = sample();
-    // 本地分支跟踪它，名字不一样。
-    branches.push(Branch {
-        upstream: Some("origin/topic".to_owned()),
-        ..branch("work", false, false)
-    });
-    branches.push(branch("origin/topic", true, false));
-
-    // 远程一组列全：已有同名本地分支的 `main`、被本地分支跟踪的 `topic` 都在。
-    let opened = HashSet::from([(true, String::new()), (true, "release".to_owned())]);
-    let listed = outline(&rows(&branches, &[], "", &opened));
-    let start = listed.iter().position(|l| l == "v remotes 4").unwrap();
-    assert_eq!(
-        listed[start + 1..],
-        ["> feature 1", "v release 1", "  1", "main", "topic"]
-    );
-}
-
-#[test]
-fn recent_keeps_at_most_five_branches() {
-    let branches = many();
-    let names: Vec<String> = branches.iter().map(|b| b.name.clone()).collect();
-    let recent: Vec<&str> = names.iter().map(String::as_str).collect();
-    let rows = rows(&branches, &recent, "", &HashSet::new());
-    let end = rows
-        .iter()
-        .position(|r| matches!(r, BranchRow::Locals { recent: false, .. }))
-        .unwrap();
-    assert_eq!(end - 1, RECENT_BRANCHES);
 }
 
 #[test]

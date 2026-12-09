@@ -169,14 +169,3 @@ fn inline_markup() {
         ("一  \n二\\\n三\n", "P 一\n二\n三\n"),
     ]);
 }
-
-#[test]
-fn gfm_tables() {
-    check(&[
-        // 转义的竖线保留在单元格中；缺少的单元格补为空。
-        (
-            "| a | b |\n|:-|-:|\n| x \\| y | z |\n| 只有一格 |\n",
-            "Table[Left, Right] head=true [\"a | b\", \"x | y | z\", \"只有一格 | \"]\n",
-        ),
-    ]);
-}

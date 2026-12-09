@@ -242,6 +242,8 @@ impl Workspace {
                 },
                 kind: EntryKind::Dir,
                 symlink: false,
+                modified: None,
+                size: None,
             }
         });
         Some(rows.collect())
@@ -249,13 +251,18 @@ impl Workspace {
 }
 
 /// 返回 `path` 相对于根目录 `root` 的路径，以 `/` 分隔；在附加目录中时相对于该目录，前面加上
-/// 它的前缀（`extra` 是各个附加目录的前缀和目录）。不在任何一个目录中时返回完整路径。
+/// 它的前缀（`extra` 是各个附加目录的前缀和目录）。不在任何一个目录中、或 `root` 为空（没有
+/// 打开目录）时返回用于显示的完整路径（[`crate::display_path`]），同样以 `/` 分隔。
 pub(crate) fn labelled_path(root: &Path, extra: &[(String, PathBuf)], path: &Path) -> String {
     let folder = extra.iter().find(|(_, folder)| path.starts_with(folder));
-    let relative = path.strip_prefix(folder.map_or(root, |(_, folder)| folder.as_path()));
+    let base = folder.map_or(root, |(_, folder)| folder.as_path());
+    let relative = path.strip_prefix(base).ok();
+    let Some(relative) = relative.filter(|_| !base.as_os_str().is_empty()) else {
+        return crate::display_path(path, None).replace(std::path::MAIN_SEPARATOR, "/");
+    };
     let label = folder.map(|(label, _)| Cow::Borrowed(label.as_str()));
     (label.into_iter())
-        .chain((relative.unwrap_or(path).components()).map(|c| c.as_os_str().to_string_lossy()))
+        .chain((relative.components()).map(|c| c.as_os_str().to_string_lossy()))
         .collect::<Vec<_>>()
         .join("/")
 }

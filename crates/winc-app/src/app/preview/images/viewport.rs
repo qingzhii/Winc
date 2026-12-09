@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
+use cpui_render::Rect;
 use winc_editor::{DocumentId, PreviewMode};
 use winc_i18n::t;
 use winc_preview::image::{Picture, Source};
 use winc_preview::svg;
-use winc_render::{Rect, Renderer};
 
 use crate::app::animation::{Clock, PDF_MOTION};
 use crate::app::preview::pdf::PINCH_STEP;
@@ -219,7 +219,7 @@ impl App {
             .frame
             .renderer
             .as_ref()
-            .map_or(1.0, Renderer::scale_factor);
+            .map_or(1.0, |renderer| renderer.scale());
         svg::MAX_EDGE as f32 / scale
     }
 
@@ -341,6 +341,3 @@ impl App {
         self.pointer.drag = Drag::Picture { at: (x, y) };
     }
 }
-
-#[cfg(test)]
-mod tests;

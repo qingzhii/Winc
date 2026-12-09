@@ -123,7 +123,7 @@ pub fn relaunch_from(target: &Path, location: &Location) -> Result<(), String> {
 }
 
 /// 应用包的路径；不是以 `.app` 包运行时返回 `None`。
-fn bundle_path() -> Option<PathBuf> {
+pub(crate) fn bundle_path() -> Option<PathBuf> {
     // SAFETY: `NSBundle` 的公开 API，在主线程调用；返回的字符串由主程序包持有，由 `rust_string`
     // 立即拷贝。
     let path = unsafe {

@@ -13,6 +13,10 @@ _winc_urlencode() {
   REPLY=${1//(#m)[^A-Za-z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH ))}}
 }
 
+if [[ $_winc_remote_open == 1 && -n $_winc_nonce ]]; then
+  builtin source -- "$_winc_dir/../winc-open.sh"
+fi
+
 _winc_precmd() {
   builtin local ret=$?
   if [[ -n $_winc_running ]]; then

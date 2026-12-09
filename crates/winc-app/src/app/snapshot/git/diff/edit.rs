@@ -2,70 +2,6 @@
 
 use super::*;
 
-/// 单击右侧固定的方法头：光标放到右侧文件的该行，右侧进入编辑，该行滚到类的固定行之下。
-#[test]
-fn clicking_a_pinned_diff_header_puts_the_caret_on_it() {
-    let (mut app, dir) = sticky_worktree_diff("diff-sticky-click");
-    scroll_right_line_to_top(&mut app, 30);
-    let header = app
-        .hits
-        .diff
-        .iter()
-        .find_map(|&(rect, target)| match target {
-            DiffTarget::Sticky(RIGHT, 2) => Some(rect),
-            _ => None,
-        })
-        .expect("右侧固定了方法头");
-    click(
-        &mut app,
-        (header.x + header.w / 2.0, header.y + header.h / 2.0),
-    );
-    paint(&mut app);
-    let source = worktree_source(&mut app);
-    assert_eq!(source.text().pos_to_line_col(source.selection.head).0, 2);
-    assert!(
-        app.editor
-            .active()
-            .unwrap()
-            .diff
-            .as_deref()
-            .unwrap()
-            .editing
-    );
-    assert!((right_row_below_top(&app, 2) - 1.0).abs() < 0.01);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 光标或查找到的匹配移到被固定行遮住的位置时，滚动到固定行之下：层数按目标行计算，
-/// 不取上一帧画面中的固定行数。
-#[test]
-fn diff_carets_and_matches_stay_below_the_pinned_headers() {
-    let (mut app, dir) = sticky_worktree_diff("diff-sticky-follow");
-    // 顶部是文件开头，没有固定行；目标行在方法里，外层有类和方法两层。
-    scroll_right_line_to_top(&mut app, 0);
-    let source = worktree_source(&mut app);
-    let at = source.text().line_col_to_pos(20, 8);
-    source.selection = Selection::point(at);
-    scroll_right_line_to_top(&mut app, 21);
-    assert!(app.diff_edit_text("x"));
-    paint(&mut app);
-    assert!(
-        right_row_below_top(&app, 20) > 2.0 - 1e-3,
-        "光标在两层固定行之下"
-    );
-
-    scroll_right_line_to_top(&mut app, 41);
-    let view = app.editor.active().unwrap().diff.as_deref().unwrap();
-    let start = view.new.text.line_to_char(40) + 8;
-    app.reveal_diff_match(RIGHT, start, start + 9);
-    paint(&mut app);
-    assert!(
-        right_row_below_top(&app, 40) > 2.0 - 1e-3,
-        "匹配在两层固定行之下"
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[test]
 fn diff_text_clicks_and_cursors_work_like_the_editor() {
     use crate::app::diff::DIFF_TEXT_PAD;
@@ -88,7 +24,7 @@ fn diff_text_clicks_and_cursors_work_like_the_editor() {
     // 第 `side` 侧第 `line` 行（从 0 起）第 `col` 列的窗口坐标；`gutter` 为真时取该行行号处的坐标。
     let at = |app: &App, side: usize, line: usize, col: usize, gutter: bool| {
         let view = app.editor.active().unwrap().diff.as_deref().unwrap();
-        let parts = crate::app::diff_parts(app.layout.editor, view, app.metrics.cell);
+        let parts = app.diff_parts(view);
         let row = view.rows[side]
             .iter()
             .position(|r| matches!(r, SideRow::Line { line: l, .. } if *l == line))
@@ -217,100 +153,6 @@ fn diff_text_clicks_and_cursors_work_like_the_editor() {
     assert_eq!(view.read_selected().unwrap(), "let value_9 = 9;\n");
 }
 
-/// 只读差异快照中的查找规则：替换快捷键只打开查找；预填规则与编辑器相同；长匹配横向
-/// 滚动到末端可见；单栏布局下未改动的行同样标出左侧的匹配；其他文档等待中的跳转作废。
-#[test]
-fn find_in_a_commit_diff_follows_the_editor_rules() {
-    use winc_editor::diff_view::{DiffSide, DiffView, LEFT, ReadSelection};
-
-    let dir = sample_folder("diff-commit-find-rules");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let other = app.editor.active().unwrap().id;
-    let language = winc_syntax::detect("main.rs");
-    let side = |text: &str| DiffSide::new("abc1234", text, None, language);
-    let wide = format!(
-        "{} long_identifier_at_the_far_right_end_of_the_line\n",
-        "x".repeat(400)
-    );
-    let old = format!("a -> b\nleft only\n{wide}");
-    let new = format!("a -> b\nright only\n{wide}");
-    app.editor
-        .show_diff_in(None, "main.rs", DiffView::new(side(&old), side(&new)));
-    paint(&mut app);
-    let set_read = |app: &mut App, side: usize, range: (usize, usize)| {
-        let view = app
-            .editor
-            .active_mut()
-            .unwrap()
-            .diff
-            .as_deref_mut()
-            .unwrap();
-        view.read_selection = Some(ReadSelection { side, range });
-    };
-
-    // 替换快捷键只打开查找；光标在符号 `->` 上时不预填。
-    set_read(&mut app, LEFT, (3, 3));
-    app.bars.search.query.clear();
-    app.open_search(true);
-    assert!(app.bars.find.open && !app.bars.find.replace_open);
-    assert_eq!(app.bars.search.query, "");
-
-    // 长匹配横向滚动到能显示其末端，且不越过起点。
-    app.bars
-        .find
-        .input
-        .set_text("long_identifier_at_the_far_right_end_of_the_line");
-    app.bars.search.query = "long_identifier_at_the_far_right_end_of_the_line".into();
-    app.search_changed();
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    let view = doc.diff.as_deref().unwrap();
-    let parts = crate::app::diff_parts(app.layout.editor, view, app.metrics.cell);
-    let width = parts.panes[LEFT].text.w - 2.0 * crate::app::diff::DIFF_TEXT_PAD;
-    let (x, x_end) = (401.0 * app.metrics.cell, 449.0 * app.metrics.cell);
-    assert!(
-        doc.scroll_x <= x && x_end <= doc.scroll_x + width,
-        "{}",
-        doc.scroll_x
-    );
-
-    // 查找快照时，其他文档等待中的跳转作废。
-    app.bars.find.pending_jump = Some((other, 0, false));
-    app.advance_search();
-    assert_eq!(app.bars.find.pending_jump, None);
-
-    // 单栏布局：未改动的行按右侧绘制，查找左侧时同样标出匹配。
-    app.close_search();
-    let doc = app.editor.active_mut().unwrap();
-    doc.scroll_x = 0.0;
-    doc.scroll_line = 0.0;
-    doc.diff.as_deref_mut().unwrap().set_unified(true);
-    set_read(&mut app, LEFT, (0, 0));
-    paint(&mut app);
-    let row = |app: &App| {
-        let renderer = app.frame.renderer.as_ref().unwrap();
-        let (scale, image) = (renderer.scale_factor(), renderer.image().unwrap());
-        let doc = app.editor.active().unwrap();
-        let view = doc.diff.as_deref().unwrap();
-        let parts = crate::app::diff_parts(app.layout.editor, view, app.metrics.cell);
-        // 单栏的第 0 行是未改动的 `a -> b`。
-        let y = ((parts.body.y + app.fonts.line_height * 0.5) * scale) as usize;
-        let w = image.width as usize;
-        image.pixels[y * w..(y + 1) * w].to_vec()
-    };
-    let plain = row(&app);
-    app.open_search(false);
-    app.bars.find.input.set_text("->");
-    app.bars.search.query = "->".into();
-    app.search_changed();
-    paint(&mut app);
-    let view = app.editor.active().unwrap().diff.as_deref().unwrap();
-    assert_eq!(view.read_selection.map(|s| s.side), Some(LEFT));
-    assert_ne!(row(&app), plain, "左侧的匹配在单栏的未改动行上标出");
-
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[test]
 fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
     use winc_editor::diff_view::{LEFT, RIGHT};
@@ -345,11 +187,7 @@ fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
     assert!(app.editor.diff_unified);
     let parts = |app: &App| {
         let doc = app.editor.active().unwrap();
-        crate::app::diff_parts(
-            app.layout.editor,
-            doc.diff.as_deref().unwrap(),
-            app.metrics.cell,
-        )
+        app.diff_parts(doc.diff.as_deref().unwrap())
     };
     let inline = parts(&app);
     assert_eq!(inline.panes[LEFT].text, inline.panes[RIGHT].text);
@@ -387,8 +225,7 @@ fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
     assert_eq!(diff.read_caret().map(|c| c.0), Some(LEFT));
     // 选中、复制的是旧行的内容。
     app.pointer.last_click = None;
-    click(&mut app, old);
-    click(&mut app, old);
+    double_click(&mut app, old);
     let diff = app.editor.active().unwrap().diff.as_deref().unwrap();
     assert_eq!(diff.read_selected().as_deref(), Some("value_5"));
 
@@ -478,29 +315,4 @@ fn typing_at_the_read_caret_opens_the_file_and_edits_there() {
     assert!(text.contains("Xlet value_5 = 500;"), "{text}");
 
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn diffs_render_whitespace_like_the_editor() {
-    use winc_config::RenderWhitespace;
-
-    use super::super::editor::whitespace::{changed, pixels_with};
-
-    let dir = search_folder("whitespace-diff");
-    if !long_repo(&dir) {
-        return;
-    }
-    let mut app = app_with(&dir.join("src/main.rs"), false);
-    app.settings_toggle(Setting::GitModule);
-    app.run(winc_editor::Command::Insert("use std::fs;\n".into()));
-    app.run_action(Action::GitShowChanges);
-    paint(&mut app);
-    assert!(app.editor.active().unwrap().diff.is_some());
-
-    let none = pixels_with(&mut app, RenderWhitespace::None);
-    // 没有选区时，「选中时」的效果等同于「不显示」。
-    assert_eq!(none, pixels_with(&mut app, RenderWhitespace::Selection));
-    assert!(changed(&none, &pixels_with(&mut app, RenderWhitespace::All)) > 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

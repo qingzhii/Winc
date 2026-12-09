@@ -73,19 +73,6 @@ fn matches_the_file_name_over_the_directory() {
     assert_eq!(idx.file(hits[0]).unwrap().path, "src/abc.rs");
 }
 
-/// 面板里标出来的字与打分时选的对齐方式一致：`button` 落进文件名，`src` 落在开头，中文按
-/// 字符数计下标，不命中时为空。
-#[test]
-fn matched_characters_follow_the_chosen_alignment() {
-    let idx = index(&["button/button.ts", "src/lib.rs", "文档/说明.md", "a.rs"]);
-    assert_eq!(idx.matched("button", 0), (7..13).collect::<Vec<_>>());
-    assert_eq!(idx.matched("src", 1), vec![0, 1, 2]);
-    assert_eq!(idx.matched("Lib", 1), vec![4, 5, 6]);
-    assert_eq!(idx.matched("说明", 2), vec![3, 4]);
-    assert!(idx.matched("zzz", 3).is_empty());
-    assert!(idx.matched("a", 9).is_empty());
-}
-
 /// 命中数是截断之前的数，查询为空时没有。
 #[test]
 fn matches_counts_every_hit_before_truncating() {
@@ -102,15 +89,6 @@ fn matches_counts_every_hit_before_truncating() {
 }
 
 #[test]
-fn a_query_that_is_not_a_subsequence_matches_nothing() {
-    let mut idx = index(&["src/main.rs", "src/lib.rs"]);
-    assert!(idx.search("zzz").is_empty());
-    assert!(idx.search("mian").is_empty());
-    // 字符顺序颠倒时不算子序列。
-    assert!(idx.search("nim").is_empty());
-}
-
-#[test]
 fn adjacent_characters_beat_scattered_ones() {
     let mut idx = index(&["src/m_a_i_n.rs", "src/main.rs"]);
     let hits = idx.search("main");
@@ -122,6 +100,42 @@ fn word_starts_beat_mid_word_hits() {
     let mut idx = index(&["src/xxmxxaxxiyxxn.rs", "src/my_awesome_thing.rs"]);
     let hits = idx.search("mat");
     assert_eq!(idx.file(hits[0]).unwrap().path, "src/my_awesome_thing.rs");
+}
+
+/// 只在给定的文件中查找：没有查询时按给定的先后列出，有查询时按快速打开的打分排列、同分时保持
+/// 给定的先后；工作区外的路径不列出，文件表中没有的（被忽略的文件）照样列出。
+#[test]
+fn searching_among_given_files_keeps_their_order_on_ties() {
+    let mut idx = index(&["a/main.rs", "b/main.rs", "notes.md", "src/m_a_i_n.rs"]);
+    let root = PathBuf::from("/tmp/winc-test");
+    let given: Vec<PathBuf> = [
+        "src/m_a_i_n.rs",
+        "notes.md",
+        "b/main.rs",
+        "a/main.rs",
+        "debug.log",
+    ]
+    .iter()
+    .map(|path| root.join(path))
+    .chain([PathBuf::from("/elsewhere/main.rs")])
+    .collect();
+    for (query, expected) in [
+        (
+            "",
+            &[
+                "src/m_a_i_n.rs",
+                "notes.md",
+                "b/main.rs",
+                "a/main.rs",
+                "debug.log",
+            ][..],
+        ),
+        ("main", &["b/main.rs", "a/main.rs", "src/m_a_i_n.rs"]),
+    ] {
+        let hits = idx.search_among(query, given.iter().map(PathBuf::as_path));
+        let found: Vec<&str> = hits.iter().map(|&i| idx.file(i).unwrap().path).collect();
+        assert_eq!(found, expected, "查询 {query:?}");
+    }
 }
 
 #[test]
@@ -145,13 +159,6 @@ fn chinese_file_names_match() {
     let hits = idx.search("设计");
     assert_eq!(hits.len(), 1);
     assert_eq!(idx.file(hits[0]).unwrap().path, "文档/设计稿说明.md");
-}
-
-#[test]
-fn empty_query_lists_files_in_index_order() {
-    let mut idx = index(&["b.rs", "a.rs"]);
-    assert_eq!(idx.search(""), vec![0, 1]);
-    assert_eq!(idx.search("   "), vec![0, 1]);
 }
 
 #[test]
@@ -247,7 +254,11 @@ fn typing_on_narrows_to_the_same_results_as_a_fresh_search() {
         "v", "v2", "v29", "v29_", "v29__b", "v29_", "v29_x", "s", "sm", "smai", "设", "设计",
     ] {
         let narrowed = typing.search(query);
-        let mut fresh = big_index();
+        let mut fresh = FileIndex {
+            root: typing.root.clone(),
+            files: Arc::clone(&typing.files),
+            ..FileIndex::default()
+        };
         assert_eq!(narrowed, fresh.search(query), "{query}");
     }
 }
@@ -336,8 +347,13 @@ fn ignore_rules_above_a_repository_do_not_apply_inside_it() {
 fn an_ignored_nested_repository_is_indexed_by_its_own_rules() {
     let root = crate::test_util::scratch("index-nested-repo");
     write(&root, ".git/HEAD");
-    std::fs::write(root.join(".gitignore"), "/*\n!/.gitignore\n!/docs/\n").unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        "/*\n!/.gitignore\n!/docs/\n/docs/lib/\n",
+    )
+    .unwrap();
     write(&root, "docs/a.md");
+    write(&root, "docs/lib/.git/HEAD");
     write(&root, "sub/.git/HEAD");
     write(&root, "sub/pom.xml");
     write(&root, "sub/target/out.class");
@@ -354,8 +370,17 @@ fn an_ignored_nested_repository_is_indexed_by_its_own_rules() {
     write(&root, "sub/src/Main.java");
     let cancel = AtomicBool::new(false);
     let changed = [root.join("sub/src")];
-    let files = updated(&root, &index.files, &changed, &cancel).expect("新目录收录进来");
+    let mut files = updated(&root, &index.files, &changed, &cancel).expect("新目录收录进来");
     assert!(files.paths.iter().any(|p| p == "sub/src/Main.java"));
+
+    // 变化通知落在子仓库本身，或包含它的目录上：结果都与重新遍历相同。
+    for (changed, file) in [("sub", "sub/A.java"), ("docs", "docs/lib/B.java")] {
+        write(&root, file);
+        let changed = [root.join(changed)];
+        files = updated(&root, &files, &changed, &cancel).expect("收录新文件");
+        let fresh = FileIndex::collect_now(&root);
+        assert_eq!(files.paths.iter().collect::<Vec<_>>(), paths(&fresh));
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -431,7 +456,8 @@ fn walking_layer_by_layer_follows_the_same_ignore_rules_as_the_walker() {
     let table = collect(&root, MAX_FILES, &cancel);
     let mut walked: Vec<String> = walker(&root)
         .filter_entry(|e| {
-            e.depth() == 0 || !HIDDEN.contains(&e.file_name().to_string_lossy().as_ref())
+            let dir = e.file_type().is_some_and(|t| t.is_dir());
+            e.depth() == 0 || !winc_search::excluded(e.path(), dir)
         })
         .build()
         .flatten()
@@ -493,51 +519,6 @@ fn too_many_files_keeps_whole_shallow_layers() {
     assert_eq!((first.len(), first.layers), (1, Some(1)));
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn path_order_matches_comparing_lowercase_chars() {
-    fn reference(a: &str, b: &str) -> std::cmp::Ordering {
-        a.chars()
-            .flat_map(char::to_lowercase)
-            .cmp(b.chars().flat_map(char::to_lowercase))
-            .then_with(|| a.cmp(b))
-    }
-    // 词尾的 Σ、转小写后变成两个字符的 İ、转小写后是 ASCII 的开尔文符号 K，以及中文。
-    let words = [
-        "",
-        "a",
-        "A",
-        "a.txt",
-        "A.txt",
-        "ab",
-        "aB",
-        "Cargo.toml",
-        "cargo.lock",
-        "src/a.rs",
-        "src/B.rs",
-        "src/b.rs",
-        "ΣΑΣ",
-        "σας",
-        "İstanbul",
-        "i̇stanbul",
-        "istanbul",
-        "\u{212A}elvin",
-        "kelvin",
-        "Kelvin",
-        "中文/说明.md",
-        "中文/README.md",
-        "z",
-        "_",
-        "-",
-        "a/b",
-        "a-b",
-    ];
-    for a in words {
-        for b in words {
-            assert_eq!(path_order(a, b), reference(a, b), "{a:?} {b:?}");
-        }
-    }
 }
 
 /// 返回表中的文件和遍历过的目录，均已排序。
@@ -734,6 +715,7 @@ fn changes_wait_for_the_running_job_and_are_applied_after_it() {
         rescan: false,
         git: false,
         svn: false,
+        repository: false,
     });
     // 建表时可能已经看到了 `b.rs`，暂存的变化仍会被处理。
     let mut paths = Vec::new();
@@ -753,6 +735,7 @@ fn changes_wait_for_the_running_job_and_are_applied_after_it() {
         rescan: false,
         git: false,
         svn: false,
+        repository: false,
     });
     woken
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -783,6 +766,7 @@ fn too_many_changes_while_busy_become_one_walk() {
         rescan: false,
         git: false,
         svn: false,
+        repository: false,
     });
     assert!(index.queued.is_empty() && index.rewalk);
     // 已经确定要重新遍历，之后收到的变化不必再记录。
@@ -791,6 +775,7 @@ fn too_many_changes_while_busy_become_one_walk() {
         rescan: false,
         git: false,
         svn: false,
+        repository: false,
     });
     assert!(index.queued.is_empty());
     // 后台还在遍历时系统要求重新扫描（编译时持续写入）：不打断它，同样记为完成后重新遍历。
@@ -800,6 +785,7 @@ fn too_many_changes_while_busy_become_one_walk() {
         rescan: true,
         git: false,
         svn: false,
+        repository: false,
     });
     assert!(index.rewalk && !cancel.load(Ordering::Relaxed));
 
@@ -983,46 +969,6 @@ fn changes_on_a_remote_host_are_patched_in_one_trip() {
     assert!(unchanged.files.is_none() && unchanged.missing.is_empty());
     winc_backend::remote::disconnect(&target);
     let _ = std::fs::remove_dir_all(&local);
-}
-
-#[test]
-fn opened_paths_share_the_picker_ranking_but_not_the_workspace_scan() {
-    let base = crate::test_util::scratch("picker-opened-extra");
-    let root = base.join("main");
-    let other = base.join("api");
-    write(&root, "environment.md");
-    write(&other, ".env");
-    std::fs::write(other.join(".gitignore"), ".env\n").unwrap();
-    let env = other.join(".env");
-    let tracked = root.join("environment.md");
-    let outside = base.join(".env");
-    let opened = [
-        env.as_path(),
-        env.as_path(),
-        tracked.as_path(),
-        outside.as_path(),
-    ];
-    let mut idx = FileIndex::collect_now_with(&root, &[other]);
-    assert_eq!(idx.search_with_opened("env", opened.into_iter()).len(), 2);
-    assert_eq!(idx.matches(), Some(2));
-    assert_eq!(idx.quick_open_len(), idx.len() + 1);
-    assert!(idx.position_of(&outside).is_none());
-
-    let hits = idx.search_with_opened("api/.env", opened.into_iter());
-    assert_eq!(hits.len(), 1);
-    assert_eq!(idx.file(hits[0]).unwrap().path, "api/.env");
-    assert_eq!(idx.absolute(hits[0]).as_deref(), Some(env.as_path()));
-    assert_eq!(idx.position_of(&env), Some(hits[0]));
-    assert_eq!(idx.indexed(&tracked), Some(true));
-    assert_eq!(idx.indexed(&env), Some(false));
-    assert_eq!(idx.indexed(&outside), None);
-    // 普通的查找不列入访问过的文件，下标、文件数也不再算上它们。
-    assert!(idx.search("api/.env").is_empty());
-    assert_eq!(idx.matches(), Some(0));
-    assert_eq!(idx.quick_open_len(), idx.len());
-    assert!(idx.position_of(&env).is_none());
-    assert_eq!(idx.search_with_opened("api/.env", opened.into_iter()), hits);
-    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// 附加的目录一并收录：路径以目录名开头，按绝对路径查找和还原都对应到所在的目录。

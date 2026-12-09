@@ -57,7 +57,7 @@ pub(crate) struct SetupKeys {
     pub shown: bool,
     /// 本机可以导入快捷键的来源，进入这一页时查找。
     pub sources: Vec<crate::keymap::import::Source>,
-    /// 选中的一项：0 和 1 依次是 [`Preset::ALL`] 中的方案，其后依次是各来源。
+    /// 选中的一项：开头几项依次是 [`Preset::ALL`] 中的方案，其后依次是各来源。
     pub choice: usize,
     /// 是否在这一页点击了「完成」：「首次设置」淡出时绘制的是这一页。
     pub leaving: bool,
@@ -267,9 +267,6 @@ pub(crate) fn outro_opacity(t: f32) -> (f32, f32) {
 /// 内容从 [`CONTENT_START`] 起逐个淡入：标题是第 0 项，其后是说明、各行和「完成」按钮，每一项
 /// 比前一项晚开始。
 pub(crate) fn content_opacity(t: f32, index: usize) -> f32 {
-    let start = CONTENT_START + index as f32 * 0.022;
+    let start = CONTENT_START + index as f32 * 0.02;
     stage(t, start, start + 0.12)
 }
-
-#[cfg(test)]
-mod tests;

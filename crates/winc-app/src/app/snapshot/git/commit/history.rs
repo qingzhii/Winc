@@ -4,9 +4,25 @@ use super::*;
 use crate::app::{CardState, HistoryTarget};
 use winc_editor::git::recent::Side;
 
-/// 在 `root` 中建立一段历史：一个合并进来的分支、一个标签；上游 `origin/main` 停在两个提交
-/// 之前，另有一个只在上游的提交。之后的两个本地提交尚未推送。
-fn history_repo(root: &Path) {
+/// 先建立带上游引用的提交历史，再打开 Git 模块。
+fn commit_history_app(name: &str, dark: bool) -> Option<(App, PathBuf)> {
+    let dir = search_folder(name);
+    let made = use_template(&dir, Template::CommitHistory, |dir| {
+        if !build_repo(dir) {
+            return false;
+        }
+        build_commit_history(dir);
+        true
+    });
+    if !made {
+        skip_without_git("无法用 git 建测试仓库");
+        return None;
+    }
+    open_git_app(&dir, dark)
+}
+
+/// 建立一段含合并和标签的历史。两个本地提交尚未推送，另有一个提交只在上游。
+fn build_commit_history(root: &Path) {
     git_in(root, &["add", "-A"]);
     git_in(root, &["commit", "-q", "-m", "Add entry point"]);
     git_in(root, &["switch", "-q", "-c", "feature"]);
@@ -72,11 +88,10 @@ fn find(app: &App, subject: &str) -> (usize, Side) {
 /// 卡片的内容；右键点在提交上弹出提交菜单。
 #[test]
 fn history_lists_the_branch_and_its_upstream_below_the_changes() {
-    let Some((mut app, root)) = git_app("git-commit-history", false) else {
+    let Some((mut app, root)) = commit_history_app("git-commit-history", false) else {
         return;
     };
     app.config.git_commit_history = Some(true);
-    history_repo(&root);
     std::fs::write(root.join("notes.txt"), "draft\n").unwrap();
     app.git_refresh();
     app.run_action(Action::ShowCommit);
@@ -153,6 +168,11 @@ fn history_lists_the_branch_and_its_upstream_below_the_changes() {
     app.pointer.last_click = None;
     app.on_mouse_move(row.x + 40.0, row.y + row.h / 2.0);
     app.press_commit(target);
+    // 第一次按下可能就地读取 Git，耗时超过连击的间隔：第二次按下紧接着第一次（见
+    // `double_click`）。
+    if let Some(last) = &mut app.pointer.last_click {
+        last.at = std::time::Instant::now();
+    }
     app.press_commit(target);
     let view = app.editor.active().unwrap().log.as_deref().unwrap();
     assert_eq!(view.selected_oid(), Some(oid.as_str()));
@@ -204,11 +224,10 @@ fn history_lists_the_branch_and_its_upstream_below_the_changes() {
 fn history_commits_offer_the_commit_menu() {
     use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
 
-    let Some((mut app, root)) = git_app("git-commit-history-menu", false) else {
+    let Some((mut app, root)) = commit_history_app("git-commit-history-menu", false) else {
         return;
     };
     app.config.git_commit_history = Some(true);
-    history_repo(&root);
     git_in(
         &root,
         &[
@@ -270,204 +289,6 @@ fn history_commits_offer_the_commit_menu() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// 行数多于露出的行数时在组内滚动，滚轮落在这一组上时只滚动这一组；超过读取上限时最后一行在
-/// 日志中查看更早的提交。
-#[test]
-fn history_scrolls_within_its_group() {
-    use crate::app::scroll::ScrollTarget;
-    use winc_editor::git::recent::RECENT_COMMITS;
-
-    let Some((mut app, root)) = git_app("git-commit-history-scroll", false) else {
-        return;
-    };
-    app.config.git_commit_history = Some(true);
-    git_in(&root, &["add", "-A"]);
-    git_in(&root, &["commit", "-q", "-m", "base"]);
-    for i in 0..RECENT_COMMITS {
-        git_in(
-            &root,
-            &["commit", "-q", "--allow-empty", "-m", &format!("step {i}")],
-        );
-    }
-    app.git_refresh();
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    let lines = app.history_lines();
-    assert_eq!(lines.len(), RECENT_COMMITS + 1);
-    assert_eq!(lines.last(), Some(&HistoryLine::More));
-    check_line_count(&app);
-    let rows = app.history_rows_area().unwrap();
-    let shown = (rows.h / COMMIT_ROW) as usize;
-    assert!(shown < RECENT_COMMITS);
-    let max = app.history_max_scroll();
-    assert_eq!(max, (RECENT_COMMITS + 1 - shown) as f32 * COMMIT_ROW);
-
-    let at = (rows.x + 40.0, rows.y + 10.0);
-    let target = app.scroll_target_at(at.0, at.1);
-    assert_eq!(target, ScrollTarget::CommitHistory);
-    let list = app.git.commit.scroll;
-    app.scroll_target_by(target, at, false, (0.0, -3.0 * COMMIT_ROW));
-    assert_eq!(app.git.commit.history.scroll, 3.0 * COMMIT_ROW);
-    assert_eq!(app.git.commit.scroll, list);
-    app.scroll_target_by(target, at, false, (0.0, -1e6));
-    assert_eq!(app.git.commit.history.scroll, max);
-
-    // 各行的右端是滚动条：拖到顶部再拖到底部，不打开提交。
-    use crate::layout::Scrollbar;
-    paint(&mut app);
-    let x = rows.right() - 3.0;
-    app.on_mouse_move(x, rows.bottom() - 10.0);
-    assert_eq!(
-        app.pointer.hover,
-        Hover::Scrollbar(Scrollbar::CommitHistory)
-    );
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(x, rows.y - 40.0);
-    assert_eq!(app.git.commit.history.scroll, 0.0);
-    app.on_mouse_move(x, rows.bottom() + 40.0);
-    assert_eq!(app.git.commit.history.scroll, max);
-    app.on_mouse_up(MouseButton::Left);
-    assert!(app.git.commit.peek.is_none());
-    paint(&mut app);
-    let more = CommitTarget::History(HistoryTarget::More);
-    assert!((app.hits.commit.iter()).any(|(_, t)| *t == more));
-    // 在日志中查看更早的提交：选中列出的最后一个提交，从该提交起继续查看。
-    app.press_commit(more);
-    paint(&mut app);
-    let last = app
-        .git
-        .commit
-        .history
-        .recent
-        .as_ref()
-        .unwrap()
-        .commits
-        .last()
-        .unwrap();
-    let view = app.editor.active().unwrap().log.as_deref().unwrap();
-    assert_eq!(view.selected_oid(), Some(last.oid.as_str()));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 提交历史默认关闭：设置中打开以后才读取并显示，关掉以后随之消失。
-#[test]
-fn history_shows_only_when_enabled_in_settings() {
-    let Some((mut app, root)) = git_app("git-commit-history-setting", false) else {
-        return;
-    };
-    history_repo(&root);
-    app.git_refresh();
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    assert!(app.git.commit.history.recent.is_none());
-    assert!(app.commit_parts().history.is_none());
-    app.settings_toggle(Setting::GitCommitHistory);
-    assert_eq!(app.config.git_commit_history, Some(true));
-    paint(&mut app);
-    assert!(app.git.commit.history.recent.is_some());
-    assert!(app.commit_parts().history.is_some());
-    app.settings_toggle(Setting::GitCommitHistory);
-    paint(&mut app);
-    assert!(app.commit_parts().history.is_none());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 收起、展开像抽屉一样过渡：途中高度在两端之间、各行不响应点击；过渡结束后清除，各行恢复
-/// 可点击。收起时组内的滚动位置不变，再展开时停在原处。
-#[test]
-fn the_history_group_opens_and_closes_like_a_drawer() {
-    use crate::app::animation::{Clock, TREE_ANIMATION};
-
-    let Some((mut app, root)) = git_app("git-commit-history-drawer", false) else {
-        return;
-    };
-    app.config.git_commit_history = Some(true);
-    history_repo(&root);
-    for i in 0..10 {
-        git_in(
-            &root,
-            &["commit", "-q", "--allow-empty", "-m", &format!("step {i}")],
-        );
-    }
-    app.git_refresh();
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    app.git.commit.history.scroll = 2.0 * COMMIT_ROW;
-    let open = app.commit_parts().history.unwrap();
-    app.press_commit(CommitTarget::History(HistoryTarget::Title));
-    let closed = app.commit_parts().history.unwrap();
-    assert!(closed.h < open.h);
-    paint(&mut app);
-    assert_eq!(app.git.commit.history.scroll, 2.0 * COMMIT_ROW);
-
-    let half = Clock::frozen(TREE_ANIMATION / 2, TREE_ANIMATION);
-    app.git.commit.history.drawer.motion = Some((closed.h, half));
-    app.press_commit(CommitTarget::History(HistoryTarget::Title));
-    app.git.commit.history.drawer.motion = Some((closed.h, half));
-    let middle = app.commit_parts().history.unwrap();
-    assert!(closed.h < middle.h && middle.h < open.h, "{middle:?}");
-    assert!(app.animating());
-    paint(&mut app);
-    let row = |app: &App| {
-        (app.hits.commit.iter())
-            .any(|(_, t)| matches!(t, CommitTarget::History(HistoryTarget::Commit(_))))
-    };
-    assert!(!row(&app));
-
-    let done = Clock::frozen(TREE_ANIMATION, TREE_ANIMATION);
-    app.git.commit.history.drawer.motion = Some((closed.h, done));
-    app.settle_animations();
-    assert!(app.git.commit.history.drawer.motion.is_none());
-    paint(&mut app);
-    assert!(row(&app));
-    assert_eq!(app.git.commit.history.scroll, 2.0 * COMMIT_ROW);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 侧栏较矮（下方是很高的 Git 面板、改动很多）时，提交历史让出高度：改动列表至少留四行，
-/// 组内露出的行变少、可以滚动，整组不越过列表伸到标题行上。
-#[test]
-fn history_yields_to_the_changes_in_a_short_sidebar() {
-    use crate::app::git::commit::HISTORY_LIST_KEEP;
-
-    let Some((mut app, root)) = git_app("git-commit-history-short", false) else {
-        return;
-    };
-    app.config.git_commit_history = Some(true);
-    history_repo(&root);
-    for i in 0..40 {
-        std::fs::write(root.join(format!("note-{i}.txt")), "x\n").unwrap();
-    }
-    app.config.git_log_placement = Some(winc_config::LogPlacement::Panel);
-    app.git.panel.docked = true;
-    app.git.panel.height = Some(520.0);
-    app.git_refresh();
-    app.run_action(Action::GitShowLog);
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    paint(&mut app);
-    assert!(app.git_panel_shown());
-
-    // 很矮时连标题都放不下：不显示，不压到列表和标题行上。
-    let parts = app.commit_parts();
-    assert!(parts.history.is_none());
-    assert!(parts.list.y >= parts.branch.bottom());
-
-    app.git.panel.height = Some(380.0);
-    app.relayout();
-    paint(&mut app);
-    let parts = app.commit_parts();
-    let history = parts.history.unwrap();
-    assert!(parts.list.h >= HISTORY_LIST_KEEP, "{:?}", parts.list);
-    assert_eq!(parts.list.bottom(), history.y);
-    // 露出的行少于八行，组内可以滚到最后一行。
-    let rows = app.history_rows_area().unwrap();
-    assert!(rows.h < 8.0 * COMMIT_ROW);
-    let lines = app.history_line_count() as f32;
-    assert_eq!(app.history_max_scroll(), lines * COMMIT_ROW - rows.h);
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// 新的提交和移动的引用使提交历史重新读取；换了仓库或仓库还没有提交时不显示这一组。
 #[test]
 fn history_follows_new_commits_and_hides_without_any() {
@@ -526,170 +347,4 @@ fn history_follows_new_commits_and_hides_without_any() {
     assert!(app.commit_parts().history.is_none());
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&empty);
-}
-
-/// 截图：提交历史一组（`commit-history`、`commit-history-dark`），鼠标停在一个提交上、显示详情
-/// 卡片；悬停标题时右端的「在日志中显示」（`commit-history-title`）；滚动到中间时上下两端渐隐、
-/// 右边是滚动条（`commit-history-scrolled`）；点击一个提交，预览标签中是该提交的全部更改
-/// （`commit-history-changes`）。
-///
-/// 运行：`WINC_SNAPSHOT_DIR=… cargo test -p winc-app shoot_commit_history -- --ignored`。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_commit_history() {
-    let rested = || {
-        Some(
-            std::time::Instant::now()
-                - crate::theme::TOOLTIP_DELAY
-                - crate::app::animation::TOOLTIP_FADE,
-        )
-    };
-    for dark in [false, true] {
-        let name = if dark {
-            "commit-history-dark"
-        } else {
-            "commit-history"
-        };
-        let Some((mut app, root)) = git_app_in(name, false, dark) else {
-            return;
-        };
-        app.config.git_commit_history = Some(true);
-        for subject in ["Set up the build", "Add the license"] {
-            git_in(&root, &["commit", "-q", "--allow-empty", "-m", subject]);
-        }
-        history_repo(&root);
-        std::fs::write(root.join("notes.txt"), "draft\n").unwrap();
-        app.git_refresh();
-        app.run_action(Action::ShowCommit);
-        paint(&mut app);
-        paint(&mut app);
-        let (i, _) = find(&app, "Write the readme");
-        let target = CommitTarget::History(HistoryTarget::Commit(i));
-        let (row, _) = *(app.hits.commit.iter())
-            .find(|(_, t)| *t == target)
-            .unwrap();
-        app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-        paint(&mut app);
-        app.poll_commit();
-        app.overlays.tooltip.since = rested();
-        shoot(&mut app, name);
-        if dark {
-            let _ = std::fs::remove_dir_all(&root);
-            continue;
-        }
-        let title = CommitTarget::History(HistoryTarget::Title);
-        let (head, _) = *(app.hits.commit.iter()).find(|(_, t)| *t == title).unwrap();
-        app.on_mouse_move(head.x + 20.0, head.y + head.h / 2.0);
-        paint(&mut app);
-        let log = CommitTarget::History(HistoryTarget::Log);
-        let (button, _) = *(app.hits.commit.iter()).find(|(_, t)| *t == log).unwrap();
-        app.on_mouse_move(button.x + 4.0, button.y + 4.0);
-        app.overlays.tooltip.since = rested();
-        shoot(&mut app, "commit-history-title");
-        app.on_mouse_move(0.0, 0.0);
-        app.git.commit.history.scroll = 1.5 * COMMIT_ROW;
-        shoot(&mut app, "commit-history-scrolled");
-        app.git.commit.history.scroll = 0.0;
-        paint(&mut app);
-        app.pointer.last_click = None;
-        app.press_commit(target);
-        app.poll_combined();
-        paint(&mut app);
-        shoot(&mut app, "commit-history-changes");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// 截图：侧栏较矮（下方是 Git 面板、改动很多）时的提交历史（`commit-history-short`）：改动列表
-/// 留出四行以上，提交历史露出的行变少。
-///
-/// 运行：`WINC_SNAPSHOT_DIR=… cargo test -p winc-app shoot_commit_history_short -- --ignored`。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_commit_history_short() {
-    let Some((mut app, root)) = git_app("commit-history-short", false) else {
-        return;
-    };
-    app.config.git_commit_history = Some(true);
-    history_repo(&root);
-    for i in 0..40 {
-        std::fs::write(root.join(format!("note-{i}.txt")), "x\n").unwrap();
-    }
-    app.config.git_log_placement = Some(winc_config::LogPlacement::Panel);
-    app.git.panel.docked = true;
-    app.git.panel.height = Some(360.0);
-    app.git_refresh();
-    app.run_action(Action::GitShowLog);
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    shoot(&mut app, "commit-history-short");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// 说明紧接本行的提交图：只用到一条车道的行，说明与标题的文字对齐，不为其他行的分支留出空白。
-/// 鼠标停留后详情卡片放在侧栏右侧，首行与该行对齐；卡片显示后移到另一个提交，直接换成该提交的
-/// 卡片。
-#[test]
-fn history_rows_stay_compact_and_the_card_sits_beside_the_row() {
-    let Some((mut app, root)) = git_app("git-history-compact", false) else {
-        return;
-    };
-    app.config.git_commit_history = Some(true);
-    history_repo(&root);
-    app.git_refresh();
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    paint(&mut app);
-    let row_of = |app: &App, i: usize| {
-        let target = CommitTarget::History(HistoryTarget::Commit(i));
-        app.hits
-            .commit
-            .iter()
-            .find(|(_, t)| *t == target)
-            .map(|h| h.0)
-    };
-    // 标题的文字在行左边 20 处；说明的第一个字母落在其后几个逻辑像素内。
-    let recent = app.git.commit.history.recent.as_ref().unwrap();
-    let wide = recent.graph.iter().any(|g| g.width > 1);
-    let single = (0..recent.commits.len()).find(|&i| {
-        recent.graph[i].width == 1 && row_of(&app, i).is_some_and(|r| r.h >= COMMIT_ROW)
-    });
-    let row = row_of(&app, single.expect("有只用一条车道的行")).unwrap();
-    assert!(wide, "历史中有分支，其他行用到不止一条车道");
-    let y = row.y + row.h / 2.0;
-    let blank = pixel(&app, (row.x + 200.0, y));
-    let ink = (0..12).filter(|dx| pixel(&app, (row.x + 20.0 + *dx as f32 / 2.0, y)) != blank);
-    assert!(ink.count() > 0, "说明从标题文字的位置开始");
-
-    // 详情卡片：侧栏右侧、与该行同高处铺卡片的底色，该行上方不画，也不盖住侧栏中下一行
-    // 说明与时间之间的空白。
-    let (i, _) = find(&app, "Write the readme");
-    let row = row_of(&app, i).unwrap();
-    let beside = (app.layout.sidebar.right() + 12.0, row.y + row.h / 2.0);
-    let above = (beside.0, row.y - 40.0);
-    let below = (row.x + 190.0, row.bottom() + row.h / 2.0);
-    let before = (pixel(&app, beside), pixel(&app, above), pixel(&app, below));
-    app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-    paint(&mut app);
-    app.poll_commit();
-    app.overlays.tooltip.since = Some(
-        std::time::Instant::now()
-            - crate::theme::TOOLTIP_DELAY
-            - crate::app::animation::TOOLTIP_FADE,
-    );
-    paint(&mut app);
-    assert_ne!(pixel(&app, beside), before.0);
-    assert_eq!(pixel(&app, above), before.1);
-    assert_eq!(pixel(&app, below), before.2);
-
-    // 卡片显示后移到下一个提交：直接换成该提交的卡片，不重新计时。
-    app.tick();
-    assert!(app.overlays.tooltip.shown);
-    let since = app.overlays.tooltip.since;
-    app.on_mouse_move(row.x + 60.0, row.bottom() + row.h / 2.0);
-    let next = CommitTarget::History(HistoryTarget::Commit(i + 1));
-    assert_eq!(app.pointer.hover, Hover::Commit(next));
-    assert!(app.overlays.tooltip.shown);
-    assert_eq!(app.overlays.tooltip.since, since);
-    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,0 +1,9 @@
+language dotenv
+name Dotenv
+extensions env
+files Cargo.lock Pipfile poetry.lock uv.lock pdm.lock
+prefixes .env.
+comment line "#"
+indent-unit "  "
+editor single-quotes
+limn dotenv

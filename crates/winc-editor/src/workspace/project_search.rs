@@ -51,14 +51,52 @@ fn in_file_search(query: &Query, replacement: &str) -> Search {
 /// 一个文件的搜索结果：路径、全部匹配，以及是否含无法解码的字节。
 #[derive(Debug, Clone)]
 pub struct FileResult {
-    /// 文件的绝对路径。
+    /// 文件的绝对路径；未命名的文档是 [`untitled_key`] 给出的键。
     pub path: PathBuf,
-    /// 相对工作区根目录的路径，用 `/` 分隔。
+    /// 相对工作区根目录的路径，用 `/` 分隔；未命名的文档是它的名字。
     pub relative: String,
     /// 该文件中的全部匹配，按位置排序。
     pub matches: Vec<LineMatch>,
     /// 文件中有无法解码的字节，这些字节按 U+FFFD 替换字符解码后搜索；这类文件不能替换。
     pub lossy: bool,
+}
+
+/// 只在打开的文件中搜索时（[`ProjectSearch::start_in_open`]）的一个未命名文档。
+#[derive(Debug, Clone)]
+pub struct Untitled {
+    /// 文档的标识，结果中的键由它得出（[`untitled_key`]）。
+    pub id: DocumentId,
+    /// 标签上显示的名字，作为结果的相对路径显示。
+    pub name: String,
+    /// 文档的当前内容。
+    pub text: Rope,
+}
+
+/// 未命名文档的键的前缀：以 NUL 开头，任何系统上的文件路径都不含 NUL。
+const UNTITLED_KEY: &str = "\0untitled-";
+
+/// 返回未命名文档 `id` 在搜索结果中的键（[`FileResult::path`]）。
+///
+/// 键以 NUL 开头，不会与任何文件的路径相同，用它访问磁盘只会失败；只用于在结果中区分各个文档，
+/// 由 [`untitled_id`] 换回文档。
+pub fn untitled_key(id: DocumentId) -> PathBuf {
+    PathBuf::from(format!("{UNTITLED_KEY}{}", id.0))
+}
+
+/// 搜索结果的键 `path` 是未命名文档的键（[`untitled_key`]）时返回该文档的标识。
+pub fn untitled_id(path: &Path) -> Option<DocumentId> {
+    let id = path.to_str()?.strip_prefix(UNTITLED_KEY)?;
+    id.parse().ok().map(DocumentId)
+}
+
+/// 一次搜索的范围（见 [`ProjectSearch::begin`]）。
+enum Mode {
+    /// 根目录和附加目录下的全部文件。
+    Tree,
+    /// 根目录和附加目录下的依赖目录。
+    Dependencies,
+    /// 打开的文件（路径）和未命名的文档。
+    Open(Vec<PathBuf>, Vec<Untitled>),
 }
 
 /// 搜索条件有误的原因，各带一句给用户看的说明（[`ProjectSearch::error`] 返回其中的说明）。
@@ -149,7 +187,29 @@ impl ProjectSearch {
         dirty: Vec<(PathBuf, Rope)>,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
-        self.begin(root, query, dirty, Arc::new(wake), false);
+        self.begin(root, query, dirty, Arc::new(wake), Mode::Tree);
+    }
+
+    /// 和 [`Self::start`] 一样，但只搜索打开的文件：`files` 是有路径的文档，有未保存修改时
+    /// 附带当前内容；`untitled` 是未命名的文档，按内存中的内容搜索。
+    ///
+    /// 有路径的文件按「包含」「排除」过滤（[`Filter::admits`]），不看是否被忽略；未命名的文档
+    /// 没有路径，只在「包含」为空时搜索。没有打开目录时 `root` 为 `None`，结果都以完整路径显示。
+    pub fn start_in_open(
+        &mut self,
+        root: Option<&Path>,
+        query: &Query,
+        files: Vec<(PathBuf, Option<Rope>)>,
+        untitled: Vec<Untitled>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) {
+        let dirty = (files.iter())
+            .filter_map(|(path, rope)| Some((path.clone(), rope.clone()?)))
+            .collect();
+        let paths = files.into_iter().map(|(path, _)| path).collect();
+        let mode = Mode::Open(paths, untitled);
+        let root = root.unwrap_or(Path::new(""));
+        self.begin(root, query, dirty, Arc::new(wake), mode);
     }
 
     /// 和 [`Self::start`] 一样，但只在根目录和附加目录下的依赖目录（`node_modules`、`.venv`
@@ -161,7 +221,7 @@ impl ProjectSearch {
         dirty: Vec<(PathBuf, Rope)>,
         wake: impl Fn() + Send + Sync + 'static,
     ) {
-        self.begin(root, query, dirty, Arc::new(wake), true);
+        self.begin(root, query, dirty, Arc::new(wake), Mode::Dependencies);
     }
 
     fn begin(
@@ -170,7 +230,7 @@ impl ProjectSearch {
         query: &Query,
         dirty: Vec<(PathBuf, Rope)>,
         wake: Arc<dyn Fn() + Send + Sync>,
-        dependencies: bool,
+        mode: Mode,
     ) {
         self.clear();
         self.query = Some(query.clone());
@@ -205,9 +265,16 @@ impl ProjectSearch {
 
         self.matcher = Some(matcher);
         self.wake = Some(wake);
-        let source = match dependencies {
-            true => Source::Dependencies,
-            false => Source::Tree(filter, query.include_ignored),
+        let source = match mode {
+            Mode::Dependencies => Source::Dependencies,
+            Mode::Tree => Source::Tree(filter, query.include_ignored),
+            Mode::Open(files, mut untitled) => {
+                let files = files.into_iter().filter(|path| filter.admits(path));
+                if !query.include.trim().is_empty() {
+                    untitled.clear();
+                }
+                Source::Open(files.collect(), untitled)
+            }
         };
         self.launch(source, Arc::new(dirty.into_iter().collect()), None);
     }
@@ -403,9 +470,17 @@ impl ProjectSearch {
             Some(rope) => searcher.text(rope).map(|matches| (matches, false)),
             None => searcher.file(path),
         };
+        // 未命名文档的键不是路径，换算不出相对路径：沿用原来的名字。
+        let named = (untitled_id(path).is_some())
+            .then(|| self.results.iter().find(|f| f.path == path))
+            .flatten()
+            .map(|f| f.relative.clone());
+        let relative = named.unwrap_or_else(|| {
+            crate::workspace::tree::labelled_path(&self.root, &self.labelled, path)
+        });
         let fresh = found.map(|(matches, lossy)| FileResult {
             path: path.to_path_buf(),
-            relative: crate::workspace::tree::labelled_path(&self.root, &self.labelled, path),
+            relative,
             matches,
             lossy,
         });

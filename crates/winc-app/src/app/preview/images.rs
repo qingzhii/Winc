@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, mpsc};
 
+use cpui_render::{FontSpec, FontWeight, GenericFamily, OutlineFont};
+
 use winc_editor::DocumentId;
 use winc_editor::{PictureState, PreviewKind, PreviewMode};
 use winc_preview::image::{self, Picture, Pixels, Source};
@@ -13,16 +15,18 @@ use winc_preview::svg;
 
 use crate::app::{App, UserEvent};
 
+mod copy;
 mod viewport;
+pub(crate) use copy::is_picture_file;
 pub(crate) use viewport::PictureView;
 
 /// 后台完成的加载任务：文档、任务依据的文档版本号（`revision`）、加载结果。
 type Done = (DocumentId, u64, Result<Picture, String>);
-/// 后台绘制完成的 SVG：文档、源图片、光栅化的结果，以及结果是否为整张图的低分辨率位图
+/// 后台绘制完成的图片：文档、源图片、光栅化的结果，以及结果是否为整张图的低分辨率位图
 /// （[`PictureCache::base`]）。
 type Rendered = (DocumentId, Arc<Picture>, Raster, bool);
 
-/// 一次 SVG 后台绘制：（文档，图片的 `Arc` 指针地址，整张图的大小，绘制的部分，是否为低分辨率
+/// 一次图片后台绘制：（文档，图片的 `Arc` 指针地址，整张图的大小，绘制的部分，是否为低分辨率
 /// 位图），大小和位置的单位为物理像素。
 type Drawing = (DocumentId, usize, (u32, u32), [u32; 4], bool);
 
@@ -34,10 +38,13 @@ pub(crate) struct ImageJobs {
     pending: HashSet<(DocumentId, u64)>,
     rendered_sender: mpsc::Sender<Rendered>,
     rendered: mpsc::Receiver<Rendered>,
-    /// 正在后台绘制的 SVG；完成前不提交新的绘制（见 [`App::render_picture`]）。
+    /// 正在后台绘制的图片；完成前不提交新的绘制（见 [`App::render_picture`]）。
     drawing: Option<Drawing>,
     split_sender: mpsc::Sender<Done>,
     split_done: mpsc::Receiver<Done>,
+    copied_sender: mpsc::Sender<copy::Copied>,
+    /// 后台完成的复制图片，见 [`App::copy_shown_picture`]。
+    copied: mpsc::Receiver<copy::Copied>,
     /// 最近显示过的两个标签：当前标签和它之前的那一个。
     ///
     /// 其余标签解码好的图在后台释放；保留前一个，两张图之间来回切换时不必重新解码。
@@ -68,6 +75,7 @@ impl Default for ImageJobs {
         let (sender, receiver) = mpsc::channel();
         let (rendered_sender, rendered) = mpsc::channel();
         let (split_sender, split_done) = mpsc::channel();
+        let (copied_sender, copied) = mpsc::channel();
         Self {
             sender,
             receiver,
@@ -77,6 +85,8 @@ impl Default for ImageJobs {
             drawing: None,
             split_sender,
             split_done,
+            copied_sender,
+            copied,
             shown: [None; 2],
         }
     }
@@ -85,12 +95,13 @@ impl Default for ImageJobs {
 /// 使用系统字体绘制 SVG 中的文字。
 ///
 /// 字体文件在第一次用到时才映射，之后常驻内存，所有 SVG 共用。
-struct SystemGlyphs(winc_render::OutlineFonts);
+struct SystemGlyphs(cpui_render::OutlineFonts);
 
 impl svg::Glyphs for SystemGlyphs {
     fn glyph(&self, families: &[String], weight: u16, italic: bool, c: char) -> Option<svg::Glyph> {
+        let fonts = outline_fonts(families);
         self.0
-            .glyph(families, weight, italic, c)
+            .glyph(outline_font(&fonts, weight, italic), c)
             .map(|g| svg::Glyph {
                 outline: g.outline,
                 advance: g.advance,
@@ -98,7 +109,8 @@ impl svg::Glyphs for SystemGlyphs {
     }
 
     fn metrics(&self, families: &[String], weight: u16, italic: bool) -> svg::FontMetrics {
-        let m = self.0.metrics(families, weight, italic);
+        let fonts = outline_fonts(families);
+        let m = self.0.metrics(outline_font(&fonts, weight, italic));
         svg::FontMetrics {
             ascent: m.ascent,
             descent: m.descent,
@@ -107,11 +119,27 @@ impl svg::Glyphs for SystemGlyphs {
     }
 }
 
+/// 把 SVG 的字体族名换成字体请求：`serif`、`monospace` 等通用族名取系统的同类字体，其余按名字
+/// 查找。
+fn outline_fonts(families: &[String]) -> Vec<FontSpec> {
+    let spec = |name: &String| {
+        GenericFamily::from_name(name)
+            .map_or_else(|| FontSpec::Name(name.clone()), FontSpec::Generic)
+    };
+    families.iter().map(spec).collect()
+}
+
+/// 返回字体 `fonts` 按字重 `weight`、是否斜体 `italic` 取轮廓的请求。
+fn outline_font(fonts: &[FontSpec], weight: u16, italic: bool) -> OutlineFont<'_> {
+    let font = OutlineFont::new(fonts).weight(FontWeight(weight));
+    if italic { font.italic() } else { font }
+}
+
 /// 返回所有 SVG 共用的系统字体字形来源，首次调用时创建。
 pub(crate) fn system_glyphs() -> Arc<dyn svg::Glyphs> {
     static GLYPHS: OnceLock<Arc<SystemGlyphs>> = OnceLock::new();
     GLYPHS
-        .get_or_init(|| Arc::new(SystemGlyphs(winc_render::OutlineFonts::new())))
+        .get_or_init(|| Arc::new(SystemGlyphs(cpui_render::OutlineFonts::new())))
         .clone()
 }
 
@@ -260,9 +288,8 @@ impl App {
         None
     }
 
-    /// 提交后台任务，绘制 SVG `picture` 的一部分：整张图为 `size`（宽、高）时的 `region`（左上角的
-    /// 横、纵坐标和宽、高），单位为物理像素。`base` 表示结果用作整张图的低分辨率位图。`picture`
-    /// 不是 SVG 时不提交。
+    /// 提交后台任务，绘制图片 `picture` 的一部分：整张图为 `size`（宽、高）时的 `region`（左上角的
+    /// 横、纵坐标和宽、高），单位为物理像素。`base` 表示结果用作 SVG 整张图的低分辨率位图。
     ///
     /// 拖动窗口边缘时 `size` 每帧都在变化，因此同一时刻只在后台绘制一张：已有绘制在进行时不提交，
     /// 那一张完成后界面重绘，届时仍不符合的尺寸再提交，避免过时的绘制挤满共用的线程池。
@@ -274,22 +301,21 @@ impl App {
         region: [u32; 4],
         base: bool,
     ) {
-        let Source::Vector(drawing) = &picture.source else {
-            return;
-        };
         if self.preview.images.drawing.is_some() {
             return;
         }
         self.preview.images.drawing = Some((id, Arc::as_ptr(picture) as usize, size, region, base));
-        let (sender, proxy, picture, drawing) = (
+        let (sender, proxy, picture) = (
             self.preview.images.rendered_sender.clone(),
             self.link.proxy.clone(),
             Arc::clone(picture),
-            Arc::clone(drawing),
         );
         winc_editor::background::spawn(move || {
             let raster = Raster {
-                pixels: drawing.render_region(size, region),
+                pixels: match &picture.source {
+                    Source::Vector(drawing) => drawing.render_region(size, region),
+                    Source::Raster(pixels) => pixels.bilinear_region(size, region),
+                },
                 size,
                 origin: (region[0], region[1]),
             };
@@ -301,7 +327,7 @@ impl App {
         });
     }
 
-    /// 接收后台完成的结果：加载好的图片放入对应文档，绘制好的 SVG 放入缩放缓存。
+    /// 接收后台完成的结果：加载好的图片放入对应文档，绘制好的部分放入缩放缓存。
     pub(crate) fn poll_images(&mut self) {
         while let Ok(done) = self.preview.images.receiver.try_recv() {
             self.accept_image(done);
@@ -311,11 +337,14 @@ impl App {
         }
         while let Ok(rendered) = self.preview.images.rendered.try_recv() {
             self.offer_to_panes(rendered, Self::accept_rendered);
+            // 即使结果属于已经切走的标签，也要让新标签提交先前因后台繁忙而推迟的绘制。
+            self.request_redraw();
         }
         // 其他窗格的预览各自收结果，画它们时收下。
         if self.editor.panes.is_split() {
             self.request_redraw();
         }
+        self.poll_copied_images();
         self.poll_markdown();
         self.poll_pdf();
         self.poll_tables();
@@ -335,7 +364,7 @@ impl App {
         }
     }
 
-    /// 收下后台绘制好的一块 SVG；不是前台窗格正在显示的图时原样交回。
+    /// 收下后台绘制好的图片区域；不是前台窗格正在显示的图时原样交回。
     fn accept_rendered(&mut self, (id, picture, raster, base): Rendered) -> Option<Rendered> {
         let px = &raster.pixels;
         let region = [raster.origin.0, raster.origin.1, px.width, px.height];
@@ -382,7 +411,6 @@ impl App {
             cache.sharp = Some(raster);
         }
         self.preview.picture_cache = Some(cache);
-        self.request_redraw();
         None
     }
 
@@ -498,11 +526,22 @@ pub(crate) struct Raster {
     pub(crate) origin: (u32, u32),
 }
 
-/// 按显示大小光栅化的图片缓存：缩小后的位图，或 SVG 可见的部分。
+impl Raster {
+    /// 当前缓存是否按目标大小绘制，并且覆盖所需的部分（物理像素）。
+    pub(crate) fn covers(&self, size: (u32, u32), [x0, y0, x1, y1]: [u32; 4]) -> bool {
+        self.size == size
+            && self.origin.0 <= x0
+            && self.origin.1 <= y0
+            && self.origin.0 + self.pixels.width >= x1
+            && self.origin.1 + self.pixels.height >= y1
+    }
+}
+
+/// 按显示大小光栅化的图片缓存：缩小后的整张位图，或放大的位图、SVG 可见的部分。
 ///
-/// 大小有上限：位图不超过解码后保留的像素；SVG 的 `sharp` 不超过预览区域加四周多绘制的宽度，
-/// `base` 的长边不超过固定的上限。显示大小不小于保留的像素的位图直接取样绘制，不使用缓存
-/// （见 `view::editor::picture`）。
+/// 大小有上限：缩小后的位图不超过解码后保留的像素；可见的部分不超过预览区域加四周多绘制的
+/// 宽度，SVG 的 `base` 长边不超过固定的上限。与原图大小相同、或放大到检查单个像素的位图直接
+/// 取样绘制，不使用缓存（见 `view::editor::picture`）。
 pub(crate) struct PictureCache {
     /// 图片所属的文档。
     pub(crate) doc: DocumentId,
@@ -539,6 +578,7 @@ fn preview_key(kind: PreviewKind) -> &'static str {
         PreviewKind::Markdown => "markdown",
         PreviewKind::Table => "table",
         PreviewKind::Latex => "latex",
+        PreviewKind::Mermaid => "mermaid",
     }
 }
 

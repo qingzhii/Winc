@@ -7,15 +7,17 @@
 //!
 //! 坐标和尺寸都是逻辑像素。
 
-use winc_preview::markdown::math::{self, Accent, Class, Font, Grid, Node};
-use winc_render::{Color, Faux, FontKind, Rect, Stroke};
+use cpui_render::{Color, FontKind, Rect, Stroke};
+use winc_preview::markdown::math::{self, Accent, Arrow, Class, Font, Grid, Node};
 
 use super::{Cx, Item};
 
 mod support;
 
 pub(crate) use support::polyline;
-use support::{drawn_delimiter, italic_letter, letter, named_color, single_glyph, spacing};
+use support::{
+    arrow_strokes, drawn_delimiter, italic_letter, letter, named_color, single_glyph, spacing,
+};
 
 /// 括号用放大的字绘制时的最大放大倍数（无量纲，相对于字的自然高度）；更高的括号画出来。
 const GLYPH_STRETCH: f32 = 2.2;
@@ -181,6 +183,10 @@ impl Math<'_, '_, '_> {
                     Class::Ord,
                 )
             }
+            Node::XArrow(arrow, above, below) => Laid::new(
+                self.x_arrow(*arrow, above, below.as_deref(), env),
+                Class::Rel,
+            ),
             Node::Space(n) => {
                 // `\!` 记成 0：往回退一点。
                 let mu = if *n == 0 { -3.0 } else { f32::from(*n) };
@@ -242,21 +248,21 @@ impl Math<'_, '_, '_> {
     fn glyphs(&mut self, text: &str, font: Font, env: Env) -> MathBox {
         let size = self.size(env.level);
         let kind = if font == Font::Text {
-            FontKind::Prose
+            self.cx.prose
         } else {
             FontKind::Math
         };
         let shown: String = text.chars().map(|c| letter(c, font)).collect();
+        let mut text_font = cpui_render::Font::new(kind, size);
         // 换不成数学粗体字母的（中文）模拟加粗。
-        let faux = Faux {
-            bold: matches!(font, Font::Bold | Font::BoldItalic) && shown == text,
-            italic: false,
-        };
+        if matches!(font, Font::Bold | Font::BoldItalic) && shown == text {
+            text_font = text_font.bold();
+        }
         let frame = &mut *self.cx.frame;
-        let (mut w, mut asc, mut desc) = (0f32, 0f32, 0f32);
+        let w = frame.measure(text_font, &shown);
+        let (mut asc, mut desc) = (0f32, 0f32);
         for c in shown.chars() {
-            w += frame.advance_faux(kind, faux, size, c);
-            if let Some((top, bottom)) = frame.ink(kind, faux, size, c) {
+            if let Some((top, bottom)) = frame.ink(text_font, c) {
                 asc = asc.max(top);
                 desc = desc.max(bottom);
             }
@@ -265,9 +271,7 @@ impl Math<'_, '_, '_> {
             x: 0.0,
             baseline: 0.0,
             text: shown.into(),
-            font: kind,
-            faux,
-            size,
+            font: text_font,
             color: env.color,
             span: None,
         };
@@ -534,6 +538,46 @@ impl Math<'_, '_, '_> {
         let s = self.size(env.level);
         let over = over.map(|n| self.node(n, script).b);
         let under = under.map(|n| self.node(n, script).b);
+        Self::stack_boxes(base, over, under, gap, s)
+    }
+
+    /// 伸缩箭头 `arrow`：长度随上下的公式 `above`、`below`（按上下标的字号排）中较宽的一个，
+    /// 两端各多出一点；箭身在数学轴上，与 `→` 这类关系符同高。
+    fn x_arrow(&mut self, arrow: Arrow, above: &Node, below: Option<&Node>, env: Env) -> MathBox {
+        let script = Env {
+            level: env.level.script(),
+            ..env
+        };
+        let above = self.node(above, script).b;
+        let below = below.map(|n| self.node(n, script).b);
+        let s = self.size(env.level);
+        let label = above.w.max(below.as_ref().map_or(0.0, |b| b.w));
+        let w = (label + s * 0.6).max(s * 1.4);
+        let y = -self.axis(env.level);
+        let head = s * 0.2;
+        let t = self.rule(env.level);
+        let half = head * 0.7 + t / 2.0;
+        let base = MathBox {
+            w,
+            asc: -y + half,
+            desc: (y + half).max(0.0),
+            items: vec![Item::path(
+                arrow_strokes(arrow, 0.0, w, y, head),
+                t,
+                env.color,
+            )],
+        };
+        Self::stack_boxes(base, Some(above), below, s * 0.1, s)
+    }
+
+    /// 把排好的 `over`、`under` 放在 `base` 的正上方、正下方，三者水平居中。
+    fn stack_boxes(
+        base: MathBox,
+        over: Option<MathBox>,
+        under: Option<MathBox>,
+        gap: f32,
+        s: f32,
+    ) -> MathBox {
         let w = base
             .w
             .max(over.as_ref().map_or(0.0, |b| b.w))
@@ -572,16 +616,19 @@ impl Math<'_, '_, '_> {
         let s = self.size(env.level);
         let mut b = self.glyphs(text, Font::Roman, env);
         // 换成大字号，墨迹的中间对着数学轴。
-        if let Some(Item::Text { size, .. }) = b.items.first_mut() {
-            *size = s * factor;
+        if let Some(Item::Text { font, .. }) = b.items.first_mut() {
+            font.size = s * factor;
         }
-        let w = self.cx.frame.measure(FontKind::Math, s * factor, text);
+        let w = self
+            .cx
+            .frame
+            .measure(cpui_render::Font::new(FontKind::Math, s * factor), text);
         let (mut asc, mut desc) = (0f32, 0f32);
         for c in text.chars() {
-            if let Some((top, bottom)) =
-                self.cx
-                    .frame
-                    .ink(FontKind::Math, Faux::default(), s * factor, c)
+            if let Some((top, bottom)) = self
+                .cx
+                .frame
+                .ink(cpui_render::Font::new(FontKind::Math, s * factor), c)
             {
                 asc = asc.max(top);
                 desc = desc.max(bottom);
@@ -677,20 +724,14 @@ impl Math<'_, '_, '_> {
                 };
                 let y = top - s * 0.08;
                 let head = s * 0.13;
-                let (tip, dir) = if accent == Accent::Vec {
-                    (x1, -1.0)
-                } else {
-                    (x0, 1.0)
+                let arrow = Arrow {
+                    left: accent == Accent::LeftArrow,
+                    right: accent == Accent::Vec,
+                    double: false,
+                    bar: false,
                 };
-                out.items.push(Item::path(
-                    vec![
-                        Stroke::Line(x0, y, x1, y),
-                        Stroke::Line(tip, y, tip + dir * head, y - head * 0.7),
-                        Stroke::Line(tip, y, tip + dir * head, y + head * 0.7),
-                    ],
-                    t,
-                    color,
-                ));
+                out.items
+                    .push(Item::path(arrow_strokes(arrow, x0, x1, y, head), t, color));
                 out.asc = out.asc.max(-y + head);
             }
             Accent::Dot | Accent::DDot => {
@@ -781,10 +822,13 @@ impl Math<'_, '_, '_> {
                 },
             );
             let size = s * f;
-            if let Some(Item::Text { size: sz, .. }) = big.items.first_mut() {
-                *sz = size;
+            if let Some(Item::Text { font, .. }) = big.items.first_mut() {
+                font.size = size;
             }
-            let w = self.cx.frame.measure(FontKind::Math, size, delim);
+            let w = self
+                .cx
+                .frame
+                .measure(cpui_render::Font::new(FontKind::Math, size), delim);
             let (asc, desc) = (glyph.asc * f, glyph.desc * f);
             let dy = (asc - desc) / 2.0 - axis;
             let mut out = MathBox::default();

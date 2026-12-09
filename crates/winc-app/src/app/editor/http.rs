@@ -188,13 +188,12 @@ impl App {
             cancel,
             receive,
         });
-        self.flash(t!("editor-http-sending"));
+        self.clear_flash();
         true
     }
 
-    /// 是否有请求正在发送；测试中没有事件循环，据此等待结果。
-    #[cfg(test)]
-    pub(in crate::app) fn http_running(&self) -> bool {
+    /// 是否有请求正在发送：状态栏显示「正在发送请求…」，测试中据此等待结果。
+    pub(in crate::app) fn http_busy(&self) -> bool {
         self.http.running.is_some()
     }
 

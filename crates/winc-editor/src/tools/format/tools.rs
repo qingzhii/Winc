@@ -385,13 +385,6 @@ impl Survey {
         }
         levels
     }
-
-    /// 返回向文件系统询问过的路径、目录和配置文件的个数（测试用）。
-    #[cfg(test)]
-    pub(super) fn asked(&self) -> usize {
-        let files = &self.files;
-        self.listings.len() + files.checked.len() + files.packages.len() + files.pyprojects.len()
-    }
 }
 
 /// 单个路径的查询结果，以及读过的配置文件。

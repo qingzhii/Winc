@@ -1,4 +1,5 @@
-//! 分支操作的测试：提交视图「⋯」里的拉取、被占用的分支不能签出到新工作树。
+//! 分支操作的测试：提交视图「⋯」里的拉取、分支菜单里的拉取和推送、被占用的分支不能签出到
+//! 新工作树。
 
 use super::*;
 
@@ -33,29 +34,6 @@ fn branch(name: &str, remote: bool, current: bool, upstream: Option<&str>) -> Br
     }
 }
 
-/// 拉取、推送、获取在分支选择器里，「⋯」里不再重复；最上面是储藏。
-#[test]
-fn the_actions_menu_leaves_syncing_to_the_branch_picker() {
-    let menu = branch_menu(&[], None, false, false);
-    assert_eq!(
-        menu.first(),
-        Some(&MenuEntry::Item(MenuCommand::GitStash, true))
-    );
-    for command in [
-        MenuCommand::GitFetch,
-        MenuCommand::GitPull,
-        MenuCommand::GitPullRebase,
-        MenuCommand::GitPush,
-    ] {
-        assert!(
-            !menu
-                .iter()
-                .any(|e| matches!(e, MenuEntry::Item(c, _) if *c == command)),
-            "{command:?}"
-        );
-    }
-}
-
 #[test]
 fn branches_held_by_another_worktree_cannot_go_into_a_new_one() {
     use MenuCommand::GitBranch;
@@ -68,7 +46,7 @@ fn branches_held_by_another_worktree_cannot_go_into_a_new_one() {
         branch("gone", false, false, None),
     ];
     let items: Vec<MenuEntry> = (0..branches.len())
-        .flat_map(|i| branch_ops(i, &branches, &["feat"], &["gone"], false))
+        .flat_map(|i| branch_ops(i, &branches, &["feat"], &["gone"], false, true, false))
         .collect();
     // 当前分支、被占用的（远程分支看同名的本地分支，`origin/main` 在 `main` 上）没有「在新
     // 工作树中签出」。
@@ -86,66 +64,82 @@ fn branches_held_by_another_worktree_cannot_go_into_a_new_one() {
     assert_eq!(offered, [1]);
 }
 
+/// 本地分支有「拉取」「推送」：没有上游（含上游已被删除）、在其他工作树签出时不能拉取，没有
+/// 远程时没有拉取；远程分支没有这两项。
 #[test]
-fn branch_ops_are_grouped_with_separators() {
-    use BranchOp::*;
+fn local_branches_can_be_pulled_and_pushed() {
     use MenuCommand::GitBranch;
-
-    let branches = [
-        branch("main", false, true, None),
-        branch("feat", false, false, None),
-        branch("origin/feat", true, false, None),
-    ];
-    let item = |op, i| MenuEntry::Item(GitBranch(op, i), true);
+    let states = |b: Branch, held: &[&str], busy: bool, remotes: bool| {
+        let entries = branch_ops(0, &[b], held, &[], busy, remotes, false);
+        let state = |op| {
+            entries.iter().find_map(|e| match e {
+                MenuEntry::Item(GitBranch(o, _), on) if *o == op => Some(*on),
+                _ => None,
+            })
+        };
+        (state(BranchOp::Pull), state(BranchOp::Push))
+    };
+    let tracked = || branch("dev", false, false, Some("origin/dev"));
+    let mut gone = branch("old", false, false, None);
+    gone.gone = true;
+    let both = (Some(true), Some(true));
+    assert_eq!(states(tracked(), &[], false, true), both);
     assert_eq!(
-        branch_ops(1, &branches, &[], &[], false),
-        [
-            item(Checkout, 1),
-            item(NewWorktree, 1),
-            item(NewFrom, 1),
-            MenuEntry::Separator,
-            item(Compare, 1),
-            MenuEntry::Separator,
-            item(Merge, 1),
-            item(Rebase, 1),
-            MenuEntry::Separator,
-            item(Rename, 1),
-            item(CopyName, 1),
-            item(Delete, 1),
-        ]
+        states(
+            branch("dev", false, true, Some("origin/dev")),
+            &[],
+            false,
+            true
+        ),
+        both
     );
-    // 空的组不留分隔线：当前分支只能从它新建分支、重命名和复制名字，远程分支最后没有删除。
+    assert_eq!(states(gone, &[], false, true), (Some(false), Some(true)));
     assert_eq!(
-        branch_ops(0, &branches, &[], &[], false),
-        [
-            item(NewFrom, 0),
-            MenuEntry::Separator,
-            item(Rename, 0),
-            item(CopyName, 0),
-        ]
+        states(tracked(), &["dev"], false, true),
+        (Some(false), Some(true))
     );
-    let remote = branch_ops(2, &branches, &[], &[], false);
-    assert_eq!(remote.last(), Some(&item(CopyName, 2)));
-    // 另一个 Git 操作在运行时，当前分支、本地分支、远程分支都只有复制名字可用。
-    for i in 0..branches.len() {
-        assert_eq!(
-            enabled(branch_ops(i, &branches, &[], &[], true)),
-            [item(CopyName, i)]
-        );
-    }
+    assert_eq!(
+        states(tracked(), &[], true, true),
+        (Some(false), Some(false))
+    );
+    assert_eq!(states(tracked(), &[], false, false), (None, Some(true)));
+    let remote = branch("origin/dev", true, false, None);
+    assert_eq!(states(remote, &[], false, true), (None, None));
 }
 
 #[test]
-fn only_copying_the_tag_name_is_enabled_while_git_is_busy() {
-    use MenuCommand::PickerTag;
-    let copy = MenuEntry::Item(PickerTag(Some(TagOp::CopyName), 0), true);
-    assert_eq!(enabled(tag_ops(0, true)), [copy]);
-    assert_eq!(enabled(tag_ops(0, false)).len(), TagOp::ALL.len() + 1);
+fn split_upstream_picks_the_longest_remote_prefix() {
+    let remotes = ["origin".into(), "my/fork".into()];
+    assert_eq!(
+        split_upstream("my/fork/feat", &remotes),
+        Some(("my/fork", "feat"))
+    );
+    assert_eq!(
+        split_upstream("origin/dev", &remotes),
+        Some(("origin", "dev"))
+    );
+    assert_eq!(split_upstream("other/dev", &remotes), None);
 }
 
-/// 菜单 `entries` 里可用的项。
-fn enabled(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
-    (entries.into_iter())
-        .filter(|entry| matches!(entry, MenuEntry::Item(_, true)))
-        .collect()
+/// 网页两项（#1226）：远程仓库有网页、分支在远程仓库里（远程分支，或有上游的本地分支）时才有。
+#[test]
+fn web_links_are_offered_for_branches_on_the_remote() {
+    use MenuCommand::GitBranch;
+    let offered = |b: Branch, web: bool| {
+        branch_ops(0, &[b], &[], &[], false, true, web)
+            .iter()
+            .any(|e| {
+                matches!(
+                    e,
+                    MenuEntry::Item(GitBranch(BranchOp::OpenInBrowser, _), true)
+                )
+            })
+    };
+    assert!(offered(
+        branch("dev", false, true, Some("origin/dev")),
+        true
+    ));
+    assert!(offered(branch("origin/dev", true, false, None), true));
+    assert!(!offered(branch("topic", false, false, None), true));
+    assert!(!offered(branch("origin/dev", true, false, None), false));
 }

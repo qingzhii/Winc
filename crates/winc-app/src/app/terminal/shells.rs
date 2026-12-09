@@ -146,7 +146,6 @@ pub(crate) fn remote_shells(output: &str) -> Vec<ShellChoice> {
 ///
 /// 前三个的顺序与辅助进程选默认 shell 的顺序相同：`pwsh`、`powershell`、`cmd`。Git Bash 以登录、
 /// 交互方式启动（`--login -i`），读取 `/etc/profile` 和用户的配置。
-#[cfg(any(windows, test))]
 fn windows_shells(
     has: impl Fn(&str) -> bool,
     git_bash: Option<&str>,
@@ -175,7 +174,6 @@ fn windows_shells(
 }
 
 /// MSYS2 的默认安装目录：（环境变量，其下的相对路径）。
-#[cfg(any(windows, test))]
 const MSYS2_DIRS: [(&str, &str); 3] = [
     ("SystemDrive", "msys64"),
     ("SystemDrive", r"tools\msys64"),
@@ -183,7 +181,6 @@ const MSYS2_DIRS: [(&str, &str); 3] = [
 ];
 
 /// MSYS2 中可以列出的 shell：（名称，`/usr/bin` 下的程序名）。
-#[cfg(any(windows, test))]
 const MSYS2_SHELLS: [(&str, &str); 3] = [
     ("MSYS2", "bash"),
     ("MSYS2 zsh", "zsh"),
@@ -191,7 +188,6 @@ const MSYS2_SHELLS: [(&str, &str); 3] = [
 ];
 
 /// 返回 MSYS2 中装了的 shell，以 UCRT64 环境在当前目录启动登录 shell。
-#[cfg(any(windows, test))]
 fn msys2_shells(
     var: impl Fn(&str) -> Option<String>,
     exists: impl Fn(&str) -> bool,
@@ -216,7 +212,6 @@ fn msys2_shells(
 
 /// Git for Windows 的默认安装目录，每项为（环境变量，其下的相对路径）：全局安装（64 位、
 /// 32 位）、当前用户安装和 Scoop。
-#[cfg(any(windows, test))]
 const GIT_DIRS: [(&str, &str); 5] = [
     ("ProgramW6432", "Git"),
     ("ProgramFiles", "Git"),
@@ -227,13 +222,14 @@ const GIT_DIRS: [(&str, &str); 5] = [
 
 /// 返回 Git Bash（Git for Windows 安装目录下的 `bin\bash.exe`）的路径；找不到时返回 `None`。
 ///
-/// `path` 是 `PATH` 中的目录，`var` 读取环境变量，`exists` 判断文件是否存在。先查 `PATH` 中
-/// 含 `git.exe` 的 `cmd` 目录（安装程序将 `<安装目录>\cmd` 加入 `PATH`），以找到自定义位置的
-/// 安装；再查 [`GIT_DIRS`] 中的默认安装目录。
-#[cfg(any(windows, test))]
+/// `path` 是 `PATH` 中的目录，`var` 读取环境变量，`installed` 是安装程序在注册表中登记的安装
+/// 目录，`exists` 判断文件是否存在。先查 `PATH` 中含 `git.exe` 的 `cmd` 目录（安装程序将
+/// `<安装目录>\cmd` 加入 `PATH`）；再查登记的目录，以找到自定义位置、又没有加入 `PATH` 的安装；
+/// 最后查 [`GIT_DIRS`] 中的默认安装目录。登记的目录下没有 Git Bash（已卸载或移走）时继续往下查。
 fn git_bash(
     path: &[String],
     var: impl Fn(&str) -> Option<String>,
+    installed: impl IntoIterator<Item = String>,
     exists: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let on_path = path.iter().filter_map(|dir| {
@@ -246,9 +242,63 @@ fn git_bash(
         .into_iter()
         .filter_map(|(key, dir)| Some(format!(r"{}\{dir}", var(key)?)));
     let mut bash = on_path
+        .chain(installed)
         .chain(defaults)
         .map(|dir| format!(r"{dir}\bin\bash.exe"));
     bash.find(|bash| exists(bash))
+}
+
+/// Windows 主机上查找 shell 时可能要判断是否存在的文件：`PATH` 各目录中的 `pwsh.exe` 等和
+/// `git.exe`，Git for Windows 与 MSYS2 默认安装目录中的程序。
+///
+/// `var` 读取那台主机上的环境变量。结果交给那台主机判断哪些存在，再用
+/// [`remote_windows_shells`] 列出 shell：本机不能直接访问那台主机上的文件。
+pub(crate) fn remote_windows_candidates(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let path = var("PATH").unwrap_or_default();
+    let dirs: Vec<&str> = path.split(';').filter(|dir| !dir.is_empty()).collect();
+    let mut found = Vec::new();
+    for dir in &dirs {
+        let dir = dir.trim_end_matches('\\');
+        for name in ["pwsh.exe", "powershell.exe", "cmd.exe", "git.exe"] {
+            found.push(format!(r"{dir}\{name}"));
+        }
+        if let Some((parent, _)) = dir.rsplit_once('\\') {
+            found.push(format!(r"{parent}\bin\bash.exe"));
+        }
+    }
+    for (key, dir) in GIT_DIRS {
+        if let Some(base) = var(key) {
+            found.push(format!(r"{base}\{dir}\bin\bash.exe"));
+        }
+    }
+    for (key, dir) in MSYS2_DIRS {
+        if let Some(base) = var(key) {
+            let root = format!(r"{}\{dir}", base.trim_end_matches('\\'));
+            found.push(format!(r"{root}\usr\bin\env.exe"));
+            for (_, program) in MSYS2_SHELLS {
+                found.push(format!(r"{root}\usr\bin\{program}.exe"));
+            }
+        }
+    }
+    found
+}
+
+/// 返回 Windows 主机上的 shell，规则与本机相同（[`windows_shells`]）：`var` 读取那台主机上的
+/// 环境变量，`exists` 判断 [`remote_windows_candidates`] 中的文件是否存在。不列出 WSL 发行版：
+/// 经 `ssh` 开的终端不便进入那台主机上的发行版。
+pub(crate) fn remote_windows_shells(
+    var: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Vec<ShellChoice> {
+    let path = var("PATH").unwrap_or_default();
+    let dirs: Vec<String> = (path.split(';'))
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| dir.trim_end_matches('\\').to_owned())
+        .collect();
+    let has = |name: &str| dirs.iter().any(|dir| exists(&format!(r"{dir}\{name}")));
+    let git_bash = git_bash(&dirs, &var, [], &exists);
+    let msys2 = msys2_shells(&var, &exists);
+    windows_shells(has, git_bash.as_deref(), msys2, &[])
 }
 
 /// 解析 `wsl.exe -l -q` 的输出（UTF-16 小端）。
@@ -291,7 +341,12 @@ fn detect() -> Vec<ShellChoice> {
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect();
     let exists = |path: &str| std::path::Path::new(path).is_file();
-    let git_bash = git_bash(&dirs, |key| std::env::var(key).ok(), exists);
+    let git_bash = git_bash(
+        &dirs,
+        |key| std::env::var(key).ok(),
+        crate::system::git_for_windows_installs(),
+        exists,
+    );
     let msys2 = msys2_shells(|key| std::env::var(key).ok(), exists);
     let output = std::process::Command::new("wsl.exe")
         .args(["-l", "-q"])

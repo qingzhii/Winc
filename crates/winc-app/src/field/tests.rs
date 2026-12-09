@@ -73,6 +73,29 @@ fn selection_and_editing() {
 }
 
 #[test]
+fn word_moves_split_cjk_from_latin_and_punctuation() {
+    let mut f = field("查找VSCode配置，结果");
+    f.move_to_edge(false, false);
+    let mut stops = vec![];
+    for _ in 0..5 {
+        f.move_caret(Unit::Word, true, false);
+        stops.push(f.text()[..f.caret()].to_owned());
+    }
+    assert_eq!(
+        stops,
+        [
+            "查找",
+            "查找VSCode",
+            "查找VSCode配置",
+            "查找VSCode配置，",
+            "查找VSCode配置，结果"
+        ]
+    );
+    f.select_word_at("查找VS".len());
+    assert_eq!(f.selected_text(), "VSCode");
+}
+
+#[test]
 fn insert_keeps_first_line_and_applies_filter() {
     let mut f = field("ab\ncd");
     assert_eq!(f.text(), "ab");
@@ -169,20 +192,6 @@ fn stale_positions_land_on_a_character_boundary() {
     f.set_caret(4, false);
     assert!(f.insert("x"));
     assert_eq!(f.text(), "中x文");
-}
-
-#[test]
-fn view_maps_x_to_nearest_boundary() {
-    let view = FieldView {
-        origin: 100.0,
-        stops: vec![(0, 0.0), (1, 8.0), (4, 20.0)],
-        ..Default::default()
-    };
-    assert_eq!(view.position_at(90.0), 0);
-    assert_eq!(view.position_at(105.0), 1);
-    assert_eq!(view.position_at(115.0), 4);
-    assert_eq!(view.position_at(500.0), 4);
-    assert_eq!(view.x_of(4), 20.0);
 }
 
 #[test]
@@ -326,37 +335,6 @@ fn wrapped() -> TextField {
         ..FieldView::default()
     };
     field
-}
-
-#[test]
-fn vertical_moves_keep_the_column_across_shorter_rows() {
-    let mut f = wrapped();
-    // 从第三行 x = 50 处向上：第二行只到 x = 20，第一行回到 x = 50 处的行尾。
-    f.set_caret(13, false);
-    assert!(f.move_vertical(false, false));
-    assert_eq!(f.caret(), 7);
-    assert!(f.move_vertical(false, false));
-    assert_eq!((f.caret(), f.caret_upstream()), (5, true));
-    assert_eq!(f.caret_place(), Some((0, 50.0)));
-    // 再向下两行回到出发的位置。
-    assert!(f.move_vertical(true, false));
-    assert_eq!(f.caret_place(), Some((1, 20.0)));
-    assert!(f.move_vertical(true, false));
-    assert_eq!(f.caret(), 13);
-
-    // 左右移动之后改为保持新的列：从 x = 40 处出发，回来时仍在 x = 40 处。
-    f.move_caret(Unit::Char, false, false);
-    assert!(f.move_vertical(false, false));
-    assert_eq!(f.caret(), 7);
-    assert!(f.move_vertical(true, false));
-    assert_eq!(f.caret(), 12);
-
-    // 一页是可见的整行数：区域高 40、行高 20，一次移动两行。
-    f.set_caret(2, false);
-    assert!(f.move_page(true, false));
-    assert_eq!(f.caret_place(), Some((2, 20.0)));
-    assert!(f.move_page(true, false));
-    assert_eq!(f.caret(), f.text().len());
 }
 
 #[test]

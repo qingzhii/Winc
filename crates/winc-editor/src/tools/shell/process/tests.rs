@@ -19,12 +19,13 @@ fn alive(pid: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// 进程是否在 1 秒内消失：被终止的进程需要等系统回收，每 20 毫秒检查一次，最多 50 次。
+/// 立即检查进程是否消失，被终止但尚未回收时每 20 毫秒重试一次，最多重试 50 次。
 fn gone(pid: &str) -> bool {
-    (0..50).any(|_| {
-        thread::sleep(Duration::from_millis(20));
-        !alive(pid)
-    })
+    !alive(pid)
+        || (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !alive(pid)
+        })
 }
 
 #[test]
@@ -93,25 +94,20 @@ fn leftover_children_do_not_hold_the_output() {
 
 #[test]
 fn output_held_by_an_escaped_process_times_out_and_forgets_the_pid() {
-    // 遗留的子进程自己新建了会话（终止进程组时影响不到它），并仍占用输出管道：到期限即放弃
-    // 等待，并且清除已被回收的进程号（之后取消不会去终止可能已被复用的进程组）。
-    if !std::path::Path::new("/usr/bin/perl").exists() {
-        return;
-    }
+    // 遗留的子进程不在程序的进程组中（终止进程组时影响不到它），并仍占用输出管道：到期限即
+    // 放弃等待，并且清除已被回收的进程号（之后取消不会去终止可能已被复用的进程组）。
     let dir = scratch("escaped");
     let pid = dir.join("pid");
-    // 子进程新建会话后才写进程号，`sh` 等到进程号才退出：否则负载高时子进程还没脱离进程组就被
-    // 终止，管道随之释放，`run` 正常返回。
-    let script = format!(
-        "perl -e 'use POSIX qw(setsid); setsid(); open(my $f, \">\", $ARGV[0]); print $f $$; \
-         close $f; exec \"sleep\", \"30\"' '{0}' & until [ -s '{0}' ]; do sleep 0.01; done",
-        pid.display()
-    );
+    // `set -m` 使后台任务自成进程组，`&` 返回前已设好，不必等子进程启动；`dash` 不支持，
+    // 因此用 `bash`。
+    let script = format!("set -m; sleep 30 & echo $! > '{}'", pid.display());
+    let mut command = Command::new("/bin/bash");
+    command.args(["-c", &script]).stderr(Stdio::piped());
     let cancel = Cancel::default();
     let result = run(
-        &mut sh(&script),
+        &mut command,
         Vec::new(),
-        Duration::from_secs(3),
+        Duration::from_millis(400),
         &cancel,
     );
     assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
@@ -124,9 +120,19 @@ fn output_held_by_an_escaped_process_times_out_and_forgets_the_pid() {
 fn cancel_stops_a_running_program() {
     let cancel = Cancel::default();
     let canceller = cancel.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
+    let cancellation = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let running = loop {
+            if canceller.lock().pid.is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
         canceller.cancel();
+        running
     });
     let started = Instant::now();
     let result = run(
@@ -137,6 +143,8 @@ fn cancel_stops_a_running_program() {
     );
     assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
     assert!(started.elapsed() < Duration::from_secs(3));
+
+    assert!(cancellation.join().unwrap(), "取消前没有等到程序启动");
 
     // 启动之前就已取消：程序启动后立即被终止，结果为 `Cancelled`。
     let cancel = Cancel::default();

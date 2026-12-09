@@ -4,132 +4,6 @@
 use super::*;
 use crate::keymap::Action;
 
-/// Astro 的 frontmatter 关键字在编辑区确实按语法色绘制，而不只是状态栏识别成 Astro。
-#[test]
-fn astro_frontmatter_uses_syntax_colors() {
-    let dir = sample_folder("astro-syntax-colors");
-    let file = dir.join("page.astro");
-    std::fs::write(
-        &file,
-        "---\nconst name = 'Astro';\n---\n<h1 class=\"title\">{name}</h1>\n",
-    )
-    .unwrap();
-    let mut app = app_with(&file, true);
-    paint(&mut app);
-
-    {
-        let doc = app.editor.active().unwrap();
-        assert_eq!(doc.highlighter.language().id, "astro");
-        assert_eq!(
-            doc.highlighter.known_state(0),
-            Some(winc_syntax::LineState::Start)
-        );
-    }
-
-    let keyword = app.palette.syntax_keyword;
-    let text = app.layout.text;
-    // 只看前两行：第 1 行的 `const` 是 frontmatter 的关键字。第 3 行的 `<h1>` 也会用
-    // `syntax_keyword` 着色（标签与关键字同色），把它算进来会让测试在 frontmatter
-    // 没有被识别时也通过。
-    let bottom = (text.y + app.fonts.line_height * 2.0).min(text.bottom());
-    let mut found = false;
-    let mut y = text.y;
-    while y < bottom && !found {
-        let mut x = text.x;
-        while x < text.right() {
-            if near(pixel(&app, (x, y)), keyword) {
-                found = true;
-                break;
-            }
-            x += 1.0;
-        }
-        y += 1.0;
-    }
-    assert!(found, "Astro frontmatter 关键字没有语法色");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn word_highlights_reuse_the_oldest_color_when_full() {
-    let dir = sample_folder("word-highlight-rotation");
-    let file = dir.join("short.rs");
-    std::fs::write(&file, "w0 w1 w2 w3 w4 w5 w6 w7 w8 w9\n").unwrap();
-    let mut app = app_with(&file, false);
-    let toggle = |app: &mut App, word: usize| {
-        app.select(word * 3, word * 3);
-        assert!(app.run_action(Action::HighlightWord));
-    };
-    let marks = |app: &App| {
-        app.word_highlights
-            .iter()
-            .map(|(color, mark)| (*color, mark.chars.iter().collect::<String>()))
-            .collect::<Vec<_>>()
-    };
-    let expected = |pairs: &[(usize, &str)]| {
-        pairs
-            .iter()
-            .map(|&(color, word)| (color, word.to_owned()))
-            .collect::<Vec<_>>()
-    };
-
-    for word in 0..8 {
-        toggle(&mut app, word);
-    }
-    assert_eq!(
-        marks(&app),
-        expected(&[
-            (2, "w2"),
-            (3, "w3"),
-            (4, "w4"),
-            (5, "w5"),
-            (0, "w6"),
-            (1, "w7")
-        ])
-    );
-
-    toggle(&mut app, 4);
-    toggle(&mut app, 8);
-    toggle(&mut app, 9);
-    assert_eq!(
-        marks(&app),
-        expected(&[
-            (3, "w3"),
-            (5, "w5"),
-            (0, "w6"),
-            (1, "w7"),
-            (4, "w8"),
-            (2, "w9")
-        ])
-    );
-    assert!(app.run_action(Action::ClearWordHighlights));
-    assert!(!app.run_action(Action::ClearWordHighlights));
-    toggle(&mut app, 9);
-    assert_eq!(marks(&app), expected(&[(0, "w9")]));
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 光标在词尾时同样固定该词；选中词的一部分时按字面匹配，词中的出现也标注。
-#[test]
-fn word_highlights_take_the_word_at_its_end_and_match_selections_literally() {
-    let dir = sample_folder("word-highlight-seed");
-    let file = dir.join("short.rs");
-    std::fs::write(&file, "userId id\n").unwrap();
-    let mut app = app_with(&file, false);
-    app.select(9, 9);
-    assert!(app.run_action(Action::HighlightWord));
-    let (_, mark) = &app.word_highlights[0];
-    assert_eq!(mark.chars, ['i', 'd']);
-    assert!(mark.whole_word);
-    assert!(app.run_action(Action::ClearWordHighlights));
-    app.select(4, 6);
-    assert!(app.run_action(Action::HighlightWord));
-    let (_, mark) = &app.word_highlights[0];
-    assert_eq!(mark.chars, ['I', 'd']);
-    assert!(!mark.whole_word);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[test]
 fn copying_without_a_selection_copies_and_pastes_whole_lines() {
     let dir = search_folder("clipboard");
@@ -229,10 +103,10 @@ fn auto_save_writes_on_switching_tabs_and_leaving_the_window() {
     app.auto_save(&ids);
     assert!(!b.exists());
     assert!(app.editor.active().unwrap().is_dirty());
-    let notice = app.notice.text.take().unwrap();
+    let notice = app.notices.take_text().unwrap();
     assert!(notice.contains("已从磁盘上删除"), "{notice}");
     app.auto_save(&ids);
-    assert!(app.notice.text.is_none());
+    assert!(app.notices.is_empty());
     assert!(app.run_action(crate::keymap::Action::Save));
     assert!(b.exists());
 
@@ -342,13 +216,16 @@ fn a_save_the_system_refuses_can_be_retried_as_administrator() {
     if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
         app.run(Command::Insert("new ".into()));
         assert!(!app.save_document(id, None));
-        assert_eq!(app.notice.action, Some(NoticeAction::SaveAsAdmin(id)));
+        assert_eq!(
+            app.notices.action().cloned(),
+            Some(NoticeAction::SaveAsAdmin(id))
+        );
 
         mode(&file, 0o664);
-        app.run_notice_action();
+        app.run_top_notice_action();
         assert!(!app.editor.document(id).unwrap().is_dirty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new old\n");
-        assert!(app.notice.text.is_none(), "{:?}", app.notice.text);
+        assert!(app.notices.is_empty(), "{:?}", app.notices.text());
     }
     mode(&locked, 0o755);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -370,7 +247,7 @@ fn saving_as_administrator_keeps_outside_changes() {
         "theirs, and longer\n"
     );
     assert!(app.editor.document(id).unwrap().is_dirty());
-    let notice = app.notice.text.clone().unwrap_or_default();
+    let notice = app.notices.text().map(str::to_owned).unwrap_or_default();
     assert!(notice.contains("文件已被其他程序修改"), "{notice}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -609,64 +486,6 @@ fn status_bar_changes_indentation_and_line_endings() {
 }
 
 #[test]
-fn the_scrollbar_marks_other_occurrences_of_the_selection() {
-    let dir = std::env::temp_dir().join(format!("winc-ruler-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // 样本共 400 行：第 10、200、390 行各含两处 `total`，第 300 行是 `totally`，其余为 `x`。
-    let mut text = String::new();
-    for i in 0..400 {
-        match i {
-            10 | 200 | 390 => text.push_str("let total = total + 1;\n"),
-            300 => text.push_str("let totally = 2;\n"),
-            _ => text.push_str("x\n"),
-        }
-    }
-    let file = dir.join("a.rs");
-    std::fs::write(&file, &text).unwrap();
-    let mut app = app_with(&file, false);
-    let marks = |app: &App| {
-        app.caches
-            .ruler_cache
-            .as_ref()
-            .and_then(|(_, l)| l.as_deref().map(<[usize]>::to_vec))
-    };
-
-    // 只有光标、没有选区：光标停在第 200 行（从 0 起）的 `total` 上也不标记。
-    let at = app.editor.active().unwrap().text().line_start(200) + 4;
-    app.select(at, at);
-    paint(&mut app);
-    assert_eq!(marks(&app), None);
-
-    // 选中 `total`：标出包含该词的每一行（`totally` 里也有），同一行出现两次也只标记一次。
-    app.select(at, at + 5);
-    paint(&mut app);
-    assert_eq!(marks(&app), Some(vec![10, 200, 300, 390]));
-    let key = app.caches.ruler_cache.as_ref().unwrap().0.clone();
-
-    // 选区不变、滚动：不重新计算。
-    app.editor.active_mut().unwrap().scroll_line = 100.0;
-    paint(&mut app);
-    assert_eq!(app.caches.ruler_cache.as_ref().unwrap().0, key);
-
-    // 选中的文字只出现一次（第 300 行的 `totally`）：不标记。
-    let at = app.editor.active().unwrap().text().line_start(300) + 4;
-    app.select(at, at + 7);
-    paint(&mut app);
-    assert_eq!(marks(&app), None);
-
-    // 文本改变后：重新计算。
-    let at = app.editor.active().unwrap().text().line_start(10) + 4;
-    app.select(at, at);
-    app.run(Command::Insert("total ".into()));
-    app.select(at, at + 5);
-    paint(&mut app);
-    assert_eq!(marks(&app), Some(vec![10, 200, 300, 390]));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn bookmarks_jump_list_and_survive_closing_and_restarting() {
     let dir = search_folder("bookmarks");
     let main = dir.join("src/main.rs");
@@ -714,6 +533,26 @@ fn bookmarks_jump_list_and_survive_closing_and_restarting() {
     app.places_accept();
     assert!(!app.overlays.picker.open);
     assert_eq!(line_of(&app), 1);
+
+    // 卡片标题行的「在底部显示」：书签放进底部面板，之后增删的书签随之列出，回车跳到选中的
+    // 书签。
+    app.run_action(Action::ListBookmarks);
+    paint(&mut app);
+    let (dock, _) = app.hits.picker_parts[0];
+    click(&mut app, (dock.x + dock.w / 2.0, dock.y + dock.h / 2.0));
+    assert!(!app.overlays.picker.open && app.docked_search_shown());
+    let kind = crate::app::editor::definition::PlacesKind::Bookmarks;
+    assert_eq!(app.search_dialog.pinned, Some(kind));
+    assert_eq!(app.search_dialog.hits.len(), 2);
+    go(&mut app, 0);
+    app.run_action(Action::ToggleBookmark);
+    app.poll_search_dialog(std::time::Instant::now());
+    assert_eq!(app.search_dialog.hits.len(), 3);
+    app.search_dialog_select(2);
+    app.search_dialog_accept();
+    assert_eq!(line_of(&app), 3);
+    go(&mut app, 0);
+    app.run_action(Action::ToggleBookmark);
 
     // 关闭标签后重新打开：书签仍在。
     app.close_tab(0);
@@ -793,140 +632,6 @@ fn other_encodings_can_be_reopened_and_saved_from_the_status_bar() {
     assert_eq!(doc.encoding, Encoding::Utf8);
     assert!(!doc.is_dirty());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("x{text}"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn csv_columns_line_up_for_clicks_and_moving_up_and_down() {
-    let dir = std::env::temp_dir().join(format!("winc-csv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("t.csv");
-    std::fs::write(&file, "a,b,c\n1111111,22,3\nx,\"y, z\",w\n").unwrap();
-    let mut app = app_with(&file, false);
-    paint(&mut app);
-    let tab = app.editor.active_tab_width();
-    let caret = |app: &App| {
-        let doc = app.editor.active().unwrap();
-        doc.text().pos_to_line_col(doc.selection.head)
-    };
-
-    // 第二列从第 9 格（等宽单元格，从 0 起）开始：第一列最宽 7 格，再加分隔符 1 格和间隙 1 格。
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.col_to_cell(0, 2, tab), 9);
-    assert_eq!(doc.col_to_cell(1, 8, tab), 9);
-    // 引号内的逗号不分列：第三列从 `"y, z"` 之后开始。
-    assert_eq!(doc.col_to_cell(2, 9, tab), 17);
-
-    // 在第一行的 `b` 上向下移动：到下一行第二列的开头，再向下仍是第二列的开头。
-    let at = app.editor.active().unwrap().text().line_start(0) + 2;
-    app.select(at, at);
-    app.run(Command::MoveDown { extend: false });
-    assert_eq!(caret(&app), (1, 8));
-    app.run(Command::MoveDown { extend: false });
-    assert_eq!(caret(&app), (2, 2));
-
-    // 点击落在对齐产生的空白中时，光标停在距离更近的字符边界上。
-    let t = app.layout.text;
-    let doc = app.editor.active().unwrap();
-    let x = t.x + TEXT_PAD - doc.scroll_x + 8.5 * app.metrics.cell;
-    let y = t.y + 0.5 * app.fonts.line_height;
-    assert_eq!(
-        app.pos_at(x, y),
-        Some(2),
-        "第一行 `a,` 后面的空白，靠右：b 的前面"
-    );
-
-    // 修改文本后，列宽随之重新计算。
-    let end = app.editor.active().unwrap().text().line_end(0);
-    app.select(end, end);
-    app.run(Command::Insert("cccccccccccccccc".into()));
-    let doc = app.editor.active_mut().unwrap();
-    let columns = doc.columns(tab).unwrap();
-    assert_eq!(columns.starts.len(), 3);
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn word_wrap_folds_long_lines_to_the_editor_width() {
-    let dir = sample_folder("word-wrap");
-    let long = "word ".repeat(80);
-    let path = dir.join("long.txt");
-    // 其后追加 60 行，内容超出一屏，可以滚动。
-    let filler = "x\n".repeat(60);
-    std::fs::write(&path, format!("first\n{long}\nlast\n{filler}")).unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-    assert_eq!(app.row_count(), 64);
-
-    // 开启自动换行（`⌥Z`）：长行折为多段显示，不再横向滚动，并在状态栏给出提示。
-    app.run_action(Action::ToggleWordWrap);
-    assert_eq!(app.config.word_wrap, Some(true));
-    assert_eq!(app.status.message.as_deref(), Some("已开启自动换行"));
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    let rows = doc.rows_of(1);
-    assert!(rows >= 3, "{rows}");
-    assert_eq!(app.row_count(), 63 + rows);
-    assert_eq!(doc.scroll_x, 0.0);
-
-    // 点击第二段的开头：光标落在该段第一个字符之前。
-    let t = app.layout.text;
-    let y = t.y + 2.5 * app.fonts.line_height;
-    let pos = app.pos_at(t.x + TEXT_PAD, y).unwrap();
-    let doc = app.editor.active().unwrap();
-    let start = doc.text().line_start(1) + doc.line_breaks(1).starts[0];
-    assert_eq!(pos, start);
-
-    // ↓ 按屏幕上的显示行移动：从第一行到长行的第一段，再到第二段。
-    app.select(0, 0);
-    app.run(winc_editor::Command::MoveDown { extend: false });
-    app.run(winc_editor::Command::MoveDown { extend: false });
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.row_at(doc.selection.head), 2);
-
-    // 编辑区变窄（侧栏变宽）：长行断为更多段；滚动位置顶部的文本行保持不变。宽度减少文本区的
-    // 一半：减少固定宽度时，某些字体下断出的段数恰好不变。
-    app.editor.active_mut().unwrap().scroll_line = 2.0;
-    app.panels.sidebar.width += app.layout.text.w / 2.0;
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    assert!(doc.rows_of(1) > rows);
-    assert_eq!(doc.line_of_row(doc.scroll_line as usize), 1);
-
-    // 再按 ⌥Z 关闭：每个文本行只占一个显示行。
-    app.run_action(Action::ToggleWordWrap);
-    paint(&mut app);
-    assert_eq!(app.row_count(), 64);
-    assert_eq!(app.status.message.as_deref(), Some("已关闭自动换行"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn toggling_word_wrap_keeps_the_top_line_in_place() {
-    let dir = sample_folder("word-wrap-top");
-    let long = "word ".repeat(80);
-    let text: String = (0..200).map(|i| format!("{i} {long}\n")).collect();
-    let path = dir.join("long.txt");
-    std::fs::write(&path, text).unwrap();
-    let mut app = app_with(&path, false);
-    paint(&mut app);
-
-    // 光标留在开头，视图滚到中间：切换换行不使视图跳回光标。
-    app.editor.active_mut().unwrap().scroll_line = 100.5;
-    app.run_action(Action::ToggleWordWrap);
-    paint(&mut app);
-    let doc = app.editor.active().unwrap();
-    assert!(doc.is_wrapping());
-    assert_eq!(doc.line_of_row(doc.scroll_line as usize), 100);
-    assert_eq!(doc.scroll_line.fract(), 0.5);
-
-    app.run_action(Action::ToggleWordWrap);
-    paint(&mut app);
-    assert_eq!(app.editor.active().unwrap().scroll_line, 100.5);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1020,107 +725,31 @@ fn word_wrap_reaches_the_end_of_long_lines_in_large_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 大文件不换行时每行只读取到文本区右边缘；未读全的行之后，下一行的高亮状态仍按整行推算。
-///
-/// 三个文件的第 1 行相同，第 0 行分别在右边缘之外打开块注释、在行首打开块注释、不含块注释：
-/// 前两者的第 1 行都在注释中，画面相同；第三者不同。第 1 行不含第 0 行的词，
-/// 避免光标所在词的其他出现带底色而影响比较。
 #[test]
-fn lines_read_up_to_the_right_edge_keep_the_highlight_state() {
-    let dir = sample_folder("large-read-cap");
-    let filler = format!("{}\n", "f".repeat(200_000)).repeat(90);
-    let second_row = |name: &str, first: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("{first}\ninside the comment\n*/\n{filler}")).unwrap();
-        let mut app = app_with(&path, false);
-        paint(&mut app);
-        assert!(app.editor.active().unwrap().is_large());
-        let (text, lh) = (app.layout.text, app.fonts.line_height);
-        let renderer = app.frame.renderer.take().unwrap();
-        let scale = renderer.scale_factor();
-        let image = renderer.image().unwrap();
-        let (x0, x1) = (
-            (text.x * scale) as usize,
-            ((text.x + 240.0) * scale) as usize,
-        );
-        let (y0, y1) = (
-            ((text.y + lh) * scale) as usize,
-            ((text.y + 2.0 * lh) * scale) as usize,
-        );
-        let width = image.width as usize;
-        let pixels: Vec<u32> = (y0..y1)
-            .flat_map(|y| image.pixels[y * width + x0..y * width + x1].to_vec())
-            .collect();
-        app.frame.renderer = Some(renderer);
-        pixels
-    };
-    let far = second_row(
-        "far.sql",
-        &format!("SELECT 1; {} /* open", "x".repeat(3_000)),
-    );
-    let near = second_row("near.sql", "/* open");
-    let none = second_row("none.sql", "SELECT 1;");
-    assert!(far == near, "右边缘之外打开的块注释延续到下一行");
-    assert!(far != none);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 不换行时每行只显示前 `MAX_LINE_CHARS` 个字符。查找跳到其后的匹配时展开该行并横向滚动到
-/// 匹配处；开启自动换行后匹配同样可见。
-#[test]
-fn finding_a_match_beyond_the_shown_part_of_a_line_keeps_text_on_screen() {
-    let dir = sample_folder("find-hidden");
-    let path = dir.join("dump.sql");
-    let line = format!(
-        "INSERT {} needle {};\n",
-        "x".repeat(60_000),
-        "y".repeat(90_000)
-    );
-    let count = winc_editor::LARGE_FILE as usize / line.len() + 2;
-    std::fs::write(&path, line.repeat(count)).unwrap();
+fn zero_width_find_advances_after_replace_and_selects_carets() {
+    let dir = sample_folder("zero-width-find");
+    let path = dir.join("anchors.txt");
+    std::fs::write(&path, "test\n1231\nsafas").unwrap();
     let mut app = app_with(&path, false);
-    paint(&mut app);
-    assert!(app.editor.active().unwrap().is_large());
+    app.open_search(true);
+    app.bars.search.query = "$".into();
+    app.bars.search.regex = true;
+    app.bars.search.replacement = "!".into();
+    app.search_changed();
+    assert_eq!(app.bars.search.current, Some(0));
+    app.find_next(false);
+    assert_eq!(app.bars.search.current, Some(1));
+    app.find_next(true);
+    assert_eq!(app.bars.search.current, Some(0));
 
-    let find = |app: &mut App| {
-        app.open_search(false);
-        app.bars.find.input.set_text("needle");
-        app.bars.search.query = "needle".into();
-        app.search_changed();
-        app.status.message = None;
-        app.find_next(false);
-        paint(app);
-    };
-    find(&mut app);
-    let max_x = app.text_max_scroll_x();
+    app.replace_current();
+    assert_eq!(app.bars.search.current, Some(1));
+    assert!(app.select_all_matches());
     let doc = app.editor.active().unwrap();
-    let (line, col) = doc.text().pos_to_line_col(doc.selection.from());
-    assert_eq!(col, 60_008);
-    assert!(doc.shows_whole_line(line) && !doc.shows_whole_line(line + 1));
-    // 匹配在文本区内：滚动位置在匹配的左侧不到一屏处。
-    let x = 60_008.0 * app.metrics.cell;
-    let scroll = doc.scroll_x;
-    assert!(
-        scroll < x && scroll > x - app.layout.text.w && scroll <= max_x,
-        "{scroll} {max_x}"
-    );
-    // 匹配处画有文字，点击该处落在匹配上。
-    let t = app.layout.text;
-    let at = t.x + TEXT_PAD + x - scroll + 0.4 * app.metrics.cell;
-    let row = (doc.row_of(line) as f64 - doc.scroll_line) as f32 + 0.5;
-    let pos = app.pos_at(at, t.y + row * app.fonts.line_height).unwrap();
-    assert_eq!(pos, app.editor.active().unwrap().selection.from());
-
-    // 开启自动换行后按整行断开：匹配所在的段滚动到屏幕上。
-    app.run_action(Action::ToggleWordWrap);
-    paint(&mut app);
-    find(&mut app);
-    let doc = app.editor.active().unwrap();
-    let row = doc.row_at(doc.selection.from()) as f64;
-    let visible = app.visible_lines() as f64;
-    assert!(doc.is_wrapping() && row > 100.0);
-    assert!(row >= doc.scroll_line && row < doc.scroll_line + visible);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(doc.text().substring(0, 100), "test!\n1231\nsafas");
+    let (points, _) = doc.selections();
+    assert_eq!(points, [5, 10, 16].map(winc_core::Selection::point));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// 回归：大文件的长行开启自动换行后，行首读取的截断处落在多字节字符中间（比上限少几个字节）
@@ -1158,7 +787,7 @@ fn lines_past_sixteen_million_rows_each_take_their_own_row() {
     paint(&mut app);
 
     let (gutter, text, lh) = (app.layout.gutter, app.layout.text, app.fonts.line_height);
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
     let width = image.width as usize;
     let px = |v: f32| (v * SCALE) as usize;
     // 行号栏中每一行都画有行号。
@@ -1192,7 +821,7 @@ fn long_lines_expand_by_clicking_or_by_the_setting() {
     // 文本区第 `row` 行右半边是否画有内容。
     let inked = |app: &App, row: usize| {
         let (t, lh) = (app.layout.text, app.fonts.line_height);
-        let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
+        let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
         let px = |v: f32| (v * SCALE) as usize;
         let (y0, y1) = (
             px(t.y + row as f32 * lh + 2.0),
@@ -1255,104 +884,6 @@ fn long_lines_expand_by_clicking_or_by_the_setting() {
         doc.rows_of(0),
         doc.rows_of(2)
     );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 展开的行长达数百万列时，行尾附近的字符仍绘制在按列算出的位置上（`f32` 在数千万像素处只能
-/// 精确到几个像素）。
-#[test]
-fn the_far_end_of_a_whole_line_is_drawn_in_place() {
-    let dir = sample_folder("long-line-far-end");
-    let path = dir.join("wide.txt");
-    let col = 2_999_950;
-    std::fs::write(&path, format!("{}#{}\n", " ".repeat(col), " ".repeat(49))).unwrap();
-    let mut app = app_with(&path, false);
-    app.config.whole_lines = Some(true);
-    paint(&mut app);
-    app.editor.active_mut().unwrap().scroll_x = (col - 20) as f32 * app.metrics.cell;
-    paint(&mut app);
-
-    let (t, lh, cell) = (app.layout.text, app.fonts.line_height, app.metrics.cell);
-    let scroll = f64::from(app.editor.active().unwrap().scroll_x);
-    let expected = f64::from(t.x + TEXT_PAD) + col as f64 * f64::from(cell) - scroll;
-    let image = app.frame.renderer.as_ref().unwrap().image().unwrap();
-    let px = |v: f32| (v * SCALE) as usize;
-    let (y0, y1) = (px(t.y + 2.0), px(t.y + lh - 2.0));
-    let width = image.width as usize;
-    let background = image.pixels[y0 * width + px(t.right() - 40.0)];
-    let inked = |x: usize| (y0..y1).any(|y| image.pixels[y * width + x] != background);
-    let left = (px(t.x)..px(t.right() - 40.0)).find(|&x| inked(x)).unwrap();
-    let left = left as f64 / f64::from(SCALE);
-    assert!(
-        left >= expected - 0.5 && left < expected + f64::from(cell),
-        "{left} {expected}"
-    );
-    // 点击该字符的左半边，落在它之前。
-    let pos = app.pos_at(expected as f32 + 0.3 * cell, t.y + 0.5 * lh);
-    assert_eq!(pos, Some(col));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 自动换行时，超过 `MAX_LINE_CHARS` 个字符而不足 `MAX_LINE_BYTES` 字节的行可以通过点击「显示整行」
-/// 或设置展开：截断说明消失，行尾可以绘制，点击位置与字符对应。
-#[test]
-fn wrapped_long_lines_expand_by_clicking_or_by_the_setting() {
-    use winc_core::text::{MAX_LINE_BYTES, MAX_LINE_CHARS};
-    let dir = sample_folder("long-lines-wrapped");
-    // 两种样本都在两个上限之间：3 万个 ASCII 字符、1.2 万个汉字。
-    let ascii = format!("{}{}", "a".repeat(10_000), "b".repeat(20_000));
-    let cjk = format!("{}{}", "甲".repeat(10_000), "乙".repeat(2_000));
-    for (name, long, last) in [("a.txt", &ascii, 'b'), ("c.txt", &cjk, '乙')] {
-        assert!(long.chars().count() > MAX_LINE_CHARS && long.len() + 3 < MAX_LINE_BYTES);
-        for by_setting in [false, true] {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("{long}\nshort\n")).unwrap();
-            let mut app = app_with(&path, false);
-            app.run_action(Action::ToggleWordWrap);
-            paint(&mut app);
-            let notices = |app: &App| app.hits.long_lines.iter().map(|h| h.1).collect::<Vec<_>>();
-            // 滚动到该行的最后几段。
-            let to_end = |app: &mut App| {
-                let doc = app.editor.active_mut().unwrap();
-                doc.scroll_line = (doc.rows_of(0) as f64 - 3.0).max(0.0);
-                paint(app);
-            };
-            to_end(&mut app);
-            assert_eq!(notices(&app), [0], "{name}");
-            let folded = app.editor.active().unwrap().rows_of(0);
-
-            if by_setting {
-                app.config.whole_lines = Some(true);
-                paint(&mut app);
-            } else {
-                let (rect, _) = app.hits.long_lines[0];
-                click(&mut app, (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
-                paint(&mut app);
-            }
-            let doc = app.editor.active().unwrap();
-            assert!(doc.shows_whole_line(0) && doc.rows_of(0) > folded, "{name}");
-            to_end(&mut app);
-            assert!(notices(&app).is_empty(), "{name} {by_setting}");
-
-            // 最后一段的首字符位于行尾部分：点击后光标落在该字符之前。
-            let doc = app.editor.active().unwrap();
-            let rows = doc.rows_of(0);
-            let breaks = doc.line_breaks(0);
-            let start = breaks.start_of(rows - 1);
-            assert!(start > MAX_LINE_CHARS, "{name}: {start}");
-            let (t, lh) = (app.layout.text, app.fonts.line_height);
-            let top = app.editor.active().unwrap().scroll_line;
-            let y = t.y + ((rows - 1) as f64 - top) as f32 * lh + 0.5 * lh;
-            let pos = app.pos_at(t.x + TEXT_PAD + 1.0, y).unwrap();
-            assert_eq!(pos, start, "{name}");
-            let doc = app.editor.active().unwrap();
-            assert_eq!(doc.text().char_at(pos), Some(last), "{name}");
-            // 选中最后一段到行尾：选区按整行的内容测量。
-            let end = doc.text().line_end(0);
-            app.editor.active_mut().unwrap().selection = winc_core::Selection::new(pos, end);
-            paint(&mut app);
-        }
-    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

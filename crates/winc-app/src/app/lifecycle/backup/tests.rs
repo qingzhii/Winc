@@ -53,6 +53,7 @@ fn stale_backups_are_removed_only_when_safe() {
 
 fn editor_group(pane: usize, tab: usize, active: bool) -> winc_config::TerminalGroup {
     winc_config::TerminalGroup {
+        other_dock: false,
         tabs: 1,
         share: 1.0,
         editor: Some(winc_config::TerminalEditor { pane, tab, active }),
@@ -185,6 +186,7 @@ fn terminal_only_split_panes_keep_the_tree_focus_and_each_active_marker() {
                 3
             ],
             focused: 2,
+            expanded: false,
         }),
         terminal: Some(terminal_session(
             vec![
@@ -229,6 +231,7 @@ fn an_inactive_marker_does_not_override_the_active_file_fallback() {
                 active: None,
             }],
             focused: 0,
+            expanded: false,
         }),
         terminal: Some(terminal_session(
             vec![editor_group(0, 0, false)],
@@ -267,12 +270,7 @@ fn terminal_editor_disabled_module_does_not_leave_restored_empty_tabs() {
         ..Session::default()
     };
     let (editor, restored) = restored_session(&session, &[]);
-    let mut app = App::new(
-        editor,
-        None,
-        crate::bench::Bench::from_env(),
-        winc_config::Config::default(),
-    );
+    let mut app = App::for_test(editor, winc_config::Config::default());
     app.adopt_restored(restored);
     assert!(app.editor.documents.is_empty());
     assert!(!app.terminal_in_editor());

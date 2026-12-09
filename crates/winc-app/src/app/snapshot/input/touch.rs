@@ -46,27 +46,6 @@ fn touch_taps_position_the_caret_at_high_dpi_and_double_taps_select() {
 }
 
 #[test]
-fn double_tap_tolerates_finger_offset_but_mouse_keeps_tight_tolerance() {
-    let mut app = document();
-    let x = app.layout.text.x + TEXT_PAD + app.metrics.cell * 2.0;
-    let y = app.layout.text.y + app.fonts.line_height / 2.0;
-    touch(&mut app, 1, TouchPhase::Started, x, y);
-    touch(&mut app, 1, TouchPhase::Ended, x, y);
-    // 第二次落指在两个方向上的偏移均超过鼠标的连击容差、小于 `TAP_SLOP`，且仍在同一个词内。
-    let second = x + app.metrics.cell.min(10.0);
-    touch(&mut app, 2, TouchPhase::Started, second, y + 6.0);
-    touch(&mut app, 2, TouchPhase::Ended, second, y + 6.0);
-    assert_eq!(
-        app.editor.active().unwrap().selection,
-        winc_core::Selection::new(0, 5)
-    );
-    // 鼠标点击仍按 4 逻辑像素的容差判断连击。
-    app.pointer.last_click = None;
-    assert_eq!(app.click_count(x, y), 1);
-    assert_eq!(app.click_count(x + 6.0, y), 1);
-}
-
-#[test]
 fn stale_touch_contact_stops_blocking_the_mouse() {
     let mut app = document();
     let text = app.layout.text;
@@ -89,31 +68,6 @@ fn stale_touch_contact_stops_blocking_the_mouse() {
 }
 
 #[test]
-fn double_clicks_beside_top_bar_controls_do_not_zoom_the_window() {
-    let mut app = document();
-    app.window.controls = true;
-    app.relayout();
-    app.new_file();
-    paint(&mut app);
-    // 标签页、窗口按钮所在的列（正上方、正下方的空白同属这一列）以及相邻按钮之间的间隙。
-    let tab = app.hits.tabs[0].tab;
-    assert!(!app.title_bar_double_click_zooms(tab.x + tab.w / 2.0));
-    let [(minimize, _), (maximize, _), _] = app.window_control_rects();
-    assert!(!app.title_bar_double_click_zooms(maximize.x + 1.0));
-    assert!(!app.title_bar_double_click_zooms((minimize.right() + maximize.x) / 2.0));
-    // 标签页与窗口按钮之间的空白列仍然切换最大化。
-    let blank = (app.tabs.new_tab.right() + app.layout.controls.x) / 2.0;
-    assert!(app.over_title_bar(blank, TOP_BAR_END / 2.0));
-    assert!(app.title_bar_double_click_zooms(blank));
-    // 界面缩放后规则不变：窗口过程使用乘过缩放倍数的区域，结论与布局坐标下一致。
-    app.set_zoom(150);
-    paint(&mut app);
-    let blank = (app.tabs.new_tab.right() + app.layout.controls.x) / 2.0;
-    assert!(app.title_bar_double_click_zooms(blank));
-    assert!(!app.title_bar_double_click_zooms(app.layout.controls.x + 1.0));
-}
-
-#[test]
 fn the_system_title_bar_leaves_no_window_button_regions_in_the_top_bar() {
     let mut app = document();
     app.window.controls = false;
@@ -129,7 +83,7 @@ fn the_system_title_bar_leaves_no_window_button_regions_in_the_top_bar() {
     }
 }
 
-/// 检查顶栏中的每一点恰好属于以下之一：空白处（落指移动窗口），或 `caption_controls` 中的控件。
+/// 检查顶栏中每一点：系统按标题栏处理（可拖动窗口）的位置与列入客户区的控件恰好互补。
 fn verify_caption_controls(app: &App) {
     use crate::app::input::touch::WindowTouch;
     let controls = app.caption_controls();
@@ -150,7 +104,40 @@ fn verify_caption_controls(app: &App) {
     }
 }
 
-/// 返回左右拆分的窗口：左侧窗格在后台，当前标签为可预览的 `notes.md`；右侧窗格在前台。
+/// 顶栏中的控件都列入客户区，其余空白交给系统拖动窗口：侧栏、多个标签、终端和日志标签栏右端的
+/// 「移至面板」各种布局下都成立。
+#[test]
+fn caption_controls_cover_top_bar_targets() {
+    let mut app = document();
+    app.window.controls = true;
+    app.relayout();
+    paint(&mut app);
+    verify_caption_controls(&app);
+    app.panels.sidebar.visible = true;
+    app.relayout();
+    paint(&mut app);
+    verify_caption_controls(&app);
+    app.new_file();
+    app.new_file();
+    paint(&mut app);
+    verify_caption_controls(&app);
+    app.open_log_document("Git Log");
+    paint(&mut app);
+    assert!(app.layout.terminal_return.w > 0.0);
+    verify_caption_controls(&app);
+    app.config.terminal_enabled = Some(true);
+    app.terminal.primary.open = true;
+    app.terminal
+        .tabs
+        .push(crate::app::terminal::TermTab::new(1, app.terminal_size()));
+    app.config.terminal_right = Some(true);
+    app.relayout();
+    paint(&mut app);
+    verify_caption_controls(&app);
+}
+
+/// 返回左右拆分的窗口：左侧窗格在后台，当前标签为可预览的 `notes.md`，右侧窗格在前台。
+#[cfg(windows)]
 fn split_with_background_preview(name: &str) -> (App, PathBuf) {
     let dir = sample_folder(name);
     std::fs::write(dir.join("notes.md"), "# Notes\n").unwrap();
@@ -162,76 +149,6 @@ fn split_with_background_preview(name: &str) -> (App, PathBuf) {
     paint(&mut app);
     paint(&mut app);
     (app, dir)
-}
-
-#[test]
-fn background_panes_keep_their_top_bar_controls_out_of_the_caption() {
-    let (mut app, dir) = split_with_background_preview("caption-split");
-    let left = app.panes.rects[0];
-    assert_ne!(left.id, app.editor.panes.focused);
-    let controls: Vec<_> = app.background_tab_controls().collect();
-    // 后台窗格的标签、新建按钮和预览切换均位于顶栏。
-    assert!(controls.len() >= 3, "{controls:?}");
-    for r in &controls {
-        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        assert!(!app.over_title_bar(x, y), "({x}, {y})");
-        assert!(app.touch_window_at(x, y).is_none(), "({x}, {y})");
-        assert!(!app.title_bar_double_click_zooms(x), "({x}, {y})");
-    }
-    verify_caption_controls(&app);
-
-    // 向下拆分后前台为下方窗格；上方窗格在后台，其标签栏位于顶栏。
-    app.run_action(crate::keymap::Action::Unsplit);
-    app.run_action(crate::keymap::Action::SplitDown);
-    paint(&mut app);
-    paint(&mut app);
-    assert!(app.background_tab_controls().any(|r| r.y < TOP_BAR_END));
-    verify_caption_controls(&app);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn caption_controls_cover_top_bar_targets() {
-    let verify = verify_caption_controls;
-    let mut app = document();
-    app.window.controls = true;
-    app.relayout();
-    paint(&mut app);
-    verify(&app);
-    app.panels.sidebar.visible = true;
-    app.relayout();
-    paint(&mut app);
-    verify(&app);
-    app.new_file();
-    app.new_file();
-    paint(&mut app);
-    verify(&app);
-    app.config.terminal_enabled = Some(true);
-    app.terminal.open = true;
-    app.terminal
-        .tabs
-        .push(crate::app::terminal::TermTab::new(1, app.terminal_size()));
-    app.config.terminal_right = Some(true);
-    app.relayout();
-    paint(&mut app);
-    verify(&app);
-}
-
-#[test]
-fn touch_scrolls_by_logical_pixels_without_moving_the_selection() {
-    let mut app = document();
-    let text = app.layout.text;
-    let x = text.x + text.w / 2.0;
-    let y = text.y + text.h / 2.0;
-    let selection = app.editor.active().unwrap().selection;
-    touch(&mut app, 1, TouchPhase::Started, x, y);
-    touch(&mut app, 1, TouchPhase::Moved, x, y - 100.0);
-    touch(&mut app, 1, TouchPhase::Ended, x, y - 100.0);
-    let doc = app.editor.active().unwrap();
-    assert!((doc.scroll_line * f64::from(app.fonts.line_height) - 100.0).abs() < 0.01);
-    assert_eq!(doc.selection, selection);
-    assert_eq!(app.pointer.drag, Drag::None);
-    assert!(app.scroll.wheel.glide.is_none());
 }
 
 #[test]
@@ -291,71 +208,6 @@ fn cancelled_or_interrupted_touch_never_places_the_caret() {
         assert_eq!(app.pointer.drag, Drag::None);
         assert!(!app.touch.active());
     }
-}
-
-#[test]
-fn touch_drags_the_settings_card_by_its_top_strip() {
-    let mut app = document();
-    app.open_settings();
-    app.settings.motion = None;
-    paint(&mut app);
-    let before = app.settings_layout();
-    // 搜索框左侧的空白：落指即抓住卡片，滑动时卡片跟着走。
-    let (x, y) = (before.card.x + 4.0, before.header.y + before.header.h / 2.0);
-    touch(&mut app, 1, TouchPhase::Started, x, y);
-    assert!(app.settings_dragging());
-    touch(&mut app, 1, TouchPhase::Moved, x + 30.0, y + 10.0);
-    touch(&mut app, 1, TouchPhase::Ended, x + 30.0, y + 10.0);
-    let card = app.settings_layout().card;
-    assert_eq!(
-        (card.x, card.y),
-        (before.card.x + 30.0, before.card.y + 10.0)
-    );
-    assert!(!app.settings_dragging());
-    // 搜索框上落指不拖动卡片。
-    let search = before.search;
-    assert!(!app.touch_drag_at(search.x + 20.0 + 30.0, search.y + search.h / 2.0 + 20.0));
-}
-
-#[test]
-fn touch_drags_the_scrollbar_and_cancellation_releases_it() {
-    let mut app = document();
-    let editor = app.layout.editor;
-    let x = editor.right() - 4.0;
-    let y = editor.y + editor.h / 2.0;
-    touch(&mut app, 1, TouchPhase::Started, x, y);
-    assert!(matches!(app.pointer.drag, Drag::Scrollbar { .. }));
-    let before = app.editor.active().unwrap().scroll_line;
-    touch(&mut app, 1, TouchPhase::Moved, x, y + 50.0);
-    assert!(app.editor.active().unwrap().scroll_line > before);
-    touch(&mut app, 1, TouchPhase::Cancelled, x, y + 50.0);
-    assert_eq!(app.pointer.drag, Drag::None);
-    let after = app.editor.active().unwrap().scroll_line;
-    app.on_mouse_move(x, y + 100.0);
-    assert_eq!(app.editor.active().unwrap().scroll_line, after);
-    touch(&mut app, 2, TouchPhase::Started, x, y);
-    assert!(matches!(app.pointer.drag, Drag::Scrollbar { .. }));
-    app.cancel_touch();
-    assert_eq!(app.pointer.drag, Drag::None);
-    assert_eq!(app.pointer.hover, Hover::None);
-}
-
-#[test]
-fn touch_scrolls_settings_without_scrolling_the_document_below() {
-    let mut app = document();
-    app.open_settings();
-    app.settings.motion = None;
-    app.settings_show_page(SettingsPage::Keys);
-    paint(&mut app);
-    let body = app.settings_layout().body;
-    let x = body.x + body.w / 2.0;
-    let y = body.y + body.h / 2.0;
-    touch(&mut app, 1, TouchPhase::Started, x, y);
-    touch(&mut app, 1, TouchPhase::Moved, x, y - 60.0);
-    touch(&mut app, 1, TouchPhase::Ended, x, y - 60.0);
-    assert_eq!(app.settings.scroll, 60.0);
-    assert_eq!(app.editor.active().unwrap().scroll_line, 0.0);
-    assert_eq!(app.pointer.drag, Drag::None);
 }
 
 #[test]
@@ -437,31 +289,6 @@ fn touch_title_bar_starts_on_contact_without_scrolling_or_long_press() {
     assert!(app.pointer.title_click.is_none());
 }
 
-#[test]
-fn touch_window_edges_are_distinct_from_buttons_and_overlays() {
-    use crate::app::input::touch::WindowTouch;
-    use winit::window::ResizeDirection;
-    let mut app = document();
-    app.window.controls = true;
-    app.relayout();
-    paint(&mut app);
-    assert_eq!(
-        app.touch_window_at(1.0, 1.0),
-        Some(WindowTouch::Resize(ResizeDirection::NorthWest))
-    );
-    touch(&mut app, 1, TouchPhase::Started, 1.0, 1.0);
-    assert!(app.touch.active());
-    touch(&mut app, 1, TouchPhase::Cancelled, 1.0, 1.0);
-    let (close, _) = app.window_control_rects()[2];
-    assert_eq!(
-        app.touch_window_at(close.x + close.w / 2.0, close.y + close.h / 2.0),
-        None
-    );
-    app.open_settings();
-    assert_eq!(app.touch_window_at(app.layout.window.w / 2.0, 20.0), None);
-    assert_eq!(app.touch_window_at(1.0, 1.0), None);
-}
-
 #[cfg(windows)]
 #[test]
 fn native_touch_caption_matches_application_targets() {
@@ -514,7 +341,7 @@ fn native_touch_caption_matches_application_targets() {
     paint(&mut app);
     verify(&app);
     app.config.terminal_enabled = Some(true);
-    app.terminal.open = true;
+    app.terminal.primary.open = true;
     app.terminal
         .tabs
         .push(crate::app::terminal::TermTab::new(1, app.terminal_size()));

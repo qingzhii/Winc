@@ -111,6 +111,51 @@ fn hard_linked_files_are_written_in_place_or_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 执行 `save_file` 保存 `file`，返回保存后是否仍是原来那一个文件。
+///
+/// Unix 上比较 inode。Windows 上先建一个硬链接：原地写入后该链接看到新内容，改名替换只替换
+/// `file` 这一个名字，链接仍是旧内容。
+fn keeps_identity(file: &Path, save_file: impl FnOnce()) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let before = std::fs::metadata(file).unwrap().ino();
+        save_file();
+        std::fs::metadata(file).unwrap().ino() == before
+    }
+    #[cfg(not(unix))]
+    {
+        let link = file.with_extension("link");
+        std::fs::hard_link(file, &link).unwrap();
+        save_file();
+        let kept = std::fs::read(file).unwrap() == std::fs::read(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        kept
+    }
+}
+
+/// 桌面显示的目录中的已有文件原地写入，仍是原来那一个文件，图标保持原位；其他目录中的文件
+/// 改名替换，换成了新文件。
+#[test]
+fn existing_files_on_the_desktop_are_written_in_place() {
+    let desktop = scratch("desktop");
+    let other = scratch("not-desktop");
+    crate::local::TEST_DESKTOP.set(Some(desktop.clone()));
+    for (dir, in_place) in [(&desktop, true), (&other, false)] {
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "old").unwrap();
+        let kept = keeps_identity(&file, || {
+            save(&file, &in_memory(), |out| out.write_all(b"new")).unwrap();
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(kept, in_place, "{}", dir.display());
+        assert_eq!(names(dir), ["note.txt"]);
+    }
+    crate::local::TEST_DESKTOP.set(None);
+    std::fs::remove_dir_all(&desktop).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+}
+
 #[test]
 fn the_in_place_preference_and_the_callback_apply_to_existing_files_only() {
     let dir = scratch("options");

@@ -1,26 +1,35 @@
 //! 文件内查找与替换：纯文本或正则，可选区分大小写、全字匹配。
 //!
-//! 搜索按时间片分段进行，每次 `update` 最多耗时 `SLICE`，长文件不会阻塞界面；结果按位置排序，
-//! 匹配数达到 [`MAX_MATCHES`] 后停止搜索并标记结果不完整。
+//! 单行与跨行搜索均按时间片推进。保存按位置排序的匹配窗口，同时累计总数并记录检查点，供跳转时
+//! 按时间片重新填充窗口。
 
-pub(crate) use winc_search::{Matcher, Options, Pattern, count_chars, joined, unescape};
+use winc_search::Replacement;
+pub(crate) use winc_search::{Matcher, Options, Pattern, count_chars, joined};
 
+use std::cell::Cell;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winc_core::{Change, EditKind, Lines, Selection, Transaction};
 use winc_i18n::t;
+use winc_search::{JoinedCursor, MatchCursor};
 
 use crate::document::{Document, DocumentId};
 
-/// 最多记录的匹配数（处）。
-///
-/// 达到该数量时计数显示为「10000+」，跳转只在这些匹配之间循环。
+/// 匹配窗口最多保存的范围数（处），也用于限制多选和全部替换。
 pub const MAX_MATCHES: usize = 10_000;
-/// 单次 `update` 的搜索时间上限（毫秒）。
+/// 相邻检查点之间的匹配数，使窗口能覆盖两个检查点之间的匹配。
+const CHECKPOINT_INTERVAL: usize = MAX_MATCHES / 2;
+/// 续查时单次查找的时间上限（毫秒）。
 ///
 /// 取自调参：限制一次调用阻塞界面的时间。
-const SLICE: Duration = Duration::from_millis(8);
+pub const SLICE: Duration = Duration::from_millis(8);
+/// 查询、选项或内容变化后第一次查找的时间上限（毫秒）。
+///
+/// 这一次夹在按键与出帧之间：加上绘制不超过 120 Hz 下半个刷新间隔（约 4 ms），没查完的部分
+/// 在之后的帧里按 [`SLICE`] 继续。
+pub const FIRST_SLICE: Duration = Duration::from_millis(3);
 /// 检查一次时钟之间处理的行数（行）。
 ///
 /// 避免每行都读取时钟。
@@ -30,7 +39,7 @@ const CLOCK_INTERVAL: usize = 256;
 /// 只按行数计时，大文件中每行几 MB 时 256 行就是数百 MB，一次调用会阻塞界面数秒。取自调参。
 const CLOCK_BYTES: usize = 256 << 10;
 
-/// 不依赖文档的查找：在给定的文字里按和 [`Search`] 相同的条件找，语义完全相同。
+/// 不依赖文档的查找：使用与 [`Search`] 相同的查找条件，忽略空匹配。
 #[derive(Debug)]
 pub struct TextSearch(Matcher);
 
@@ -72,7 +81,9 @@ pub struct Search {
     pub query: String,
     /// 替换成的文字。
     ///
-    /// 正则模式下 `$1`、`${name}` 引用分组，`\n` 换成文档的换行符，`\t` 换成制表符。
+    /// 正则模式下，`$1`、`${name}` 和 `\1` 至 `\9` 引用分组，`\0` 引用整个匹配。
+    /// 反斜杠引用只读取一位数字，分组不存在时保留原文。`\\` 表示单个反斜杠。
+    /// `\n` 换成文档的换行符，`\t` 换成制表符。纯文本模式按字面替换。
     pub replacement: String,
     /// 是否区分大小写。
     pub case_sensitive: bool,
@@ -80,11 +91,21 @@ pub struct Search {
     pub whole_word: bool,
     /// 是否按正则匹配。
     pub regex: bool,
-    /// 当前匹配在 `matches` 中的下标（从 0 起）。
+    /// 当前匹配在全部匹配中的下标（从 0 起）。
     pub current: Option<usize>,
+    /// 当前选中的范围，移动窗口后仍可从该范围继续导航。
+    current_range: (usize, usize),
+    /// 窗口第一处匹配在全部匹配中的下标（从 0 起）。
+    base: usize,
     /// 匹配的位置范围（`char` 偏移，左闭右开），按位置排序、互不重叠。
     matches: Vec<(usize, usize)>,
-    /// 有匹配的行号，升序、不重复。
+    /// 上次取出之后经 [`Self::matches_in`] 查询过的位置范围的并集，即绘制过的范围。
+    queried: Cell<Option<(usize, usize)>>,
+    /// 已找到的匹配总数。
+    total: usize,
+    /// 正向回绕等待窗口起点时，用第一处匹配完成原请求。
+    wrap_forward: Option<usize>,
+    /// 前 `MAX_MATCHES` 处匹配所在的行号，升序且不重复。
     lines: Vec<usize>,
     /// 结果所属的文档及其版本；与本次相同时不重新搜索。
     key: Option<Key>,
@@ -94,10 +115,26 @@ pub struct Search {
     ///
     /// 查询为空或无法编译时为 `None`。
     matcher: Option<Matcher>,
+    /// 与查找条共用状态的 Vim 高亮忽略空匹配。
+    skip_empty_matches: bool,
     /// 查询无法编译或不被支持时的错误说明。
     error: Option<String>,
     /// 搜索未完成时的断点，下次 `update` 从这里继续；已完成时为 `None`。
     resume: Option<Resume>,
+    /// 查询、选项或内容变化后还没有查过，下一次只用 [`FIRST_SLICE`]。
+    fresh: bool,
+    /// 上一帧之后已经查过一次。
+    scanned: bool,
+    /// 本帧只处理变化，不续查（见 [`Self::begin_frame`]）。
+    holding: bool,
+    /// 断点用于重新填充窗口，此时不修改总数和匹配行。
+    refilling: bool,
+    /// 每隔 `CHECKPOINT_INTERVAL` 处匹配的断点，下标由间距确定。
+    checkpoints: Vec<Checkpoint>,
+    /// 跨行搜索超过窗口上限时保留的连接文本：重新填充窗口时从检查点继续，不再重新连接。
+    joined_text: Option<Arc<JoinedText>>,
+    /// 跨行填充窗口时的字符偏移换算断点。
+    joined_cursor: JoinedCursor,
     /// 已搜索的行里，最早一处因正则回溯过多而放弃查找的行号；没有时为 `None`。
     gave_up: Option<usize>,
 }
@@ -113,11 +150,35 @@ struct Key {
     snapshot_side: Option<usize>,
 }
 
-/// 搜索断点：下次从第 `line` 行（从 0 起）继续，`pos` 是该行行首的位置（字符偏移）。
-#[derive(Debug, Clone, Copy)]
+/// 搜索断点：从第 `line` 行的 `byte` 处继续查找。
+#[derive(Debug, Clone, Copy, Default)]
 struct Resume {
+    /// 继续查找的行号（从 0 起）；跨行查找时为 `byte` 所在的行。
     line: usize,
+    /// 已搜索范围的下界（字符偏移），与 `byte` 指向同一位置。
     pos: usize,
+    /// 行内（跨行查找时为连接文本中）继续查找的匹配器状态。
+    cursor: MatchCursor,
+    /// `pos` 对应的字节偏移：单行查找时相对行首，跨行查找时相对连接文本的开头。
+    byte: usize,
+}
+
+/// 可以恢复精确匹配状态的检查点，位于某一处匹配之前。
+#[derive(Debug, Clone, Copy)]
+struct Checkpoint {
+    /// 从该处匹配起重新查找的断点。
+    resume: Resume,
+    /// 跨行查找时匹配所在行的行首在连接文本中的字节偏移；单行查找时为 0。
+    line_byte: usize,
+}
+
+/// 跨行查找所用的连接文本（见 [`joined`]）。
+#[derive(Debug)]
+struct JoinedText {
+    /// 各行以 `\n` 连接的整篇文字。
+    text: String,
+    /// 各行行首在文档中的位置（字符偏移）。
+    starts: Vec<usize>,
 }
 
 impl Search {
@@ -134,9 +195,21 @@ impl Search {
             .snapshot_side
     }
 
-    /// 返回全部匹配的位置范围（`char` 偏移），按起点排序、互不重叠。
+    /// 返回已保存的匹配范围（`char` 偏移），按起点排序、互不重叠。
     pub fn matches(&self) -> &[(usize, usize)] {
         &self.matches
+    }
+
+    /// 准备多选所需的首个窗口，返回当前是否已经可以读取其范围。
+    pub fn prepare_first_window(&mut self) -> bool {
+        if self.refilling && self.base == 0 {
+            return false;
+        }
+        if self.base != 0 {
+            self.refill(0);
+            return false;
+        }
+        self.is_counted() || self.matches.len() == MAX_MATCHES
     }
 
     /// 返回有匹配的行号（从 0 起），升序且不重复。
@@ -145,20 +218,35 @@ impl Search {
     }
 
     /// 返回与位置范围 `from` 到 `to`（字符偏移，左闭右开）有交集的匹配。
+    ///
+    /// 位于范围两端的空匹配也计入。
     pub fn matches_in(&self, from: usize, to: usize) -> &[(usize, usize)] {
-        let start = self.matches.partition_point(|&(_, end)| end <= from);
-        let end = start + self.matches[start..].partition_point(|&(begin, _)| begin < to);
+        let queried = self.queried.get();
+        self.queried.set(Some(
+            queried.map_or((from, to), |(a, b)| (a.min(from), b.max(to))),
+        ));
+        let start = self
+            .matches
+            .partition_point(|&(begin, end)| end < from || (end == from && begin != end));
+        let end = start
+            + self.matches[start..]
+                .partition_point(|&(begin, end)| begin < to || (begin == to && begin == end));
         &self.matches[start..end]
     }
 
     /// 返回当前匹配的位置范围；没有当前匹配时返回 `None`。
     pub fn current_match(&self) -> Option<(usize, usize)> {
-        self.current.and_then(|i| self.matches.get(i).copied())
+        self.current.map(|_| self.current_range)
     }
 
-    /// 是否因为达到 [`MAX_MATCHES`] 而截断，此时结果不完整。
-    pub fn is_truncated(&self) -> bool {
-        self.matches.len() >= MAX_MATCHES
+    /// 返回目前找到的匹配总数。
+    pub fn total_matches(&self) -> usize {
+        self.total
+    }
+
+    /// 匹配总数是否超过保存上限。
+    pub fn exceeds_match_limit(&self) -> bool {
+        self.total > MAX_MATCHES
     }
 
     /// 是否有行因正则回溯过多而放弃查找，此时结果可能不全：计数是下限，不能全部替换。
@@ -166,21 +254,25 @@ impl Search {
         self.gave_up.is_some()
     }
 
-    /// 是否已搜索到文档末尾，即没有因时间片用尽而暂停。
+    /// 是否已完成计数，窗口填充不改变计数状态。
+    pub fn is_counted(&self) -> bool {
+        self.resume.is_none() || self.refilling
+    }
+
+    /// 是否没有待推进的计数或窗口填充。
     pub fn is_complete(&self) -> bool {
         self.resume.is_none()
     }
 
     /// 返回已搜索范围的行数上界：行号（从 0 起）小于该值的行都已搜索过。
     ///
-    /// 搜索完成时为 `usize::MAX`；因达到 [`MAX_MATCHES`] 而停止时，为最后一个匹配所在行的下一行，
-    /// 之后的行不算已搜索。
+    /// 前 `MAX_MATCHES` 处匹配已经找到时，以上限处匹配的末行为界。
+    /// 否则以搜索断点为界，搜索完成时为 `usize::MAX`。
     pub fn searched_lines(&self) -> usize {
-        match self.resume {
-            Some(resume) => resume.line,
-            None if self.is_truncated() => self.lines.last().map_or(0, |&l| l + 1),
-            None => usize::MAX,
+        if self.total >= MAX_MATCHES {
+            return self.lines.last().map_or(0, |&line| line + 1);
         }
+        self.resume.map_or(usize::MAX, |resume| resume.line)
     }
 
     /// 是否由 `doc` 的当前内容搜索得到：文档标识与 `revision` 都相同，且不是差异快照的结果。
@@ -205,6 +297,14 @@ impl Search {
         }
     }
 
+    /// 设置是否保留空匹配。默认保留，供查找条使用。
+    pub fn set_include_empty_matches(&mut self, include: bool) {
+        if self.skip_empty_matches == include {
+            self.skip_empty_matches = !include;
+            self.compiled = None;
+        }
+    }
+
     /// 查询或选项变化时重新编译匹配器、作废已有结果，下次 [`Self::update`] 从头搜索。
     ///
     /// 条件未变化时直接返回。替换只需要匹配器、不需要搜索结果，因此只调用这一步。
@@ -222,11 +322,15 @@ impl Search {
         self.error = None;
         if !self.query.is_empty() {
             match Matcher::new(&self.query, options) {
+                Ok(matcher) if !self.skip_empty_matches => {
+                    self.matcher = Some(matcher.with_empty_matches());
+                }
                 Ok(matcher) => self.matcher = Some(matcher),
                 Err(error) => self.error = Some(error),
             }
         }
         self.compiled = Some((self.query.clone(), options));
+        self.fresh = true;
         self.restart();
     }
 
@@ -240,7 +344,16 @@ impl Search {
     ///
     /// `kept` 为 0 时同 [`Self::restart`]。
     fn restart_from(&mut self, kept: usize, doc: &Document) {
-        let line = kept.min(self.searched_lines());
+        if self.base != 0 || self.refilling {
+            self.restart();
+            return;
+        }
+        let limit = if self.total >= MAX_MATCHES {
+            self.lines.last().copied().unwrap_or(0)
+        } else {
+            self.searched_lines()
+        };
+        let line = kept.min(limit);
         let text = doc.text();
         if line == 0 || line >= text.line_count() {
             self.restart();
@@ -248,25 +361,69 @@ impl Search {
         }
         let pos = text.line_start(line);
         let matches = self.matches.partition_point(|&(start, _)| start < pos);
+        if self.total >= MAX_MATCHES && kept > limit {
+            let check = self.checkpoints.partition_point(|c| c.resume.line < kept);
+            if let Some(i) = check
+                .checked_sub(1)
+                .filter(|i| i * CHECKPOINT_INTERVAL >= MAX_MATCHES)
+            {
+                let resume = self.checkpoints[i].resume;
+                self.checkpoints.truncate(i);
+                self.total = i * CHECKPOINT_INTERVAL;
+                self.gave_up = self.gave_up.filter(|&line| line < resume.line);
+                self.current = None;
+                self.wrap_forward = None;
+                self.resume = Some(resume);
+                return;
+            }
+        }
         self.matches.truncate(matches);
         let lines = self.lines.partition_point(|&l| l < line);
         self.lines.truncate(lines);
+        self.checkpoints
+            .truncate(matches.div_ceil(CHECKPOINT_INTERVAL));
         self.gave_up = self.gave_up.filter(|&l| l < line);
         self.current = None;
-        // 留下的匹配已达到上限：与搜到上限时相同，不再继续搜索。
-        self.resume = (matches < MAX_MATCHES).then_some(Resume { line, pos });
+        self.wrap_forward = None;
+        self.total = matches;
+        self.resume = Some(Resume {
+            line,
+            pos,
+            ..Resume::default()
+        });
     }
 
     /// 清空结果，下次 [`Self::update`] 从第 0 行开始搜索。
     fn restart(&mut self) {
         self.matches.clear();
+        self.total = 0;
+        self.base = 0;
+        self.wrap_forward = None;
+        self.refilling = false;
+        self.checkpoints.clear();
+        self.joined_text = None;
+        self.joined_cursor = JoinedCursor::default();
         self.lines.clear();
         self.gave_up = None;
         self.current = None;
-        self.resume = self.matcher.is_some().then_some(Resume { line: 0, pos: 0 });
+        self.resume = self.matcher.is_some().then(Resume::default);
     }
 
-    /// 按当前条件更新匹配结果，单次调用最多耗时 `SLICE`。
+    /// 开始绘制一帧前的查找，须与 [`Self::end_frame`] 成对调用。
+    ///
+    /// 上一帧之后已经查过（按键时的查找）时，本帧的 `update` 只处理内容和条件的变化，不续查：
+    /// 一次按键到出帧只占一个时间片。
+    pub fn begin_frame(&mut self) {
+        self.holding = std::mem::take(&mut self.scanned);
+    }
+
+    /// 结束绘制一帧前的查找。
+    pub fn end_frame(&mut self) {
+        self.holding = false;
+        self.scanned = false;
+    }
+
+    /// 按当前条件更新匹配结果；变化后的第一次最多耗时 [`FIRST_SLICE`]，续查最多 [`SLICE`]。
     ///
     /// 查询或选项变化时从头搜索；文档改动只丢弃改动所在行起的结果，从那一行继续搜索（见
     /// [`Document::unchanged_lines_since`]）；上次未搜完时从断点继续一个时间片。跨行查找（正则
@@ -289,12 +446,13 @@ impl Search {
                 _ => 0,
             };
             self.key = Some(key);
+            self.fresh = true;
             self.restart_from(kept, doc);
         }
         self.scan(doc.text(), !doc.text().is_large());
     }
 
-    /// 在差异标签 `doc` 第 `side` 侧的快照文本 `text` 中推进查找，单次调用最多耗时 `SLICE`。
+    /// 在差异标签 `doc` 第 `side` 侧的快照文本 `text` 中推进查找，耗时上限同 [`Self::update`]。
     ///
     /// 快照不可修改，结果按（标签，版本，侧）区分，任一项变化时从头搜索。
     pub fn update_snapshot(&mut self, doc: &Document, side: usize, text: &ropey::Rope) {
@@ -306,75 +464,256 @@ impl Search {
         };
         if self.key != Some(key) {
             self.key = Some(key);
+            self.fresh = true;
             self.restart();
         }
         self.scan(text, true);
     }
 
-    /// 从上次的断点起在 `text` 中继续搜索一个时间片；`multiline` 表示能否取得整篇文本，
-    /// 不能时不支持跨行查找。
+    /// 从上次的断点起继续搜索，跨行计数需要一次取得整篇文本。
     fn scan(&mut self, text: &impl Lines, multiline: bool) {
+        if self.holding && !self.fresh {
+            return;
+        }
+        let slice = if std::mem::take(&mut self.fresh) {
+            FIRST_SLICE
+        } else {
+            SLICE
+        };
         let (Some(from), Some(matcher)) = (self.resume.take(), &self.matcher) else {
             return;
         };
-        let (matches, lines, gave_up) = (&mut self.matches, &mut self.lines, &mut self.gave_up);
-
-        // 跨行查找需要整篇文本，一次搜完。大文件按需从磁盘读取，无法取得整篇文本，因此不支持。
+        self.scanned = true;
         if matcher.is_multiline() {
-            if !multiline {
+            if multiline {
+                self.scan_joined(text, from, slice);
+            } else {
                 self.error = Some(t!("editor-find-large-multiline").to_owned());
-                return;
             }
-            let (joined, starts) = joined(text);
-            matcher.scan_joined(&joined, &starts, |m| {
-                matches.push(m.range);
-                for line in m.line..=m.last {
-                    if lines.last().is_none_or(|&l| l < line) {
-                        lines.push(line);
-                    }
-                }
-                if matches.len() >= MAX_MATCHES {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            });
-            if matcher.take_gave_up() {
-                *gave_up = Some(0);
-            }
-            return;
+        } else {
+            self.scan_lines(text, from, slice);
         }
+        if self.resume.is_none() {
+            self.refilling = false;
+        }
+    }
 
+    /// 单行计数与填充共用匹配断点，长行也可以在匹配之间暂停。
+    fn scan_lines(&mut self, text: &impl Lines, from: Resume, slice: Duration) {
+        let matcher = self.matcher.as_ref().unwrap();
         let started = Instant::now();
-        let (mut count, mut bytes, mut full, mut paused_at) = (0, 0, false, 0);
-
-        let stopped = text.visit_lines(from.line, usize::MAX, |index, start, line| {
+        let (mut count, mut bytes) = (0, 0);
+        let mut paused = None;
+        let refilling = self.refilling;
+        text.visit_lines(from.line, usize::MAX, |index, start, line| {
             count += 1;
-
             if count % CLOCK_INTERVAL == 0 || bytes >= CLOCK_BYTES {
                 bytes = 0;
-                if started.elapsed() >= SLICE {
-                    paused_at = start;
+                if started.elapsed() >= slice {
+                    paused = Some(Resume {
+                        line: index,
+                        pos: start,
+                        ..Resume::default()
+                    });
                     return ControlFlow::Break(());
                 }
             }
-            bytes += line.len();
-
-            let flow = matcher.scan(index, start, line, matches, lines, MAX_MATCHES);
-            if matcher.take_gave_up() {
-                gave_up.get_or_insert(index);
+            let mut cursor = if index == from.line {
+                from.cursor
+            } else {
+                MatchCursor::default()
+            };
+            let (mut byte, mut pos) = if index == from.line {
+                (from.byte, from.pos)
+            } else {
+                (0, start)
+            };
+            let mut line_budget = SliceBudget::new(started, slice, byte);
+            let mut paused_in_line = false;
+            let flow = matcher.find_all_from(line, &mut cursor, |s, e, before| {
+                let save = refilling || self.total < MAX_MATCHES;
+                let checkpoint = !refilling && self.total.is_multiple_of(CHECKPOINT_INTERVAL);
+                if save || checkpoint {
+                    let begin = pos + count_chars(&line.as_bytes()[byte..s]);
+                    if checkpoint {
+                        self.checkpoints.push(Checkpoint {
+                            resume: Resume {
+                                line: index,
+                                pos: begin,
+                                cursor: before,
+                                byte: s,
+                            },
+                            line_byte: 0,
+                        });
+                    }
+                    if save {
+                        (byte, pos) = (e, begin + count_chars(&line.as_bytes()[s..e]));
+                        self.matches.push((begin, pos));
+                        if !refilling && self.lines.last() != Some(&index) {
+                            self.lines.push(index);
+                        }
+                    } else {
+                        (byte, pos) = (s, begin);
+                    }
+                }
+                if refilling {
+                    if self.matches.len() == MAX_MATCHES
+                        || self.base + self.matches.len() == self.total
+                    {
+                        return ControlFlow::Break(());
+                    }
+                } else {
+                    self.total += 1;
+                }
+                if line_budget.expired(e) {
+                    paused_in_line = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            if paused_in_line {
+                paused = Some(Resume {
+                    line: index,
+                    pos,
+                    cursor,
+                    byte,
+                });
             }
-            full = flow.is_break();
+            if matcher.take_gave_up() && !refilling {
+                self.gave_up.get_or_insert(index);
+            }
+            bytes += line.len();
             flow
         });
+        self.resume = paused;
+    }
 
-        self.resume = match stopped {
-            Some(line) if !full => Some(Resume {
+    /// 在连接文本中按时间片计数，重新填充窗口时从检查点继续。暂停期间保留连接文本，下一片
+    /// 从断点继续，不重新连接。
+    fn scan_joined(&mut self, text: &impl Lines, from: Resume, slice: Duration) {
+        let matcher = self.matcher.as_ref().unwrap();
+        let joined = self.joined_text.take().unwrap_or_else(|| {
+            let (text, starts) = joined(text);
+            Arc::new(JoinedText { text, starts })
+        });
+        let mut budget = SliceBudget::new(Instant::now(), slice, from.byte);
+        let mut cursor = from.cursor;
+        let mut paused_at = None;
+        let _ = matcher.find_all_from(&joined.text, &mut cursor, |s, e, before| {
+            let save = self.refilling || self.total < MAX_MATCHES;
+            if !self.refilling && self.total.is_multiple_of(CHECKPOINT_INTERVAL) {
+                let (line, line_byte, pos) =
+                    self.joined_cursor.position(&joined.text, &joined.starts, s);
+                self.checkpoints.push(Checkpoint {
+                    resume: Resume {
+                        line,
+                        pos,
+                        cursor: before,
+                        byte: s,
+                    },
+                    line_byte,
+                });
+            }
+            if save {
+                let m = self
+                    .joined_cursor
+                    .match_at(&joined.text, &joined.starts, s, e);
+                self.matches.push(m.range);
+                if !self.refilling {
+                    for line in m.line..=m.last {
+                        if self.lines.last().is_none_or(|&l| l < line) {
+                            self.lines.push(line);
+                        }
+                    }
+                }
+            }
+            if self.refilling {
+                if self.matches.len() == MAX_MATCHES || self.base + self.matches.len() == self.total
+                {
+                    return ControlFlow::Break(());
+                }
+            } else {
+                self.total += 1;
+            }
+            if budget.expired(e) {
+                paused_at = Some(e);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        self.resume = paused_at.map(|byte| {
+            let (line, _, pos) = self
+                .joined_cursor
+                .position(&joined.text, &joined.starts, byte);
+            Resume {
                 line,
-                pos: paused_at,
-            }),
-            _ => None,
+                pos,
+                cursor,
+                byte,
+            }
+        });
+        if matcher.take_gave_up() && !self.refilling {
+            self.gave_up = Some(0);
+        }
+        if self.resume.is_some() || self.exceeds_match_limit() {
+            self.joined_text = Some(joined);
+        }
+    }
+
+    /// 取出并清空上次取出之后查询过的位置范围（见 [`Self::matches_in`]）。
+    ///
+    /// 绘制只为看得见的文字查询匹配，因此每帧取出一次即得到上一帧可见的范围。
+    pub fn take_queried_range(&self) -> Option<(usize, usize)> {
+        self.queried.take()
+    }
+
+    /// 在计数结束后，让窗口覆盖可见的字符范围。
+    pub fn follow_visible_range(&mut self, from: usize, to: usize) {
+        if !self.is_complete() || !self.exceeds_match_limit() {
+            return;
+        }
+        let (Some(&(first, _)), Some(&(last, _))) = (self.matches.first(), self.matches.last())
+        else {
+            return;
         };
+        let at_end = self.base + self.matches.len() == self.total;
+        if (self.base == 0 || first <= from) && (at_end || to <= last) {
+            return;
+        }
+        let checkpoint = self
+            .checkpoints
+            .partition_point(|c| c.resume.pos <= from)
+            .saturating_sub(1);
+        if checkpoint * CHECKPOINT_INTERVAL != self.base {
+            self.wrap_forward = None;
+            self.refill(checkpoint);
+        }
+    }
+
+    /// 从指定检查点重新填充窗口，下次更新时继续搜索。
+    fn refill(&mut self, checkpoint: usize) {
+        let Checkpoint { resume, line_byte } = self.checkpoints[checkpoint];
+        self.base = checkpoint * CHECKPOINT_INTERVAL;
+        self.matches.clear();
+        self.refilling = true;
+        self.resume = Some(resume);
+        if let Some(joined) = &self.joined_text {
+            self.joined_cursor = JoinedCursor::at(
+                resume.byte,
+                resume.line,
+                line_byte,
+                resume.pos - joined.starts[resume.line],
+            );
+        }
+    }
+
+    /// 返回沿指定方向从选区继续查找的起点。正向查找从当前空匹配处前进一个字符。
+    pub fn navigation_start(&self, selection: Selection, backwards: bool) -> usize {
+        if backwards {
+            return selection.from();
+        }
+        let to = selection.to();
+        to + usize::from(selection.is_empty() && self.current_match() == Some((to, to)))
     }
 
     /// 返回起点不早于 `pos` 的第一个匹配，并设为当前匹配；`backwards` 时返回起点早于 `pos` 的
@@ -383,30 +722,68 @@ impl Search {
     /// 到达一端后绕回另一端；没有任何匹配时返回 `None`。搜索尚未完成时只返回确定是「下一个」的
     /// 匹配，不会提前绕回另一端。
     pub fn next_from(&mut self, pos: usize, backwards: bool) -> Option<(usize, usize)> {
-        // `matches` 按起点排序：`i` 是第一个起点不早于 `pos` 的匹配。
+        if self.refilling {
+            return None;
+        }
         let i = self.matches.partition_point(|&(start, _)| start < pos);
-        let found = if backwards {
-            // 断点早于 `pos` 时，`pos` 之前可能还有尚未找到的匹配，无法确定「上一个」。
+        let first = self.matches.first()?.0;
+        let last = self.matches.last()?.0;
+        let at_end = self.is_counted() && self.base + self.matches.len() == self.total;
+        let wrapped = self.wrap_forward.take() == Some(pos) && !backwards;
+        let found = if wrapped {
+            Some(0)
+        } else if backwards {
             let scanned = self.resume.is_none_or(|r| r.pos >= pos);
-            scanned.then(|| i.checked_sub(1)).flatten()
-        } else {
-            (i < self.matches.len()).then_some(i)
-        };
-
-        let index = match found {
-            Some(index) => index,
-            None if self.is_complete() && !self.matches.is_empty() => {
-                if backwards {
-                    self.matches.len() - 1
-                } else {
-                    0
-                }
+            if scanned
+                && (pos <= last
+                    || at_end
+                    || (!self.is_counted() && self.total == self.matches.len()))
+            {
+                i.checked_sub(1)
+            } else {
+                None
             }
-            None => return None,
+        } else if i < self.matches.len() && (pos >= first || self.base == 0) {
+            Some(i)
+        } else {
+            None
         };
 
-        self.current = Some(index);
-        Some(self.matches[index])
+        let index = if let Some(index) = found {
+            index
+        } else if !self.is_counted() {
+            return None;
+        } else if backwards
+            && at_end
+            && pos <= self.checkpoints.first().map_or(first, |c| c.resume.pos)
+        {
+            self.matches.len() - 1
+        } else if !backwards && at_end && self.base == 0 {
+            0
+        } else {
+            let checkpoint = if backwards && pos <= self.checkpoints[0].resume.pos {
+                self.checkpoints.len() - 1
+            } else if !backwards && at_end && pos > last {
+                self.wrap_forward = Some(pos);
+                0
+            } else {
+                self.checkpoints
+                    .partition_point(|c| {
+                        if backwards {
+                            c.resume.pos < pos
+                        } else {
+                            c.resume.pos <= pos
+                        }
+                    })
+                    .saturating_sub(1)
+            };
+            self.refill(checkpoint);
+            return None;
+        };
+
+        self.current = Some(self.base + index);
+        self.current_range = self.matches[index];
+        Some(self.current_range)
     }
 
     /// 返回 `ranges`（按位置排序、互不重叠）中仍是匹配的位置及各自的替换文字，正则模式下已
@@ -423,7 +800,7 @@ impl Search {
             return Vec::new();
         };
         let regex = matcher.template_regex();
-        let template = regex.map(|_| unescape(&self.replacement, doc.line_ending.as_str()));
+        let template = regex.map(|_| Replacement::new(&self.replacement, doc.line_ending.as_str()));
         let text = doc.text();
         let mut edits = Vec::new();
 
@@ -467,7 +844,7 @@ impl Search {
             let line_end = line_start + text.line_len(line);
             let count = rest
                 .iter()
-                .take_while(|r| r.0 < line_end.max(first + 1))
+                .take_while(|r| r.0 <= line_end.max(first))
                 .count();
             let (here, next) = rest.split_at(count);
             rest = next;
@@ -561,7 +938,7 @@ impl Search {
     ///
     /// # Errors
     ///
-    /// 文档只读、搜索尚未完成、匹配数达到 [`MAX_MATCHES`]，或被替换的文字超过复制上限而无法取出时，
+    /// 文档只读、搜索尚未完成、匹配数超过 [`MAX_MATCHES`]，或被替换的文字超过复制上限而无法取出时，
     /// 返回错误说明。
     pub fn replace_all(&mut self, doc: &mut Document) -> Result<usize, &'static str> {
         if let Some(reason) = doc.readonly_reason() {
@@ -570,11 +947,11 @@ impl Search {
 
         self.update(doc);
 
-        if !self.is_complete() {
+        if !self.is_counted() {
             return Err(t!("editor-replace-all-pending"));
         }
 
-        if self.is_truncated() {
+        if self.exceeds_match_limit() {
             return Err(t!("editor-replace-all-too-many"));
         }
 
@@ -585,6 +962,39 @@ impl Search {
 
         let ranges = self.matches.clone();
         self.replace_ranges(doc, &ranges)
+    }
+}
+
+/// 在长行或连接文本中按匹配数和字节数检查时间片。
+struct SliceBudget {
+    /// 本次时间片开始的时刻。
+    started: Instant,
+    /// 本次时间片的长度。
+    slice: Duration,
+    /// 上次检查时间以来经过的匹配数。
+    matches: usize,
+    /// 上次检查时间时的字节偏移。
+    byte: usize,
+}
+
+impl SliceBudget {
+    fn new(started: Instant, slice: Duration, byte: usize) -> Self {
+        Self {
+            started,
+            slice,
+            matches: 0,
+            byte,
+        }
+    }
+
+    fn expired(&mut self, byte: usize) -> bool {
+        self.matches += 1;
+        if self.matches < CLOCK_INTERVAL && byte - self.byte < CLOCK_BYTES {
+            return false;
+        }
+        self.matches = 0;
+        self.byte = byte;
+        self.started.elapsed() >= self.slice
     }
 }
 

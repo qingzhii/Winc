@@ -146,7 +146,10 @@ impl App {
         self.overlays.picker.places = None;
         self.overlays.picker.branch_rows = None;
         self.overlays.picker.folders = false;
+        self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.python = None;
+        self.overlays.picker.notices = false;
         self.overlays.picker.vim_list = None;
         self.overlays.picker.remote = None;
         self.overlays.picker.anchor = GitAnchor::Location;
@@ -387,7 +390,10 @@ impl App {
         let version = Arc::clone(&self.git.summaries_version);
         let worktrees = Arc::clone(&self.git.summary_worktrees);
         let divergence = Arc::clone(&self.git.summary_divergence);
+        let cache = Arc::clone(&self.git.untracked_lines);
         let current = self.git.root.clone();
+        // 其他仓库的增删行数只在提交视图列出这些仓库时用到；位置选择器也读这些状态，但不显示。
+        let count_lines = self.git_line_counts_shown() && self.commit_shows_others();
         self.spawn_git(UserEvent::GitStatus, move |tool| {
             let Ok(git) = tool else {
                 return;
@@ -443,7 +449,11 @@ impl App {
                         break 'repositories;
                     }
                     left -= 1;
-                    if let Ok(status) = git.status(&path, &cancel) {
+                    if let Ok(mut status) = git.status(&path, &cancel) {
+                        // 当前仓库的行数另行统计（见 `line_counts` 模块），这里只统计其他位置。
+                        if count_lines && current.as_ref() != Some(&path) {
+                            status.line_counts = git.line_counts(&path, &status, &cache, &cancel);
+                        }
                         read.push((path, status));
                     }
                 }

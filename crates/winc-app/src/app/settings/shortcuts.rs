@@ -278,7 +278,8 @@ impl App {
         keys
     }
 
-    /// 返回新按下的快捷键与之冲突的其他命令：保存后这些命令不再使用该键。
+    /// 返回会挡住新按下的快捷键的其他命令（见 [`keymap::Binding::yields_to`]）：保存后这些命令
+    /// 不再使用该键。
     pub(crate) fn key_edit_conflicts(&self) -> Vec<Action> {
         let Some(KeyEdit {
             action,
@@ -292,9 +293,14 @@ impl App {
         let scopes = action_scopes(&table, action);
         let mut found = Vec::new();
         for b in table.iter() {
-            let overlaps = scopes.iter().any(|&when| b.when.overlaps(when));
-            let clashes = keymap::clashes((b.first, b.second), (first, second));
-            if b.action != action && overlaps && clashes && !found.contains(&b.action) {
+            let new = |when| keymap::Binding {
+                action,
+                first,
+                second,
+                when,
+            };
+            let blocks = scopes.iter().any(|&when| b.yields_to(&new(when)));
+            if b.action != action && blocks && !found.contains(&b.action) {
                 found.push(b.action);
             }
         }
@@ -319,7 +325,7 @@ impl App {
         let typing = !matches!(
             first.key,
             KeyCode::F(_) | KeyCode::Escape | KeyCode::Insert | KeyCode::Tap
-        );
+        ) && !first.key.is_mouse();
         let scopes = action_scopes(&keymap::current(), action);
         let input =
             (scopes.iter()).any(|w| w.overlaps(When::EditorOrFind) || w.overlaps(When::Panel));
@@ -386,7 +392,7 @@ impl App {
     }
 }
 
-/// 返回命令 `action` 在键位表 `table` 中的生效范围；没有键时为所有区域。
+/// 返回命令 `action` 在键位表 `table` 中的生效范围；没有键时使用该命令的默认范围。
 fn action_scopes(table: &[keymap::Binding], action: Action) -> Vec<keymap::When> {
     let mut scopes: Vec<keymap::When> = Vec::new();
     for b in table.iter().filter(|b| b.action == action) {
@@ -395,7 +401,7 @@ fn action_scopes(table: &[keymap::Binding], action: Action) -> Vec<keymap::When>
         }
     }
     if scopes.is_empty() {
-        scopes.push(keymap::When::Global);
+        scopes.push(action.unbound_scope());
     }
     scopes
 }

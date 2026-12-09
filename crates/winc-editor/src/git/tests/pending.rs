@@ -2,12 +2,6 @@
 
 use super::*;
 
-/// 在目录 `root` 里运行 `git args`。
-fn sh(root: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(root).args(args).output();
-    assert!(out.is_ok_and(|o| o.status.success()), "git {args:?}");
-}
-
 /// 生成提交信息时读取的改动和最近提交：仓库尚无提交时读取暂存区的内容，最近提交为空；有提交后
 /// 读取所选文件相对 `HEAD` 的改动，最近的提交在前，不含合并提交。
 #[test]
@@ -23,7 +17,7 @@ fn pending_patch_and_recent_subjects_follow_the_commit() {
         keep: 1 << 10,
         max_files: 10,
     };
-    sh(&root, &["init", "-q", "-b", "main"]);
+    init_repo(&root);
     let (a, b) = (root.join("a.rs"), root.join("b.rs"));
     std::fs::write(&a, "one\n").unwrap();
     git.stage(&root, std::slice::from_ref(&a)).unwrap();
@@ -53,7 +47,7 @@ fn pending_patch_and_recent_subjects_follow_the_commit() {
     assert_eq!(staged, PendingPatch::default());
     let subjects = git.recent_subjects(&root, 10, &cancel).unwrap();
     assert_eq!(subjects, ["second", "first"]);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 补丁读取时即按上限截断：每个文件只保留开头的整行，完整大小照常计数；读满文件数后停止，统计
@@ -66,7 +60,7 @@ fn pending_patch_keeps_only_the_start_of_each_file() {
     let dir = crate::test_util::scratch("git-commit-patch-limits");
     let root = winc_config::files::canonicalize(&dir).unwrap();
     let cancel = Cancel::default();
-    sh(&root, &["init", "-q", "-b", "main"]);
+    init_repo(&root);
     let files: Vec<PathBuf> = (0..3).map(|i| root.join(format!("{i}.txt"))).collect();
     for file in &files {
         std::fs::write(file, "start\n").unwrap();
@@ -93,5 +87,5 @@ fn pending_patch_keeps_only_the_start_of_each_file() {
         assert!(file.size > 10 * file.text.len(), "{}", file.size);
     }
     assert!(patch.stat.contains("3 files changed"), "{}", patch.stat);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }

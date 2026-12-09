@@ -117,17 +117,20 @@ fn tree_menu_copies_selected_files_as_prompt() {
     app.run_menu_command(MenuCommand::CopyAsPrompt);
     assert_eq!(app.clipboard.copied, copied);
     assert_eq!(
-        app.notice.kind,
-        NoticeKind::Warning,
+        app.notices.kind(),
+        Some(NoticeKind::Warning),
         "没有可复制的文件时说明原因"
     );
     right_click(&mut app, folder_at);
+    assert!(menu_commands(&app).contains(&(MenuCommand::CopyAsPrompt, true)));
+    app.run_menu_command(MenuCommand::CopyAsPrompt);
     assert!(
-        !menu_commands(&app)
-            .iter()
-            .any(|(c, _)| *c == MenuCommand::CopyAsPrompt)
+        app.clipboard
+            .copied
+            .as_deref()
+            .unwrap()
+            .starts_with("File: src/main.rs\n")
     );
-    app.overlays.context_menu = None;
 
     click_row_with(&mut app, text, ModifiersState::empty());
     click_row_with(&mut app, binary, command_modifiers());
@@ -154,6 +157,123 @@ fn tree_menu_copies_selected_files_as_prompt() {
         app.clipboard.copied.as_deref(),
         Some("File: short.rs\n```rs\n// edited\nfn main() {}\n```\n\n")
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn copy_as_prompt_respects_ignore_rules_only_when_expanding_folders() {
+    let dir = sample_folder("tree-copy-prompt-ignore");
+    let selected = dir.join("src");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".gitignore"), "target/\n*.o\n/src/vendor/\n").unwrap();
+    std::fs::create_dir_all(selected.join("vendor/.git")).unwrap();
+    std::fs::write(selected.join("vendor/.gitignore"), "private.rs\n").unwrap();
+    std::fs::write(selected.join("vendor/lib.rs"), "nested repository").unwrap();
+    std::fs::write(
+        selected.join("vendor/private.rs"),
+        "ignored by nested repository",
+    )
+    .unwrap();
+    std::fs::create_dir_all(selected.join("target")).unwrap();
+    let compiled = selected.join("target/compiled.rs");
+    std::fs::write(&compiled, "generated").unwrap();
+    std::fs::write(selected.join("cache.o"), "generated").unwrap();
+
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+    let folder_at = tree_row_center(&app, row_of(&app, "src"));
+    right_click(&mut app, folder_at);
+    assert!(menu_commands(&app).contains(&(MenuCommand::CopyAsPrompt, true)));
+    app.run_menu_command(MenuCommand::CopyAsPrompt);
+    let copied = app.clipboard.copied.as_deref().unwrap();
+    assert!(copied.contains("File: src/main.rs\n"));
+    assert!(!copied.contains("generated"));
+    assert!(copied.contains("File: src/vendor/lib.rs\n"));
+    assert!(!copied.contains("vendor/private.rs"));
+
+    app.copy_as_prompt(vec![selected, compiled.clone(), compiled]);
+    let copied = app.clipboard.copied.as_deref().unwrap();
+    assert!(copied.contains("File: src/main.rs\n"));
+    assert_eq!(copied.matches("File: src/target/compiled.rs\n").count(), 1);
+    assert!(!copied.contains("cache.o"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_as_prompt_keeps_explicit_file_symlinks() {
+    let dir = sample_folder("tree-copy-prompt-symlink");
+    let file = dir.join("short.rs");
+    let link = dir.join("symlink.rs");
+    std::os::unix::fs::symlink(file, &link).unwrap();
+    std::fs::write(dir.join(".gitignore"), "symlink.rs\n").unwrap();
+
+    let mut app = app_with(&dir, false);
+    app.copy_as_prompt(vec![link]);
+    let copied = app.clipboard.copied.as_deref().unwrap();
+    assert!(copied.starts_with("File: symlink.rs\n"));
+    assert!(copied.contains("fn main()"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn copy_as_prompt_limits_matching_files_without_replacing_clipboard() {
+    let dir = sample_folder("tree-copy-prompt-limits");
+    let selected = dir.join("src");
+    let mut app = app_with(&dir, false);
+    app.set_clipboard("previous".into(), false);
+    for i in 0..=winc_editor::MAX_PROMPT_FILES {
+        std::fs::write(selected.join(format!("{i}.o")), "generated").unwrap();
+    }
+
+    app.copy_as_prompt(vec![selected.clone()]);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("previous"));
+    assert_eq!(app.notices.kind(), Some(NoticeKind::Warning));
+
+    std::fs::write(dir.join(".gitignore"), "*.o\n").unwrap();
+    app.copy_as_prompt(vec![selected]);
+    assert!(
+        app.clipboard
+            .copied
+            .as_deref()
+            .unwrap()
+            .starts_with("File: src/main.rs\n")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn tree_menu_copies_file_and_folder_names() {
+    let dir = sample_folder("tree-copy-file-name");
+    let mut app = app_with(&dir, false);
+    paint(&mut app);
+
+    let src = row_of(&app, "src");
+    click_row_with(&mut app, src, ModifiersState::empty());
+    let main = row_of(&app, "main.rs");
+    for (row, name) in [(main, "main.rs"), (src, "src")] {
+        let at = tree_row_center(&app, row);
+        right_click(&mut app, at);
+        assert!(menu_commands(&app).windows(2).any(|items| items
+            == [
+                (MenuCommand::CopyRelativePath, true),
+                (MenuCommand::CopyFileName, true),
+            ]));
+        app.run_menu_command(MenuCommand::CopyFileName);
+        assert_eq!(app.clipboard.copied.as_deref(), Some(name));
+        assert_eq!(
+            app.status.message.as_deref(),
+            Some(winc_i18n::t!("menu-copied-file-name"))
+        );
+    }
+
+    click_row_with(&mut app, main, command_modifiers());
+    assert_eq!(selected_names(&app), ["src", "main.rs"]);
+    let at = tree_row_center(&app, main);
+    right_click(&mut app, at);
+    app.run_menu_command(MenuCommand::CopyFileName);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("src\nmain.rs"));
+
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -187,6 +307,7 @@ fn the_menu_on_a_selection_copies_and_deletes_every_selected_item() {
             MenuCommand::Copy,
             MenuCommand::CopyPath,
             MenuCommand::CopyRelativePath,
+            MenuCommand::CopyFileName,
             MenuCommand::CopyAsPrompt,
             MenuCommand::Delete,
         ]
@@ -459,72 +580,4 @@ fn option_dragging_copies_the_selection_instead_of_moving_it() {
     assert!(app.editor.workspace.as_ref().unwrap().selection()[0].starts_with(root.join("lib")));
 
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn typing_jumps_to_names_and_home_end_page_keys_move() {
-    use std::time::{Duration, Instant};
-
-    let dir = sample_folder("tree-typing");
-    let mut app = app_with(&dir, false);
-    app.focus = Focus::Tree;
-    paint(&mut app);
-    let type_key = |app: &mut App, c: &str| app.on_key_tree(&Key::Character(c.into()));
-    let selected = |app: &App| {
-        let ws = app.editor.workspace.as_ref().unwrap();
-        ws.rows()[ws.selected.unwrap()].name.clone()
-    };
-    // 把上次键入的时刻提前到 `TYPE_RESET` 之前，使下一个字符开始新一轮查找。
-    let pause = |app: &mut App| {
-        if let Some((_, at)) = &mut app.panels.tree.typed {
-            *at = Instant::now() - Duration::from_secs(1);
-        }
-    };
-
-    // 键入单个字符时跳到下一个以该字符开头的条目（不区分大小写），再按一次跳到再下一个。
-    type_key(&mut app, "d");
-    assert_eq!(selected(&app), "data.bin");
-    pause(&mut app);
-    type_key(&mut app, "D");
-    assert_eq!(selected(&app), "Dockerfile");
-    pause(&mut app);
-    type_key(&mut app, "d");
-    assert_eq!(selected(&app), "data.bin");
-
-    // 连续键入多个字符时按整个前缀查找。
-    pause(&mut app);
-    for c in ["i", "m", "g", "_", "w"] {
-        type_key(&mut app, c);
-    }
-    assert!(selected(&app).starts_with("img_WNoi"), "{}", selected(&app));
-    // 没有匹配的条目时选中项不变。
-    type_key(&mut app, "z");
-    assert!(selected(&app).starts_with("img_WNoi"));
-
-    // `Home`、`End` 选中首行和末行；`⇧End` 选中从当前行到最后一行的范围。
-    let count = app.editor.workspace.as_ref().unwrap().rows().len();
-    app.on_key_tree(&Key::Named(NamedKey::Home));
-    assert_eq!(app.editor.workspace.as_ref().unwrap().selected, Some(0));
-    app.on_key_tree(&Key::Named(NamedKey::End));
-    assert_eq!(
-        app.editor.workspace.as_ref().unwrap().selected,
-        Some(count - 1)
-    );
-    app.on_key_tree(&Key::Named(NamedKey::Home));
-    app.pointer.modifiers = ModifiersState::SHIFT;
-    app.on_key_tree(&Key::Named(NamedKey::End));
-    app.pointer.modifiers = ModifiersState::empty();
-    assert_eq!(selected_names(&app).len(), count);
-
-    // 文件树比一屏短时，翻页停在首行或末行。
-    app.on_key_tree(&Key::Named(NamedKey::Home));
-    app.on_key_tree(&Key::Named(NamedKey::PageDown));
-    assert_eq!(
-        app.editor.workspace.as_ref().unwrap().selected,
-        Some(count - 1)
-    );
-    app.on_key_tree(&Key::Named(NamedKey::PageUp));
-    assert_eq!(app.editor.workspace.as_ref().unwrap().selected, Some(0));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
