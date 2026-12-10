@@ -201,7 +201,6 @@ pub(super) fn prepare(
     Ok(view)
 }
 
-
 /// 在后台准备 SVN 工作副本中一个文件的差异：左侧是 `BASE` 修订版本中的内容，右侧是编辑器中
 /// 的快照，未打开时读取磁盘。与 [`prepare`] 相同的形态；svn 没有暂存区，只有这一种比较。
 ///
@@ -264,7 +263,10 @@ pub(super) fn prepare_svn(
         Some(encoding) => decode_known(&bytes, encoding),
         None => decode_unknown(&bytes).0,
     };
-    let old_title = t!("svn-diff-side-base", revision = base_revision.as_deref().unwrap_or(""));
+    let old_title = t!(
+        "svn-diff-side-base",
+        revision = base_revision.as_deref().unwrap_or("")
+    );
     // 右侧是工作区且文件存在时才可编辑。路径换成文档路径的写法，以便与已打开的标签匹配。
     let editable = new.is_some().then(|| links.document_path(path));
     let blame_source = BlameSource {
@@ -306,7 +308,9 @@ pub(in crate::app) fn prepare_svn_revisions(
     let old_bytes = read(from)?;
     let new_bytes = read(to).ok();
     if too_large(old_bytes.len())
-        || new_bytes.as_ref().is_some_and(|bytes| too_large(bytes.len()))
+        || new_bytes
+            .as_ref()
+            .is_some_and(|bytes| too_large(bytes.len()))
     {
         return Err(t!("git-diff-too-large", name = name));
     }
@@ -319,8 +323,13 @@ pub(in crate::app) fn prepare_svn_revisions(
     let language = winc_syntax::detect(&name);
     // 两侧都是仓库里的修订版本：只读，不对应编辑器中的文档。
     let left = DiffSide::new(format!("r{from}"), &old, None, language);
-    let right = DiffSide::new(format!("r{to}"), new.as_deref().unwrap_or(""), None, language)
-        .with_missing(new.is_none());
+    let right = DiffSide::new(
+        format!("r{to}"),
+        new.as_deref().unwrap_or(""),
+        None,
+        language,
+    )
+    .with_missing(new.is_none());
     let mut view = DiffView::new(left, right);
     view.repo_path = Some(path.to_path_buf());
     Ok(view)
@@ -379,7 +388,8 @@ impl App {
 }
 
 /// 返回差异标签的标题：分开显示的两种差异按所在的组注明，与侧栏的组名相同。
-pub(super) fn diff_title(path: &Path, kind: DiffKind) -> String {    let name = winc_editor::display_name(path);
+pub(super) fn diff_title(path: &Path, kind: DiffKind) -> String {
+    let name = winc_editor::display_name(path);
     match kind {
         DiffKind::Whole => t!("git-diff-title", name = name),
         DiffKind::Unstaged => t!("git-diff-title-changes", name = name),

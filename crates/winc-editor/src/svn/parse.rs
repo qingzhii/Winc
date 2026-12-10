@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use winc_i18n::t;
 
-use super::{LogPage, SvnStatus, STATUS_LIMIT, time};
+use super::{LogPage, STATUS_LIMIT, SvnStatus, time};
 use crate::git::{Blame, BlameCommit, Change, Commit, CommitFile, Entry};
 
 /// 批量补齐追溯说明的修订版本数（个，取自调参）：一批一次往返，50 个一批。
@@ -29,8 +29,8 @@ pub(super) fn version(text: &str) -> Option<(u32, u32)> {
 /// 当作文件，由 [`super::Svn::status`] 查文件系统后记 [`Entry::is_dir`]。
 pub(super) fn status(xml: &[u8], root: &Path) -> Result<SvnStatus, String> {
     let text = std::str::from_utf8(xml).map_err(|_| t!("svn-status-unreadable").to_owned())?;
-    let doc = roxmltree::Document::parse(text)
-        .map_err(|_| t!("svn-status-unreadable").to_owned())?;
+    let doc =
+        roxmltree::Document::parse(text).map_err(|_| t!("svn-status-unreadable").to_owned())?;
     let mut status = SvnStatus::default();
     for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
         let Some(path) = entry.attribute("path") else {
@@ -128,8 +128,8 @@ pub(super) fn info(xml: &[u8]) -> Option<(String, String, String)> {
 /// 为空——svn 的历史是线性的，提交图据此画出单车道。
 pub(super) fn log(xml: &[u8], max: usize) -> Result<LogPage, String> {
     let text = std::str::from_utf8(xml).map_err(|_| t!("svn-status-unreadable").to_owned())?;
-    let doc = roxmltree::Document::parse(text)
-        .map_err(|_| t!("svn-status-unreadable").to_owned())?;
+    let doc =
+        roxmltree::Document::parse(text).map_err(|_| t!("svn-status-unreadable").to_owned())?;
     let offset = time::utc_offset();
     let mut commits = Vec::new();
     for entry in doc.descendants().filter(|n| n.has_tag_name("logentry")) {
@@ -422,7 +422,10 @@ fn text_revision(output: &[u8], markers: &[&str]) -> Option<String> {
         .filter_map(|marker| text.rsplit_once(marker))
         .map(|(_, rest)| rest)
         .next()?;
-    let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or_default();
+    let digits = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or_default();
     (!digits.is_empty()).then(|| digits.to_owned())
 }
 

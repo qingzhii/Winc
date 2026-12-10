@@ -719,7 +719,10 @@ impl App {
                 }
                 // Git 仓库：最后是所选代码的历史和「逐行追溯」开关。
                 // SVN 工作副本（SVN 模块开着）：只有「逐行追溯」开关。
-                let in_svn = doc.path.as_deref().is_some_and(|p| self.svn_in_working_copy(p));
+                let in_svn = doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| self.svn_in_working_copy(p));
                 if in_repo {
                     let history = Action::GitSelectionHistory;
                     menu.extend([

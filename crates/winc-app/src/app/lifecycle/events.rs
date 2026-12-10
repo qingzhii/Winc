@@ -540,18 +540,18 @@ impl App {
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
             UserEvent::SvnStatus => self.poll_svn(),
             UserEvent::SvnOperation => self.poll_svn_operation(),
-            UserEvent::SvnRevert(paths) => {
-                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.revert(root, paths, cancel) {
+            UserEvent::SvnRevert(paths) => self.svn_run_paths(paths, |svn, root, paths, cancel| {
+                match svn.revert(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Reverted(Ok(())),
                     Err(e) => crate::app::svn::Operation::Failed(e),
-                })
-            }
-            UserEvent::SvnDelete(paths) => {
-                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.delete(root, paths, cancel) {
+                }
+            }),
+            UserEvent::SvnDelete(paths) => self.svn_run_paths(paths, |svn, root, paths, cancel| {
+                match svn.delete(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Deleted(Ok(())),
                     Err(e) => crate::app::svn::Operation::Failed(e),
-                })
-            }
+                }
+            }),
             UserEvent::SvnUndoLast => self.svn_undo_last_commit(),
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
             #[cfg(all(unix, not(target_os = "macos")))]

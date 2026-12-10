@@ -1063,7 +1063,11 @@ impl App {
     /// `path` 是否在当前开启的 SVN 工作副本中（SVN 模块开着且不在 Git 仓库里）。
     pub(super) fn svn_in_working_copy(&self, path: &Path) -> bool {
         self.svn_enabled()
-            && self.git.root.as_deref().is_none_or(|git_root| !path.starts_with(git_root))
+            && self
+                .git
+                .root
+                .as_deref()
+                .is_none_or(|git_root| !path.starts_with(git_root))
             && self
                 .svn
                 .root

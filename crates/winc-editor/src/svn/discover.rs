@@ -27,9 +27,7 @@ pub fn find_root(dir: &Path) -> Option<PathBuf> {
     let markers: Vec<PathBuf> = ancestors.iter().map(|d| d.join(".svn")).collect();
     let found = winc_backend::fs::metadata_many(&markers);
     (ancestors.into_iter().zip(found))
-        .find(|(_, metadata)| {
-            metadata.as_ref().is_ok_and(|metadata| metadata.is_dir())
-        })
+        .find(|(_, metadata)| metadata.as_ref().is_ok_and(|metadata| metadata.is_dir()))
         .map(|(dir, _)| dir.to_path_buf())
 }
 

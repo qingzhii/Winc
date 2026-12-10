@@ -14,10 +14,10 @@ use winit::keyboard::{Key, NamedKey};
 use winc_editor::git::Change;
 
 use crate::app::svn::Operation;
-use crate::app::{App, Focus, UserEvent, MESSAGE_LINE, MESSAGE_PAD};
+use crate::app::{App, Focus, MESSAGE_LINE, MESSAGE_PAD, UserEvent};
 use crate::field::TextField;
-use cpui_render::Rect;
 use crate::theme::{SIDEBAR_HEADER, TOP_BAR_END};
+use cpui_render::Rect;
 use winc_i18n::t;
 
 /// 标题行（修订版本与更新、清理按钮）的行高（逻辑像素）。
@@ -135,8 +135,6 @@ pub(crate) struct SvnCommitParts {
     /// 「上次提交」一行（卡片的上方）：提交成功后记下了修订版本号时才有。
     pub last: Option<Rect>,
 }
-
-
 
 /// 变更列表的一行：目录（可折叠）或文件；文件行按 `Status::entries` 的下标命中（目录折叠后
 /// 行号会变，下标不变），与 git 的提交列表相同。
@@ -285,11 +283,7 @@ impl App {
     /// 仍按工作副本的树序。状态还没读到时各组为空（绘制「正在读取」）。
     pub(crate) fn svn_commit_rows(
         &self,
-    ) -> (
-        Vec<SvnCommitRow>,
-        Vec<SvnCommitRow>,
-        Vec<SvnCommitRow>,
-    ) {
+    ) -> (Vec<SvnCommitRow>, Vec<SvnCommitRow>, Vec<SvnCommitRow>) {
         let mut groups: [Vec<Item<'_>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         if let Some(status) = &self.svn.status {
             for (index, entry) in status.entries.iter().enumerate() {
@@ -377,7 +371,9 @@ impl App {
                     }
                     Err(e) => Operation::Committed(Err(e)),
                 },
-                Ok(svn) => Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None)),
+                Ok(svn) => {
+                    Operation::Committed(svn.commit(&root, &message, &picked, &cancel, None))
+                }
                 Err(e) => Operation::Committed(Err(e)),
             };
             let _ = sender.send(outcome);
@@ -391,8 +387,11 @@ impl App {
         match result {
             Ok(revision) => {
                 let message = self.svn.commit.message.text().trim().to_owned();
-                let subject =
-                    message.lines().next().filter(|line| !line.is_empty()).map(str::to_owned);
+                let subject = message
+                    .lines()
+                    .next()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned);
                 if !message.is_empty() {
                     self.update_state(move |state| state.remember_commit_message(&message));
                 }
@@ -654,17 +653,21 @@ impl App {
             }
             SvnCommitTarget::Add(row) => {
                 if let Some(path) = self.svn_commit_row_at(row) {
-                    self.svn_run_paths(vec![path], |svn, root, paths, cancel| match svn.add(root, paths, cancel) {
-                        Ok(()) => Operation::Added(Ok(())),
-                        Err(e) => Operation::Failed(e),
+                    self.svn_run_paths(vec![path], |svn, root, paths, cancel| {
+                        match svn.add(root, paths, cancel) {
+                            Ok(()) => Operation::Added(Ok(())),
+                            Err(e) => Operation::Failed(e),
+                        }
                     });
                 }
             }
             SvnCommitTarget::Resolve(row, accept) => {
                 if let Some(path) = self.svn_commit_row_at(row) {
-                    self.svn_run_paths(vec![path], |svn, root, paths, cancel| match svn.resolve(root, paths, accept, cancel) {
-                        Ok(()) => Operation::Resolved(Ok(())),
-                        Err(e) => Operation::Failed(e),
+                    self.svn_run_paths(vec![path], |svn, root, paths, cancel| {
+                        match svn.resolve(root, paths, accept, cancel) {
+                            Ok(()) => Operation::Resolved(Ok(())),
+                            Err(e) => Operation::Failed(e),
+                        }
                     });
                 }
             }
@@ -827,8 +830,7 @@ impl App {
         if y < self.svn.commit.scroll {
             self.svn.commit.scroll = (y - crate::app::svn::commit::ROW).max(0.0);
         } else if y + crate::app::svn::commit::ROW > self.svn.commit.scroll + parts.list.h {
-            self.svn.commit.scroll =
-                (y + crate::app::svn::commit::ROW - parts.list.h).min(max);
+            self.svn.commit.scroll = (y + crate::app::svn::commit::ROW - parts.list.h).min(max);
         }
     }
 

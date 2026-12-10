@@ -139,7 +139,11 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
 ///
 /// 画法模仿 git 的撤销一行（[`crate::view::git::commit::header`] 的 `draw_undo`）：说明用
 /// 次要色，按钮平时次要色、悬停时铺底色并换成正文色。
-fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::svn::commit::SvnCommitParts) {
+fn draw_last_commit(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    parts: &crate::app::svn::commit::SvnCommitParts,
+) {
     let Some(rect) = parts.last else {
         return;
     };
@@ -174,7 +178,15 @@ fn draw_last_commit(app: &mut App, frame: &mut Frame<'_>, parts: &crate::app::sv
         draw_button(frame, &p, button, rect, hovered, false);
         let ink = if hovered { p.text } else { p.text_muted };
         let w = frame.measure(Font::ui(size), key);
-        ui_text(frame, app, button.x + (button.w - w) / 2.0, rect, key, ink, rect);
+        ui_text(
+            frame,
+            app,
+            button.x + (button.w - w) / 2.0,
+            rect,
+            key,
+            ink,
+            rect,
+        );
         app.hits.svn_commit.push((button, target));
     }
 }
@@ -322,7 +334,11 @@ fn draw_dir_row(
     clip: Rect,
 ) {
     let SvnCommitRow::Dir {
-        dir, label, depth, change, ..
+        dir,
+        label,
+        depth,
+        change,
+        ..
     } = row
     else {
         return;
@@ -332,7 +348,7 @@ fn draw_dir_row(
     let hovered =
         matches!(app.pointer.hover, Hover::SvnCommit(SvnCommitTarget::Fold(i)) if i == index);
     if hovered {
-        frame.rect_clipped(rect,  0.0,  p.hover,  clip);
+        frame.rect_clipped(rect, 0.0, p.hover, clip);
     }
     let open = !app.svn.commit.dir_collapsed(dir);
     let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
@@ -343,7 +359,15 @@ fn draw_dir_row(
     let letter = change.letter().to_string();
     let letter_x = indent + 2.0 * ARROW + GAP;
     let letter_w = frame.measure(Font::ui(size), &letter);
-    ui_text(frame, app, letter_x, rect, &letter, git_color(&p, *change), clip);
+    ui_text(
+        frame,
+        app,
+        letter_x,
+        rect,
+        &letter,
+        git_color(&p, *change),
+        clip,
+    );
     let icon_x = letter_x + letter_w + GAP;
     icons::folder(frame, (icon_x, (cy - 6.0).round()), open, p.folder, clip);
     let name_x = icon_x + icons::FOLDER_WIDTH + GAP;
@@ -359,20 +383,16 @@ fn draw_dir_row(
     );
     // 整行名字可点击（折叠、展开）。
     let fold = Rect::new(rect.x, rect.y, (name_x + name_w - rect.x).max(0.0), rect.h);
-    app.hits.svn_commit.push((fold, SvnCommitTarget::Fold(index)));
+    app.hits
+        .svn_commit
+        .push((fold, SvnCommitTarget::Fold(index)));
 }
 
 /// 一行文件：勾选框、状态字母、文件图标与文件名；悬停时行尾显示该文件可用的操作。
 ///
 /// 文件行按 `Status::entries` 的下标命中（目录折叠后行号会变，下标不变），与 git 的提交
 /// 列表相同。
-fn draw_row(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    rect: Rect,
-    row: &SvnCommitRow,
-    clip: Rect,
-) {
+fn draw_row(app: &mut App, frame: &mut Frame<'_>, rect: Rect, row: &SvnCommitRow, clip: Rect) {
     let SvnCommitRow::File { index, depth } = row else {
         return;
     };
@@ -400,16 +420,16 @@ fn draw_row(
     // 同一画法，选中在焦点不在列表上时减半。
     let selected = app.svn.commit.selected.as_deref() == Some(entry.path.as_path());
     if let Some(color) = row_color(&p, selected, app.focus == Focus::CommitList, hovered) {
-        frame.rect_clipped(rect,  0.0,  color,  clip);
+        frame.rect_clipped(rect, 0.0, color, clip);
     }
 
     // 勾选框：比所在目录的箭头再缩进一层。
     let cy = rect.y + crate::app::svn::commit::ROW / 2.0;
     let indent = rect.x + LEAD + *depth as f32 * INDENT;
     let check = Rect::new(indent, cy - CHECK / 2.0, CHECK, CHECK);
-    frame.rect_clipped(check,  CHECK / 2.0,  p.sidebar_bg,  clip);
+    frame.rect_clipped(check, CHECK / 2.0, p.sidebar_bg, clip);
     if picked {
-        frame.rect_clipped(check,  CHECK / 2.0,  p.git_added,  clip);
+        frame.rect_clipped(check, CHECK / 2.0, p.git_added, clip);
         icons::check(
             frame,
             (check.x + CHECK / 2.0, check.y + CHECK / 2.0),
@@ -426,7 +446,15 @@ fn draw_row(
     let letter_x = check.right() + GAP;
     let letter = change.letter().to_string();
     let letter_w = frame.measure(Font::ui(size), &letter);
-    ui_text(frame, app, letter_x, rect, &letter, git_color(&p, change), clip);
+    ui_text(
+        frame,
+        app,
+        letter_x,
+        rect,
+        &letter,
+        git_color(&p, change),
+        clip,
+    );
     let name = winc_editor::display_name(&entry.path);
     let icon_x = letter_x + letter_w + GAP;
     let icon_right = draw_file_icon(frame, &p, (icon_x, cy), &name, clip);
@@ -468,15 +496,21 @@ fn draw_row(
                 ),
             ],
             _ => vec![
-                (Cow::Borrowed(t!("svn-delete")), SvnCommitTarget::Delete(*index)),
-                (Cow::Borrowed(t!("svn-revert")), SvnCommitTarget::Revert(*index)),
+                (
+                    Cow::Borrowed(t!("svn-delete")),
+                    SvnCommitTarget::Delete(*index),
+                ),
+                (
+                    Cow::Borrowed(t!("svn-revert")),
+                    SvnCommitTarget::Revert(*index),
+                ),
             ],
         };
         let mut right = rect.right() - 8.0;
         for (label, target) in buttons {
             let w = frame.measure(Font::ui(size), &label) + 10.0;
             let button = Rect::new(right - w, cy - 11.0, w, 22.0);
-            frame.rect_clipped(button,  4.0,  p.hover,  clip);
+            frame.rect_clipped(button, 4.0, p.hover, clip);
             ui_text(frame, app, button.x + 5.0, rect, &label, p.text, clip);
             app.hits.svn_commit.push((button, target));
             right = button.x - 6.0;
@@ -512,11 +546,23 @@ fn draw_footer(
     app.svn.commit.message_lines = wrap.lines();
     app.svn.commit.message = field;
 
-    let key = if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" };
+    let key = if cfg!(target_os = "macos") {
+        "⌘↩"
+    } else {
+        "Ctrl+Enter"
+    };
     let placeholder = t!("svn-commit-placeholder", key = key);
     let mut field = std::mem::take(&mut app.svn.commit.message);
     let caret = frame.within(parts.card, |frame| {
-        draw_area_field(app, frame, parts.message, &mut field, wrap, &placeholder, focused)
+        draw_area_field(
+            app,
+            frame,
+            parts.message,
+            &mut field,
+            wrap,
+            &placeholder,
+            focused,
+        )
     });
     app.svn.commit.message = field;
     // 卡片整体响应点击。命中的查找取第一个匹配的区域，因此提交按钮必须排在整张卡片
@@ -569,7 +615,9 @@ fn draw_footer(
     );
     // 提交按钮的命中区域排在整张卡片之前（见上）：点按钮命中按钮，点其余区域命中卡片。
     app.hits.svn_commit.push((button, SvnCommitTarget::Commit));
-    app.hits.svn_commit.push((parts.card, SvnCommitTarget::Message));
+    app.hits
+        .svn_commit
+        .push((parts.card, SvnCommitTarget::Message));
     caret
 }
 

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::discover;
 use super::parse;
 use super::time;
-use super::{map_blame_lines, SvnStatus};
+use super::{SvnStatus, map_blame_lines};
 use crate::git::{Blame, BlameCommit, Change, Commit, Entry};
 use crate::test_util::scratch;
 
@@ -89,11 +89,7 @@ fn status_ignored_externals_and_leftovers() {
     assert_eq!(status.ignored, vec![root.join("build.log")]);
     assert_eq!(status.externals, vec![root.join("ext")]);
     assert!(!status.entries.iter().any(|entry| {
-        entry
-            .path
-            .to_string_lossy()
-            .ends_with(".mine")
-            .to_owned()
+        entry.path.to_string_lossy().ends_with(".mine").to_owned()
             || entry.path.to_string_lossy().ends_with(".r119")
     }));
     // 路径按 root 换成绝对路径。
@@ -150,7 +146,12 @@ fn log_page_fields_and_paging() {
     let page = parse::log(xml.as_bytes(), 3).expect("解析失败");
     assert_eq!(page.commits.len(), 2);
     assert_eq!(page.next_from, None);
-    let Commit { oid, author, subject, .. } = &page.commits[0];
+    let Commit {
+        oid,
+        author,
+        subject,
+        ..
+    } = &page.commits[0];
     assert_eq!(oid, "121");
     assert_eq!(author, "me");
     assert_eq!(subject, "第一行说明");
@@ -180,15 +181,15 @@ fn log_files_strip_url_prefix() {
 </log>
 "#;
     let root = PathBuf::from("C:/wc");
-    let files = parse::log_files(xml.as_bytes(), &root, "https://svn.example.com/repo/trunk", "https://svn.example.com/repo");
+    let files = parse::log_files(
+        xml.as_bytes(),
+        &root,
+        "https://svn.example.com/repo/trunk",
+        "https://svn.example.com/repo",
+    );
     let names: Vec<(String, Change)> = files
         .iter()
-        .map(|file| {
-            (
-                file.path.to_string_lossy().replace('\\', "/"),
-                file.change,
-            )
-        })
+        .map(|file| (file.path.to_string_lossy().replace('\\', "/"), file.change))
         .collect();
     assert_eq!(
         names,
@@ -352,13 +353,13 @@ fn blame_map_replaced_lines_and_mismatch() {
 #[test]
 fn time_parsing_and_formatting() {
     assert_eq!(time::parse_svn_date("1970-01-01T00:00:00.000000Z"), Some(0));
-    assert_eq!(
-        time::parse_svn_date("1970-01-02T00:00:00Z"),
-        Some(86_400)
-    );
+    assert_eq!(time::parse_svn_date("1970-01-02T00:00:00Z"), Some(86_400));
     // 与公历算法互逆：2026-11-27 的天数从互逆推出，再核对时刻。
     let days = super::time::days_from_civil(2026, 11, 27);
-    assert_eq!(time::parse_svn_date("2026-11-27T12:34:56.789012Z"), Some(days * 86_400 + 45_296));
+    assert_eq!(
+        time::parse_svn_date("2026-11-27T12:34:56.789012Z"),
+        Some(days * 86_400 + 45_296)
+    );
     let (y, m, d) = time::civil_from_days(days);
     assert_eq!((y, m, d), (2026, 11, 27));
     assert_eq!(time::local_text(0, 28_800), "1970-01-01 08:00");

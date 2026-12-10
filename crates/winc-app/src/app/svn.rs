@@ -14,12 +14,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use winc_editor::DocumentId;
 use winc_editor::format::Cancel;
 use winc_editor::git::Change;
 use winc_editor::shell::Shell;
 use winc_editor::svn::{self, Svn, SvnStatus};
 use winc_i18n::t;
-use winc_editor::DocumentId;
 
 use super::{App, Focus, UserEvent};
 
@@ -554,8 +554,11 @@ impl App {
         let Some(folder) = self.editor.root().filter(|_| self.svn_enabled()) else {
             return;
         };
-        let inside =
-            dir.starts_with(folder) || self.extra_folders().iter().any(|extra| dir.starts_with(extra));
+        let inside = dir.starts_with(folder)
+            || self
+                .extra_folders()
+                .iter()
+                .any(|extra| dir.starts_with(extra));
         if !inside {
             return;
         }
@@ -677,9 +680,11 @@ impl App {
     /// 当前工作副本的 `.svn` 是否在可靠的目录监视范围内：工作副本根位于监视的目录中。
     pub(in crate::app) fn svn_watched(&self) -> bool {
         let watcher = (self.disk.watcher.as_ref()).filter(|w| w.reliable());
-        watcher.zip(self.svn.root.as_deref()).is_some_and(|(w, root)| {
-            root.starts_with(w.root()) && winc_backend::fs::is_dir(root.join(".svn"))
-        })
+        watcher
+            .zip(self.svn.root.as_deref())
+            .is_some_and(|(w, root)| {
+                root.starts_with(w.root()) && winc_backend::fs::is_dir(root.join(".svn"))
+            })
     }
 
     /// 工作副本中的文件变化后刷新状态：`rescan` 或 `.svn` 中的变化全量刷新，其余只刷新状态。
@@ -708,5 +713,4 @@ impl App {
             self.svn_refresh();
         }
     }
-
 }

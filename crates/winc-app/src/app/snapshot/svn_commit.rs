@@ -48,15 +48,16 @@ fn svn_commit_app(name: &str) -> (App, PathBuf) {
 }
 
 /// 打开一个假的 SVN 工作副本并注入手工构造的状态；条目按工作副本根目录 `root` 构造。
-fn svn_commit_app_with(
-    name: &str,
-    entries: impl FnOnce(&Path) -> Vec<Entry>,
-) -> (App, PathBuf) {
+fn svn_commit_app_with(name: &str, entries: impl FnOnce(&Path) -> Vec<Entry>) -> (App, PathBuf) {
     let dir = sample_folder(name);
     std::fs::create_dir_all(dir.join(".svn")).unwrap();
     let mut app = app_with(&dir, false);
     app.settings_toggle(Setting::SvnModule);
-    let root = app.svn.root.clone().expect("含 `.svn` 的目录应被认出为工作副本");
+    let root = app
+        .svn
+        .root
+        .clone()
+        .expect("含 `.svn` 的目录应被认出为工作副本");
     let status = SvnStatus {
         revision: Some("120".into()),
         entries: entries(&root),
@@ -106,7 +107,10 @@ fn the_commit_tab_opens_the_svn_commit_view() {
     assert!(app.svn_commit_shown());
     paint(&mut app);
     let (conflicted, changed, unversioned) = app.svn_commit_rows();
-    assert_eq!((conflicted.len(), changed.len(), unversioned.len()), (1, 1, 1));
+    assert_eq!(
+        (conflicted.len(), changed.len(), unversioned.len()),
+        (1, 1, 1)
+    );
     for target in [
         SvnCommitTarget::Pick(0),
         SvnCommitTarget::Commit,
@@ -268,7 +272,10 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .find(|(_, t)| matches!(t, SvnCommitTarget::OpenFile(0)))
         .unwrap()
         .0;
-    right_click(&mut app, (conflicted.x + 20.0, conflicted.y + conflicted.h / 2.0));
+    right_click(
+        &mut app,
+        (conflicted.x + 20.0, conflicted.y + conflicted.h / 2.0),
+    );
     let commands = menu_commands(&app);
     assert_eq!(commands.len(), 4, "冲突行应有一项差异和三项解决");
     assert_eq!(commands[0].0, MenuCommand::SvnShowDiff);
@@ -278,6 +285,9 @@ fn the_change_list_takes_keys_and_a_context_menu() {
     // 「留我」复用文件行的处理：就地发起解决（测试中后台任务就地执行，不 panic 即通过）。
     app.run_menu_command(MenuCommand::SvnResolve("mine-conflict"));
 
+    // 未纳入版本控制的行在列表末尾：CI 的渲染度量与本机不同时列表会溢出，行被裁剪出命中表；
+    // 滚到底让末组行可见（内容放得下时 max_scroll 为 0，滚动值被钳制，布局不变）。
+    app.svn.commit.scroll = 1.0e6;
     paint(&mut app);
     let untracked = app
         .hits
@@ -286,7 +296,10 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .find(|(_, t)| matches!(t, SvnCommitTarget::OpenFile(2)))
         .unwrap()
         .0;
-    right_click(&mut app, (untracked.x + 20.0, untracked.y + untracked.h / 2.0));
+    right_click(
+        &mut app,
+        (untracked.x + 20.0, untracked.y + untracked.h / 2.0),
+    );
     let commands = menu_commands(&app);
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0].0, MenuCommand::SvnAddFile);
@@ -324,8 +337,16 @@ fn the_last_commit_row_offers_undo_and_view() {
     // 提交成功收尾（与 `poll_svn_operation` 收到 `Committed` 相同）：记下修订版本与说明首行。
     app.svn.commit.message.insert("修复崩溃");
     app.svn_commit_finished(Ok(Some("123".into())));
-    let last = app.svn.commit.last.as_ref().expect("提交成功应记下上次提交");
-    assert_eq!((last.revision.as_str(), last.subject.as_str()), ("123", "修复崩溃"));
+    let last = app
+        .svn
+        .commit
+        .last
+        .as_ref()
+        .expect("提交成功应记下上次提交");
+    assert_eq!(
+        (last.revision.as_str(), last.subject.as_str()),
+        ("123", "修复崩溃")
+    );
     paint(&mut app);
     assert!(app.svn_commit_parts().last.is_some());
     assert!(
@@ -568,9 +589,13 @@ fn the_editor_menu_offers_blame_and_annotate_for_svn_files() {
     });
     let file = dir.join("src").join("util.py");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, "def f():
+    std::fs::write(
+        &file,
+        "def f():
     return 1
-").unwrap();
+",
+    )
+    .unwrap();
     app.open_path(&file);
     paint(&mut app);
 

@@ -672,24 +672,6 @@ fn program_status_marks_the_tab() {
     let dir = sample_folder("terminal-status");
     let mut app = app_with(&dir.join("short.rs"), false);
     show_terminal(&mut app, "$ ");
-    // 有未保存的修改时磁盘上的文件被其他程序修改：冲突卡片。
-    app.run(Command::Insert("// mine\n".into()));
-    std::fs::write(&file, "fn theirs() {}\n").unwrap();
-    let later = SystemTime::now() + Duration::from_secs(1);
-    (std::fs::File::options().write(true).open(&file).unwrap())
-        .set_modified(later)
-        .unwrap();
-    app.apply_changes(winc_editor::Changes {
-        paths: vec![file.clone()],
-        rescan: false,
-        git: false,
-        svn: false,
-    });
-    app.run_action(crate::keymap::Action::MaximizeTerminal);
-    assert_eq!(app.layout.editor.w, 0.0);
-    let message = "已复制路径：/tmp/winc/terminal-max-notice/short.rs";
-    app.notify(crate::app::NoticeKind::Done, message);
-    paint(&mut app);
     add_tab(&mut app, "zsh", "$ ");
     app.terminal.active = 0;
     app.window.focused = true;

@@ -38,9 +38,7 @@ impl App {
             if self.on_sidebar_splitter(x, y) {
                 return None;
             }
-            return Some(
-                hit(&self.hits.svn_commit, x, y).map_or(Hover::None, Hover::SvnCommit),
-            );
+            return Some(hit(&self.hits.svn_commit, x, y).map_or(Hover::None, Hover::SvnCommit));
         }
 
         // 提交视图：输入框之外按绘制时记下的位置找。

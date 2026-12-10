@@ -369,7 +369,11 @@ impl App {
         }
         let path = doc.path.as_deref()?;
         self.repo_of(path).or_else(|| {
-            let root = self.svn.root.as_deref().filter(|root| path.starts_with(root))?;
+            let root = self
+                .svn
+                .root
+                .as_deref()
+                .filter(|root| path.starts_with(root))?;
             Some((root.to_path_buf(), path.to_path_buf()))
         })
     }
@@ -378,10 +382,12 @@ impl App {
     /// 没读到时按已跟踪算。SVN 工作副本按状态中的未跟踪条目和忽略列表判断。
     fn blame_untracked(&self, root: &Path, path: &Path) -> bool {
         // SVN 工作副本（且不是 Git 仓库）按自己的状态判断。
-        if self.svn.root.as_deref() == Some(root)
-            && self.git.root.as_deref() != Some(root)
-        {
-            return self.svn.decorations.get(path).is_some_and(|&c| c == Change::Untracked)
+        if self.svn.root.as_deref() == Some(root) && self.git.root.as_deref() != Some(root) {
+            return self
+                .svn
+                .decorations
+                .get(path)
+                .is_some_and(|&c| c == Change::Untracked)
                 || self.svn.is_ignored(path);
         }
         let check = |status: &winc_editor::git::Status| {

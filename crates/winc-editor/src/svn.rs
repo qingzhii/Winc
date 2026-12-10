@@ -30,8 +30,8 @@ use winc_core::diff::{self, LineHunk};
 use winc_i18n::t;
 
 use crate::git::{Blame, BlameCommit, Change, Commit, CommitFile, Entry};
-use crate::tools::shell::process::{self, Cancel, RunError, Watch};
 use crate::tools::shell::Shell;
+use crate::tools::shell::process::{self, Cancel, RunError, Watch};
 
 /// `svn status` 最长的运行时间（30 秒）：大工作副本上第一次运行需要数秒，超过视为失去响应。
 pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -184,8 +184,13 @@ impl Svn {
         };
         let mut command = Command::new(&found);
         command.arg("--version").arg("--quiet");
-        let output = process::run(&mut command, Vec::new(), crate::git::PROBE_TIMEOUT, &Cancel::default())
-            .map_err(|_| t!("svn-unavailable-not-installed").to_owned())?;
+        let output = process::run(
+            &mut command,
+            Vec::new(),
+            crate::git::PROBE_TIMEOUT,
+            &Cancel::default(),
+        )
+        .map_err(|_| t!("svn-unavailable-not-installed").to_owned())?;
         let version = parse::version(&String::from_utf8_lossy(&output.stdout));
         if let Some(version) = version.filter(|v| *v < MINIMUM_VERSION) {
             return Err(t!(
@@ -230,12 +235,12 @@ impl Svn {
         let mut status = parse::status(&status.stdout, root)?;
         if let Ok(info) = &info
             && info.status.success()
-                && let Some((revision, url, repository)) = parse::info(&info.stdout)
-            {
-                status.revision.get_or_insert(revision);
-                status.url.get_or_insert(url);
-                status.repository.get_or_insert(repository);
-            }
+            && let Some((revision, url, repository)) = parse::info(&info.stdout)
+        {
+            status.revision.get_or_insert(revision);
+            status.url.get_or_insert(url);
+            status.repository.get_or_insert(repository);
+        }
         // 未跟踪的目录：`svn` 把整个目录当一个条目（其中的文件不再列出），绘制时不查文件系统，
         // 在这里记下哪些是目录。
         let untracked: Vec<(usize, PathBuf)> = status
@@ -252,7 +257,9 @@ impl Svn {
         status.unresolved = status
             .entries
             .iter()
-            .filter(|entry| entry.conflicted() && crate::git::merge::file_has_conflicts(&entry.path))
+            .filter(|entry| {
+                entry.conflicted() && crate::git::merge::file_has_conflicts(&entry.path)
+            })
             .map(|entry| entry.path.clone())
             .collect();
         Ok(status)
@@ -448,7 +455,13 @@ impl Svn {
         for batch in revisions.chunks(parse::BLAME_DATE_BATCH) {
             let mut command = self.command(root);
             command.args(["log", "--xml", "-r"]);
-            command.arg(batch.iter().map(|r| format!("r{r}")).collect::<Vec<_>>().join(","));
+            command.arg(
+                batch
+                    .iter()
+                    .map(|r| format!("r{r}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
             if let Ok(output) = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
                 && output.status.success()
             {

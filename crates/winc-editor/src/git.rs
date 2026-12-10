@@ -22,10 +22,10 @@ mod remote;
 mod sync;
 mod web;
 
+pub use crate::status::{Change, Entry};
 pub use branch::BranchDeleted;
 pub use commit::RecentHistory;
 pub use contents::VersionContent;
-pub use crate::status::{Change, Entry};
 pub use ignore_rules::{IgnoreFile, add_ignore_rule};
 pub use output::{on_output, output_since, output_snapshot, output_text};
 pub use pending::{FilePatch, PatchLimits, PendingPatch};

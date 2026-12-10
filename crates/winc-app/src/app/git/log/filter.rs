@@ -244,7 +244,10 @@ impl App {
                 view.restart(Some(root), Vec::new());
                 view.query.path = Some(path.to_path_buf());
                 set_scroll_line(
-                    self.git.panel.doc_mut(&mut self.editor, id).expect("刚打开的日志标签"),
+                    self.git
+                        .panel
+                        .doc_mut(&mut self.editor, id)
+                        .expect("刚打开的日志标签"),
                     0.0,
                 );
             }

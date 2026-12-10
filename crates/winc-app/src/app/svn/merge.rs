@@ -15,8 +15,8 @@ use winc_editor::DocumentId;
 use winc_editor::git::merge::{self, Conflict};
 use winc_i18n::t;
 
-use crate::app::scroll::set_scroll_line;
 use crate::app::App;
+use crate::app::scroll::set_scroll_line;
 
 /// 冲突标记识别的状态。
 #[derive(Default)]

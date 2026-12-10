@@ -146,8 +146,12 @@ impl App {
         let git_panel = self.git_panel_button();
         let notices = self.notices.missed().is_some();
         let branch = self.git.status.as_ref().is_some_and(|s| s.head.is_some());
-        let svn_revision =
-            self.svn_vcs_active() && self.svn.status.as_ref().is_some_and(|s| s.revision.is_some());
+        let svn_revision = self.svn_vcs_active()
+            && self
+                .svn
+                .status
+                .as_ref()
+                .is_some_and(|s| s.revision.is_some());
         let preview = self.editor.active().is_some_and(|d| d.can_preview());
         let browser = self.browser_page().is_some();
         let run_file = self.may_run_active_file();

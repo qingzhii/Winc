@@ -838,9 +838,7 @@ impl App {
         // SVN 工作副本的日志按修订版本分页；`pages` 记录每一代的下一页起点。
         if self.log_is_svn(&root) {
             let (from, drop_n) = match self.git.log.pages.get(&id) {
-                Some((generation, from)) if *generation == request.generation => {
-                    (from.clone(), 0)
-                }
+                Some((generation, from)) if *generation == request.generation => (from.clone(), 0),
                 // 代已更新（重新读取）：丢弃请求中已读过的条数，从最新开始。
                 _ => (None, request.skip),
             };
@@ -855,7 +853,13 @@ impl App {
                 let cancel = Cancel::default();
                 let result = match tool {
                     Ok(svn) => svn
-                        .log_page(&root, from.as_deref(), drop_n + request.max, &filter, &cancel)
+                        .log_page(
+                            &root,
+                            from.as_deref(),
+                            drop_n + request.max,
+                            &filter,
+                            &cancel,
+                        )
                         .map(|page| {
                             // 代已更新时丢弃前 `drop_n` 条；下一页的起点取被丢弃部分
                             // 最后一条的前一个修订版本，取不到时用返回的起点。

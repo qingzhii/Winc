@@ -9,7 +9,6 @@ pub(crate) mod diff;
 pub(crate) mod editor;
 mod fields;
 pub(crate) mod git;
-pub(crate) mod svn;
 pub(crate) mod hits;
 mod hover;
 mod input;
@@ -26,6 +25,7 @@ pub(crate) mod setup;
 #[cfg(test)]
 mod snapshot;
 mod status;
+pub(crate) mod svn;
 pub(crate) mod terminal;
 pub(crate) mod tickets;
 pub(crate) mod vim;
@@ -1063,18 +1063,18 @@ impl App {
             UserEvent::GitStatus => self.poll_git(),
             UserEvent::SvnStatus => self.poll_svn(),
             UserEvent::SvnOperation => self.poll_svn_operation(),
-            UserEvent::SvnRevert(paths) => {
-                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.revert(root, paths, cancel) {
+            UserEvent::SvnRevert(paths) => self.svn_run_paths(paths, |svn, root, paths, cancel| {
+                match svn.revert(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Reverted(Ok(())),
                     Err(e) => crate::app::svn::Operation::Failed(e),
-                })
-            }
-            UserEvent::SvnDelete(paths) => {
-                self.svn_run_paths(paths, |svn, root, paths, cancel| match svn.delete(root, paths, cancel) {
+                }
+            }),
+            UserEvent::SvnDelete(paths) => self.svn_run_paths(paths, |svn, root, paths, cancel| {
+                match svn.delete(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Deleted(Ok(())),
                     Err(e) => crate::app::svn::Operation::Failed(e),
-                })
-            }
+                }
+            }),
             UserEvent::GitContent => self.poll_git_content(),
             UserEvent::GitCombined => self.poll_combined(),
             UserEvent::GitCommit => self.poll_commit(),
