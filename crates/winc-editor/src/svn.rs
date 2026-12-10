@@ -166,6 +166,13 @@ pub struct Svn {
 }
 
 impl Svn {
+    /// `svn` 程序的路径（诊断用：快照测试探测真实 `svn` 在假副本上的行为）。
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+}
+
+impl Svn {
     /// 在用户 shell 的 `PATH` 里找 `svn`（或在 `PATH` 里查找设置的程序），确认它能用、版本够新。
     ///
     /// # Errors

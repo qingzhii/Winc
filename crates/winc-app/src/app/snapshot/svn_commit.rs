@@ -292,14 +292,42 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .iter()
         .find(|(_, t)| matches!(t, SvnCommitTarget::OpenFile(2)))
         .unwrap_or_else(|| {
+            // 探测真实 svn 在这个假副本上到底返回什么（runner 装有 svn 时状态被覆盖的线索）。
+            let probe = winc_editor::svn::Svn::find(app.format.formatter.shell(), None)
+                .map(|svn| {
+                    let mut version = std::process::Command::new(svn.program());
+                    version.arg("--version").arg("--quiet");
+                    let mut command = std::process::Command::new(svn.program());
+                    command
+                        .args(["status", "--xml", "--no-ignore"])
+                        .current_dir(&dir);
+                    let out = command.output();
+                    format!(
+                        "program={:?} version={:?} status={:?}",
+                        svn.program(),
+                        String::from_utf8_lossy(
+                            &version.output().map(|o| o.stdout).unwrap_or_default()
+                        )
+                        .trim(),
+                        out.map(|o| {
+                            (
+                                o.status.code(),
+                                String::from_utf8_lossy(&o.stdout).to_string(),
+                                String::from_utf8_lossy(&o.stderr).to_string(),
+                            )
+                        })
+                    )
+                })
+                .unwrap_or_else(|e| format!("svn 未找到：{e}"));
             panic!(
                 "命中表里没有未跟踪的行：状态条目 {:?}，最近的问题 {:?}，\
-                 没有可用的 svn {}，命中 {:?} 个，视图显示 {}",
+                 没有可用的 svn {}，命中 {:?} 个，视图显示 {}，探测：{}",
                 app.svn.status.as_ref().map(|s| s.entries.len()),
                 app.svn.problem,
                 app.svn.missing,
                 app.hits.svn_commit.len(),
                 app.svn_commit_shown(),
+                probe,
             )
         })
         .0;
