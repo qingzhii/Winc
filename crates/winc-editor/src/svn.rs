@@ -395,7 +395,7 @@ impl Svn {
     /// 输出的顺序；二进制文件为 `None`（git 的 [`crate::git::CommitFile::lines`] 同款语义）。
     ///
     /// `svn diff -c <revision> --internal-diff` 对整个工作副本树一次取齐，不逐个文件往返；
-    /// 输出的解析见 [`parse::diffstat`]。
+    /// 输出的解析见本模块 `parse::diffstat`。
     ///
     /// # Errors
     ///

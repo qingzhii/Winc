@@ -1060,21 +1060,6 @@ impl App {
         self.repo_of(path).is_some()
     }
 
-    /// `path` 是否在当前开启的 SVN 工作副本中（SVN 模块开着且不在 Git 仓库里）。
-    pub(super) fn svn_in_working_copy(&self, path: &Path) -> bool {
-        self.svn_enabled()
-            && self
-                .git
-                .root
-                .as_deref()
-                .is_none_or(|git_root| !path.starts_with(git_root))
-            && self
-                .svn
-                .root
-                .as_deref()
-                .is_some_and(|root| path.starts_with(root))
-    }
-
     /// 返回 `path` 相对于它所在的目录（打开的目录或附加的目录）的路径；不在这些目录内或就是
     /// 目录本身时返回 `None`。
     pub(in crate::app) fn relative_path(&self, path: &Path) -> Option<String> {

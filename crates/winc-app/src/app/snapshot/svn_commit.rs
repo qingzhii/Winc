@@ -294,7 +294,17 @@ fn the_change_list_takes_keys_and_a_context_menu() {
         .svn_commit
         .iter()
         .find(|(_, t)| matches!(t, SvnCommitTarget::OpenFile(2)))
-        .unwrap()
+        .unwrap_or_else(|| {
+            panic!(
+                "命中表里没有未跟踪的行：状态条目 {:?}，命中 {:?} 个，视图显示 {}，\
+                 列表高 {:?}，内容高 {}",
+                app.svn.status.as_ref().map(|s| s.entries.len()),
+                app.hits.svn_commit.len(),
+                app.svn_commit_shown(),
+                app.svn_commit_parts().list.h,
+                app.svn_commit_content_high(),
+            )
+        })
         .0;
     right_click(
         &mut app,

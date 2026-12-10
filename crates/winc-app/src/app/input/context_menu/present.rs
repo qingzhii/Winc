@@ -4,7 +4,6 @@ use winc_editor::git::Ref;
 use winc_i18n::t;
 
 use crate::app::preview::images::is_picture_file;
-use crate::app::svn::commit::SvnCommitTarget;
 
 use super::*;
 
@@ -226,26 +225,6 @@ impl App {
         };
 
         self.open_context_menu(target, (x, y));
-    }
-
-    /// 右键点在 SVN 提交视图的一个文件行上：选中它（焦点给列表），返回状态条目的下标。
-    fn svn_commit_context_target(&mut self, x: f32, y: f32) -> Option<usize> {
-        if !self.svn_commit_shown() {
-            return None;
-        }
-        let index = match hit(&self.hits.svn_commit, x, y)? {
-            SvnCommitTarget::OpenFile(i)
-            | SvnCommitTarget::Pick(i)
-            | SvnCommitTarget::Revert(i)
-            | SvnCommitTarget::Delete(i)
-            | SvnCommitTarget::Add(i)
-            | SvnCommitTarget::Resolve(i, _) => i,
-            _ => return None,
-        };
-        self.svn.status.as_ref()?.entries.get(index)?;
-        self.focus = Focus::CommitList;
-        self.svn.commit.selected = self.svn_commit_row_at(index);
-        Some(index)
     }
 
     /// 返回右键点击的最近列表条目。
@@ -717,8 +696,7 @@ impl App {
                         MenuEntry::Item(MenuCommand::MergeBlame(part), true),
                     ]);
                 }
-                // Git 仓库：最后是所选代码的历史和「逐行追溯」开关。
-                // SVN 工作副本（SVN 模块开着）：只有「逐行追溯」开关。
+                // Git 仓库：末尾加所选代码的历史与「逐行追溯」；SVN 工作副本只有后者。
                 let in_svn = doc
                     .path
                     .as_deref()
@@ -731,8 +709,6 @@ impl App {
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
                     ]);
                 } else if in_svn {
-                    // 「逐行追溯」就是行号栏的 Annotate（IDEA 同款）：每一行标注作者、时间，
-                    // 左侧一道按新旧深浅的色条。
                     menu.extend([
                         MenuEntry::Separator,
                         MenuEntry::Item(MenuCommand::ToggleBlame, true),
@@ -1089,35 +1065,7 @@ impl App {
                 }
                 menu
             }
-            // SVN 提交视图：菜单项按该文件的变化过滤（冲突三项解决、未跟踪加入、其余还原、
-            // 标记删除）；命令经 `press_svn_commit` 复用文件行的处理。
-            MenuTarget::SvnCommitFile(index) => {
-                let change = self
-                    .svn
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.entries.get(*index))
-                    .and_then(|e| e.unstaged);
-                use MenuCommand::SvnResolve;
-                use winc_editor::git::Change;
-                match change {
-                    Some(Change::Conflicted) => vec![
-                        MenuEntry::Item(MenuCommand::SvnShowDiff, true),
-                        MenuEntry::Separator,
-                        MenuEntry::Item(SvnResolve("mine-conflict"), true),
-                        MenuEntry::Item(SvnResolve("theirs-conflict"), true),
-                        MenuEntry::Item(SvnResolve("working"), true),
-                    ],
-                    Some(Change::Untracked) => vec![MenuEntry::Item(MenuCommand::SvnAddFile, true)],
-                    Some(_) => vec![
-                        MenuEntry::Item(MenuCommand::SvnShowDiff, true),
-                        MenuEntry::Separator,
-                        MenuEntry::Item(MenuCommand::SvnRevertFile, true),
-                        MenuEntry::Item(MenuCommand::SvnDeleteFile, true),
-                    ],
-                    None => vec![],
-                }
-            }
+            MenuTarget::SvnCommitFile(index) => self.svn_commit_file_menu(*index),
             MenuTarget::Repository(root) => repository_menu(self.relative_path(root).is_some()),
             MenuTarget::SearchResult(path, m) => {
                 let g = &self.panels.global;

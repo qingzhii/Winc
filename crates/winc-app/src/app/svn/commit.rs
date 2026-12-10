@@ -850,4 +850,71 @@ impl App {
         }
         self.request_redraw();
     }
+
+    /// `path` 是否在当前开启的 SVN 工作副本中（SVN 模块开着且不在 Git 仓库里）。
+    pub(in crate::app) fn svn_in_working_copy(&self, path: &Path) -> bool {
+        self.svn_enabled()
+            && self
+                .git
+                .root
+                .as_deref()
+                .is_none_or(|git_root| !path.starts_with(git_root))
+            && self
+                .svn
+                .root
+                .as_deref()
+                .is_some_and(|root| path.starts_with(root))
+    }
+
+    /// 右键点在 SVN 提交视图的一个文件行上：选中它（焦点给列表），返回状态条目的下标。
+    pub(in crate::app) fn svn_commit_context_target(&mut self, x: f32, y: f32) -> Option<usize> {
+        if !self.svn_commit_shown() {
+            return None;
+        }
+        let index = match crate::layout::hit(&self.hits.svn_commit, x, y)? {
+            SvnCommitTarget::OpenFile(i)
+            | SvnCommitTarget::Pick(i)
+            | SvnCommitTarget::Revert(i)
+            | SvnCommitTarget::Delete(i)
+            | SvnCommitTarget::Add(i)
+            | SvnCommitTarget::Resolve(i, _) => i,
+            _ => return None,
+        };
+        self.svn.status.as_ref()?.entries.get(index)?;
+        self.focus = Focus::CommitList;
+        self.svn.commit.selected = self.svn_commit_row_at(index);
+        Some(index)
+    }
+
+    /// SVN 提交视图的文件菜单：菜单项按该文件的变化过滤（冲突三项解决、未跟踪加入、
+    /// 其余还原、标记删除）；命令经 `press_svn_commit` 复用文件行的处理。
+    pub(in crate::app) fn svn_commit_file_menu(
+        &self,
+        index: usize,
+    ) -> Vec<crate::app::input::context_menu::MenuEntry> {
+        use crate::app::input::context_menu::{MenuCommand, MenuEntry};
+        let change = self
+            .svn
+            .status
+            .as_ref()
+            .and_then(|s| s.entries.get(index))
+            .and_then(|e| e.unstaged);
+        match change {
+            Some(Change::Conflicted) => vec![
+                MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                MenuEntry::Separator,
+                MenuEntry::Item(MenuCommand::SvnResolve("mine-conflict"), true),
+                MenuEntry::Item(MenuCommand::SvnResolve("theirs-conflict"), true),
+                MenuEntry::Item(MenuCommand::SvnResolve("working"), true),
+            ],
+            Some(Change::Untracked) => vec![MenuEntry::Item(MenuCommand::SvnAddFile, true)],
+            Some(_) => vec![
+                MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                MenuEntry::Separator,
+                MenuEntry::Item(MenuCommand::SvnRevertFile, true),
+                MenuEntry::Item(MenuCommand::SvnDeleteFile, true),
+            ],
+            None => vec![],
+        }
+    }
 }
