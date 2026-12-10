@@ -285,9 +285,6 @@ fn the_change_list_takes_keys_and_a_context_menu() {
     // 「留我」复用文件行的处理：就地发起解决（测试中后台任务就地执行，不 panic 即通过）。
     app.run_menu_command(MenuCommand::SvnResolve("mine-conflict"));
 
-    // 未纳入版本控制的行在列表末尾：CI 的渲染度量与本机不同时列表会溢出，行被裁剪出命中表；
-    // 滚到底让末组行可见（内容放得下时 max_scroll 为 0，滚动值被钳制，布局不变）。
-    app.svn.commit.scroll = 1.0e6;
     paint(&mut app);
     let untracked = app
         .hits

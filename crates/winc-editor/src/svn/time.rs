@@ -56,8 +56,8 @@ pub(super) fn utc_offset() -> i64 {
         // SAFETY: 调用成功时结构体已初始化。
         #[allow(unsafe_code)]
         let tm = unsafe { tm.assume_init() };
-        // `tm_gmtoff` 是 `c_long`：64 位平台上就是 `i64`，32 位上经这里的转换拓宽。
-        tm.tm_gmtoff as i64
+        // `tm_gmtoff` 是 `c_long`，支持的 unix 目标都是 64 位（即 `i64`），直接返回。
+        tm.tm_gmtoff
     }
     #[cfg(windows)]
     {

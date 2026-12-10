@@ -229,7 +229,7 @@ impl Svn {
         info_command.args(["info", "--xml"]);
         let info = process::run(&mut info_command, Vec::new(), STATUS_TIMEOUT, cancel);
         let status = status.map_err(|e| failure(e, t!("svn-status-unreadable")))?;
-        if !status.status.success() {
+        if !status.status.success() || is_not_a_working_copy(&status.stderr) {
             return Err(stderr_message(&status.stderr, t!("svn-status-unreadable")));
         }
         let mut status = parse::status(&status.stdout, root)?;
@@ -300,7 +300,7 @@ impl Svn {
             .arg(slash(root, path)?);
         let output = process::run(&mut command, Vec::new(), CAT_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(output.stdout)
@@ -348,7 +348,7 @@ impl Svn {
         }
         let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         parse::log(&output.stdout, max)
@@ -385,7 +385,7 @@ impl Svn {
         command.arg(revision);
         let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(parse::log_files(&output.stdout, root, url, repository))
@@ -411,7 +411,7 @@ impl Svn {
         command.arg(revision);
         let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(parse::diffstat(&output.stdout, root))
@@ -440,7 +440,7 @@ impl Svn {
             .arg(slash(root, path)?);
         let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         let mut blame = parse::blame(&output.stdout);
@@ -510,7 +510,7 @@ impl Svn {
             watch,
             t!("svn-update-failed"),
         )?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-update-failed")));
         }
         Ok(parse::updated_revision(&output.stdout))
@@ -546,7 +546,7 @@ impl Svn {
             watch,
             t!("svn-run-failed"),
         )?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(parse::committed_revision(&output.stdout))
@@ -581,7 +581,7 @@ impl Svn {
             watch,
             t!("svn-run-failed"),
         )?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -600,7 +600,7 @@ impl Svn {
         }
         let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -619,7 +619,7 @@ impl Svn {
         }
         let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -638,7 +638,7 @@ impl Svn {
         }
         let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -664,7 +664,7 @@ impl Svn {
         }
         let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -680,7 +680,7 @@ impl Svn {
         command.arg("cleanup");
         let output = process::run(&mut command, Vec::new(), NETWORK_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() {
+        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(())
@@ -799,6 +799,14 @@ fn failure(error: RunError, fallback: &'static str) -> String {
         RunError::Spawn(e) => t!("svn-run-spawn-failed", error = e.to_string()),
         _ => fallback.to_owned(),
     }
+}
+
+/// svn 是否报了「不是工作副本」（警告 `W155007`/错误 `E155007`）。
+///
+/// `svn status`、`svn resolve` 等命令对这种目录**退出码仍为 0**，只在 stderr 记一条警告；
+/// 只看退出码会把无效的工作副本误判成「干净、没有改动」（警告的编号在各语言里不变）。
+fn is_not_a_working_copy(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).contains("155007")
 }
 
 /// 从 stderr 取用户可读的原因；取不到时用 `fallback`。
