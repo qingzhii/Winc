@@ -53,6 +53,11 @@ fn svn_commit_app_with(name: &str, entries: impl FnOnce(&Path) -> Vec<Entry>) ->
     std::fs::create_dir_all(dir.join(".svn")).unwrap();
     let mut app = app_with(&dir, false);
     app.settings_toggle(Setting::SvnModule);
+    // 把 `svn` 程序指到一个不存在的地方并清掉已找到的工具：有的机器（CI 的 runner）装着
+    // 可用的 `svn`，刷新状态会真的运行它并把注入的状态覆盖掉；查找必定失败时注入的状态
+    // 在整个测试期间原样保留，与机器无关。
+    app.config.svn_path = Some("winc-snapshot-no-svn".into());
+    app.svn.tool.forget();
     let root = app
         .svn
         .root
