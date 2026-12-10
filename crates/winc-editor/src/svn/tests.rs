@@ -7,7 +7,7 @@ use super::discover;
 use super::parse;
 use super::time;
 use super::{SvnStatus, map_blame_lines};
-use crate::git::{Blame, BlameCommit, Change, Commit, Entry};
+use crate::git::{Blame, BlameCommit, Change, Commit, CommitFile, Entry};
 use crate::test_util::scratch;
 
 /// `svn status --xml --no-ignore` 的输出夹具：git 侧常见的各种状态各一条，含中文路径和
@@ -199,6 +199,42 @@ fn log_files_strip_url_prefix() {
             ("C:/wc/old.rs".to_owned(), Change::Deleted),
         ]
     );
+}
+
+/// 仓库根地址剥不出工作副本地址时（`svn info` 失败、地址缺失），文件按仓库内的完整路径列出，
+/// 不再全部丢弃；主机名的大小写不同不影响换算。
+#[test]
+fn log_files_without_a_usable_prefix_keeps_the_full_paths() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<log>
+<logentry revision="120">
+<author>me</author>
+<date>2026-11-26T08:00:00.000000Z</date>
+<msg>说明</msg>
+<paths>
+<path action="M" kind="file" text-mods="true">/trunk/src/main.rs</path>
+</paths>
+</logentry>
+</log>
+"#;
+    let root = PathBuf::from("C:/wc");
+    let names = |files: &[CommitFile]| -> Vec<String> {
+        files
+            .iter()
+            .map(|file| file.path.to_string_lossy().replace('\\', "/"))
+            .collect()
+    };
+    // 仓库根地址缺失（`svn info` 失败时传空串）：保留仓库内的完整路径。
+    let files = parse::log_files(xml.as_bytes(), &root, "", "");
+    assert_eq!(names(&files), ["C:/wc/trunk/src/main.rs".to_owned()]);
+    // 主机名的大小写写法不同：仍能剥出工作副本内的部分。
+    let files = parse::log_files(
+        xml.as_bytes(),
+        &root,
+        "https://SVN.Example.COM/repo/trunk",
+        "https://svn.example.com/repo",
+    );
+    assert_eq!(names(&files), ["C:/wc/src/main.rs".to_owned()]);
 }
 
 /// `svn diff -c --internal-diff` 的解析：文本文件数 `@@` 块里的 `+`/`-` 行，二进制为 `None`，

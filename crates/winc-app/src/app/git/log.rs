@@ -1076,10 +1076,13 @@ impl App {
         let sender = self.git.log.results.0.clone();
         // SVN 的详情：完整说明和改动的文件各取一次，再对整个修订版本取一次增删统计填进各
         // 个文件（一次往返，不逐个文件）；结果随详情缓存，同一提交不重复计算。
+        // 仓库地址读不到（`svn info` 失败等）时传空串继续：文件列表按仓库内的完整路径显示，
+        // 不能因此掉进 git 的取法——在 SVN 工作副本上 git 只会失败，界面上就一条文件都没有了。
         if self.log_is_svn(&root)
             && let Some(status) = self.svn.status.clone()
-            && let (Some(url), Some(repository)) = (status.url, status.repository)
         {
+            let url = status.url.unwrap_or_default();
+            let repository = status.repository.unwrap_or_default();
             self.spawn_svn(UserEvent::GitLog, move |tool| {
                 let cancel = Cancel::default();
                 let (message, files) = match tool {

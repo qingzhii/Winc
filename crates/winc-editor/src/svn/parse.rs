@@ -178,7 +178,9 @@ pub(super) fn log(xml: &[u8], max: usize) -> Result<LogPage, String> {
 /// 解析单个提交的文件列表（`svn log --xml --verbose -r <revision>`）。
 ///
 /// 条目的路径是仓库内的绝对路径（如 `/trunk/src/main.rs`），按仓库根地址和工作副本地址剥出
-/// 工作副本内的部分，再按 `root` 换成绝对路径；剥不出时跳过。
+/// 工作副本内的部分，再按 `root` 换成绝对路径。两处地址剥不出前缀时（仓库根地址缺失，或与
+/// 工作副本地址的大小写、端口写法对不上），文件保留仓库内的完整路径：列表仍能显示改了哪些
+/// 文件（与其他目录、打不开的文件一并照实列出），只是不再换算成工作副本内的路径。
 pub(super) fn log_files(xml: &[u8], root: &Path, url: &str, repository: &str) -> Vec<CommitFile> {
     let Ok(text) = std::str::from_utf8(xml) else {
         return Vec::new();
@@ -187,10 +189,17 @@ pub(super) fn log_files(xml: &[u8], root: &Path, url: &str, repository: &str) ->
         return Vec::new();
     };
     // 工作副本的地址在仓库内的部分（如 `/trunk`）：条目路径剥掉它就是工作副本内的路径。
-    let prefix = if repository.is_empty() {
-        None
-    } else {
-        url.strip_prefix(repository)
+    // 比较大小写不敏感、忽略结尾的斜杠：地址里主机名的写法大小写两处可能不同。
+    let prefix = {
+        let repository = repository.trim_end_matches('/');
+        let url = url.trim_end_matches('/');
+        (!repository.is_empty()
+            && url.len() >= repository.len()
+            && url
+                .chars()
+                .zip(repository.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b)))
+        .then_some(&url[repository.len()..])
     };
     doc.descendants()
         .filter(|n| n.has_tag_name("path"))
@@ -203,10 +212,14 @@ pub(super) fn log_files(xml: &[u8], root: &Path, url: &str, repository: &str) ->
                 "R" => Change::Replaced,
                 _ => return None,
             };
-            let within = prefix.and_then(|prefix| text.strip_prefix(prefix))?;
-            let name = within.trim_start_matches('/');
+            // 前缀剥得出时按它换算（其他目录的改动跳过）；整个前缀都剥不出（地址缺失或对
+            // 不上）时保留完整路径，列表仍能显示改了哪些文件。
+            let name = match prefix {
+                Some(prefix) => text.strip_prefix(prefix)?.trim_start_matches('/').to_owned(),
+                None => text.trim_start_matches('/').to_owned(),
+            };
             (!name.is_empty()).then(|| CommitFile {
-                path: root.join(relative(name)),
+                path: root.join(relative(&name)),
                 from: None,
                 change,
                 lines: None,
