@@ -229,7 +229,10 @@ impl Svn {
         info_command.args(["info", "--xml"]);
         let info = process::run(&mut info_command, Vec::new(), STATUS_TIMEOUT, cancel);
         let status = status.map_err(|e| failure(e, t!("svn-status-unreadable")))?;
-        if !status.status.success() || is_not_a_working_copy(&status.stderr) {
+        // 不是工作副本时 `svn status` 只往 stderr 记一条警告、退出码仍为 0（警告的编号因
+        // svn 版本而异，W155007/E155036/… 都出现过），干脆以「stderr 有字」为准：健康的
+        // 副本上 `status` 从不写 stderr。否则无效副本会被解析成「干净、没有改动」。
+        if !status.status.success() || !status.stderr.is_empty() {
             return Err(stderr_message(&status.stderr, t!("svn-status-unreadable")));
         }
         let mut status = parse::status(&status.stdout, root)?;
