@@ -65,9 +65,10 @@ jobs:
   remote-servers:
     name: Remote servers
     needs: prepare
-    # 本 fork 在 ubuntu 上交叉构建静态 musl 的 Linux 服务端（rust-lld 无需 sysroot）；
-    # Darwin 服务端需要 Apple 的 SDK，这里不构建（macOS 宿主暂不支持）。
-    runs-on: ubuntu-24.04
+    # 上游在 macOS 上一次构建全部服务端：Linux 的是静态 musl 交叉构建（rust-lld 无需
+    # sysroot），Darwin 的是原生构建（需要 Apple 的 SDK，Linux 交叉不了）。发布清单
+    # （servers.mjs stage/manifest）要求全部 6 个系统，缺一不可。
+    runs-on: macos-latest
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -80,15 +81,20 @@ jobs:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/build-setup
         with:
-          target: x86_64-unknown-linux-musl
+          target: aarch64-apple-darwin
           source-sha: ${{ needs.prepare.outputs.source-sha }}
       - name: Compile remote servers
-        run: cargo xtask server linux
+        run: cargo xtask server
       - name: Check the remote servers
         run: |
           for binary in target/remote-server/winc-server-Linux-x86_64 target/remote-server/winc-server-Linux-aarch64; do
             file -b "$binary" | grep -q '^ELF 64-bit'
           done
+          darwin=target/remote-server/winc-server-Darwin
+          file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
+          file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
+          # 空输入会让服务端立即退出；进程被杀或构建失败不会以 0 退出。
+          "$darwin-arm64" </dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: remote-servers
