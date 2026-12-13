@@ -1165,6 +1165,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
                     t!("svn-tip-resolve-theirs").to_owned()
                 }
                 SvnCommitTarget::Resolve(_, "working") => t!("svn-tip-resolve-working").to_owned(),
+                SvnCommitTarget::ConflictHelp(_) => t!("svn-conflict-external-help").to_owned(),
                 SvnCommitTarget::PrevConflict => with_key(
                     t!("workspace-tip-previous-conflict"),
                     Some(Action::PreviousDifference),

@@ -127,7 +127,9 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         | FormKind::CompareRevision { .. }
         | FormKind::RenameGroup(_)
         | FormKind::LogPath
-        | FormKind::AddRepository => {
+        | FormKind::AddRepository
+        | FormKind::SvnIncoming { .. }
+        | FormKind::SvnPropertyValue { .. } => {
             return draw_question(app, frame, layout);
         }
         FormKind::Clone(_) => return draw_clone(app, frame, layout),
@@ -303,6 +305,10 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     let Some(view) = dialog.kind.view() else {
         return;
     };
+    if matches!(dialog.kind, FormKind::SvnPropertyValue { .. }) {
+        draw_svn_property_value(app, frame, layout, &view.title);
+        return;
+    }
     let (hover, focus, plan) = (dialog.hover, dialog.focus, app.form_plan(dialog));
     let (running, error) = (dialog.running.is_some(), dialog.error.clone());
     let remember = dialog.checkout;
@@ -414,6 +420,97 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         focus_outline(
             frame,
             rect.inset(-2.0, -2.0),
+            RADIUS_ROW + 2.0,
+            p.accent,
+            card,
+        );
+    }
+}
+
+/// Draw a focused multiline editor for versioned Subversion text properties.
+fn draw_svn_property_value(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    layout: &DialogLayout,
+    title: &str,
+) {
+    let palette = std::sync::Arc::clone(&app.palette);
+    let p = &*palette;
+    let Some(mut dialog) = app.overlays.form_dialog.take() else {
+        return;
+    };
+    let card = layout.card;
+    frame.rounded(card, RADIUS_CARD, p.editor_bg);
+    ui_text(
+        frame,
+        app,
+        layout.header.x + SETTINGS_PAD,
+        layout.header,
+        title,
+        p.text,
+        card,
+    );
+    draw_button(
+        frame,
+        p,
+        layout.close,
+        card,
+        dialog.hover == Some(DialogPart::Close),
+        false,
+    );
+    icons::close(frame, center(layout.close), 7.0, p.text_muted, layout.close);
+
+    let area = layout.message.inset(DIALOG_FIELD_INSET, DIALOG_FIELD_INSET);
+    let focused = app.focus == crate::app::Focus::Dialog && dialog.focus == DialogPart::Branch;
+    field_box(app, frame, area, p.editor_bg, focused, false);
+    let wrap = super::fields::wrap_area_field(app, frame, area.w, &mut dialog.name, focused);
+    let caret = super::fields::draw_area_field(
+        app,
+        frame,
+        area,
+        &mut dialog.name,
+        wrap,
+        t!("svn-property-value-placeholder"),
+        focused,
+    );
+    app.overlays.form_dialog = Some(dialog);
+    if caret.is_some() {
+        app.ime.cursor = caret;
+    }
+    draw_action(
+        app,
+        frame,
+        layout.cancel,
+        t!("common-cancel"),
+        false,
+        true,
+        app.overlays.form_dialog.as_ref().and_then(|d| d.hover),
+    );
+    let plan = app
+        .overlays
+        .form_dialog
+        .as_ref()
+        .map(|dialog| app.form_plan(dialog));
+    if let Some(plan) = plan {
+        draw_action(
+            app,
+            frame,
+            layout.confirm,
+            plan.confirm,
+            true,
+            plan.enabled,
+            app.overlays.form_dialog.as_ref().and_then(|d| d.hover),
+        );
+    }
+    if app
+        .overlays
+        .form_dialog
+        .as_ref()
+        .is_some_and(|dialog| dialog.focus == DialogPart::Branch)
+    {
+        focus_outline(
+            frame,
+            area.inset(-2.0, -2.0),
             RADIUS_ROW + 2.0,
             p.accent,
             card,

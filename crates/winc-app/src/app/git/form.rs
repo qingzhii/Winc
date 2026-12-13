@@ -59,6 +59,19 @@ pub(crate) enum FormKind {
     Connect,
     /// 推送或拉取：远程、分支、会送出或带来的提交；推送可一并推送标签，拉取可选变基。
     Transfer(Box<TransferForm>),
+    /// Selectable incoming SVN preview; selected paths are stored by path, never status-row index.
+    SvnIncoming {
+        changes: winc_editor::svn::IncomingChanges,
+        selected: Vec<PathBuf>,
+        request: u64,
+        offset: usize,
+    },
+    /// Multiline editor for a text-valued Subversion property on a captured path.
+    SvnPropertyValue {
+        root: PathBuf,
+        path: PathBuf,
+        name: String,
+    },
 }
 
 /// 推送或拉取对话框的方向。
@@ -116,6 +129,13 @@ impl FormKind {
             FormKind::LogPath => Some(QuestionView::log_path()),
             FormKind::AddRepository => Some(QuestionView::add_repository()),
             FormKind::RenameGroup(_) => Some(QuestionView::rename_group()),
+            FormKind::SvnIncoming {
+                changes,
+                selected,
+                offset,
+                ..
+            } => Some(QuestionView::svn_incoming(changes, selected, *offset)),
+            FormKind::SvnPropertyValue { name, .. } => Some(QuestionView::svn_property_value(name)),
             FormKind::Worktree
             | FormKind::Branch { .. }
             | FormKind::Clone(_)
@@ -511,6 +531,28 @@ impl App {
                     dir: None,
                 }
             }
+            FormKind::SvnIncoming { selected, .. } => FormPlan {
+                problem: None,
+                problem_in: None,
+                confirm: t!("svn-incoming-update-button"),
+                enabled: !selected.is_empty() && dialog.running.is_none(),
+                base: String::new(),
+                base_enabled: false,
+                dir: None,
+            },
+            FormKind::SvnPropertyValue { root, path, .. } => FormPlan {
+                problem: None,
+                problem_in: None,
+                confirm: t!("svn-property-save-button"),
+                enabled: dialog.running.is_none()
+                    && !self.svn.operating
+                    && !self.svn.commit.running
+                    && self.svn.root.as_deref() == Some(root.as_path())
+                    && path.starts_with(root),
+                base: String::new(),
+                base_enabled: false,
+                dir: None,
+            },
             FormKind::RenameGroup(_) => FormPlan {
                 problem: None,
                 problem_in: None,
@@ -736,6 +778,33 @@ impl App {
             self.compare_log_with_revision(commit, revision);
             return;
         }
+        if let FormKind::SvnPropertyValue { root, path, name } = &dialog.kind {
+            let (root, path, name, value) = (
+                root.clone(),
+                path.clone(),
+                name.clone(),
+                dialog.name.text().to_owned(),
+            );
+            self.svn_set_property(root, path, name, value);
+            return;
+        }
+        if let FormKind::SvnIncoming {
+            changes,
+            selected,
+            request,
+            ..
+        } = &dialog.kind
+        {
+            let root = self.svn.root.clone();
+            let revision = changes.revision.clone();
+            let paths = selected.clone();
+            let request = *request;
+            self.close_form_dialog();
+            if let Some(root) = root {
+                self.svn_confirm_incoming_update(root, request, paths, revision);
+            }
+            return;
+        }
         if let FormKind::RenameGroup(folder) = &dialog.kind {
             let (folder, name) = (folder.clone(), dialog.name.text().to_owned());
             self.close_form_dialog();
@@ -784,7 +853,9 @@ impl App {
             | FormKind::CompareRevision { .. }
             | FormKind::RenameGroup(_)
             | FormKind::LogPath
-            | FormKind::AddRepository => {}
+            | FormKind::AddRepository
+            | FormKind::SvnIncoming { .. }
+            | FormKind::SvnPropertyValue { .. } => {}
             FormKind::Clone(_) => self.submit_clone(),
             FormKind::Transfer(form) => {
                 let remote = dialog.base.clone().unwrap_or_else(|| form.remote.clone());
@@ -845,6 +916,25 @@ impl App {
             return Vec::new();
         };
         let plan = self.form_plan(dialog);
+        if matches!(dialog.kind, FormKind::SvnPropertyValue { .. }) {
+            return vec![DialogPart::Branch, DialogPart::Cancel, DialogPart::Confirm];
+        }
+        if let FormKind::SvnIncoming {
+            changes, offset, ..
+        } = &dialog.kind
+        {
+            let mut order: Vec<_> = (*offset..(*offset + 8).min(changes.entries.len()))
+                .map(DialogPart::SvnIncomingRow)
+                .collect();
+            if changes.entries.len() > 8 {
+                order.push(DialogPart::SvnIncomingPage);
+            }
+            order.push(DialogPart::Cancel);
+            if plan.enabled {
+                order.push(DialogPart::Confirm);
+            }
+            return order;
+        }
         if let FormKind::Rebase(form) = &dialog.kind {
             let mut order = Vec::new();
             if !form.message_only() {
@@ -981,6 +1071,24 @@ impl App {
         {
             return Some(part);
         }
+        if matches!(dialog.kind, FormKind::SvnPropertyValue { .. }) && layout.message.contains(x, y)
+        {
+            return Some(DialogPart::Branch);
+        }
+        if matches!(dialog.kind, FormKind::SvnIncoming { .. }) {
+            if layout.message.contains(x, y) {
+                return Some(DialogPart::SvnIncomingPage);
+            }
+            if let FormKind::SvnIncoming { offset, .. } = &dialog.kind
+                && let Some((index, _)) = layout
+                    .values
+                    .iter()
+                    .enumerate()
+                    .find(|(_, rect)| rect.contains(x, y))
+            {
+                return Some(DialogPart::SvnIncomingRow(offset + index));
+            }
+        }
         let part = layout.part_at(x, y)?;
         let plan = self.form_plan(dialog);
         match part {
@@ -1045,6 +1153,39 @@ impl App {
             DialogPart::Change if connecting => self.pick(crate::app::Pick::KeyFile),
             DialogPart::Change => self.pick(crate::app::Pick::WorktreeFolder),
             DialogPart::RebaseList => self.submit_form_dialog(),
+            DialogPart::SvnIncomingRow(index) => {
+                if let Some(FormKind::SvnIncoming {
+                    changes, selected, ..
+                }) = self
+                    .overlays
+                    .form_dialog
+                    .as_mut()
+                    .map(|dialog| &mut dialog.kind)
+                    && let Some(path) = changes.entries.get(index).map(|entry| entry.path.clone())
+                {
+                    if let Some(at) = selected.iter().position(|selected| selected == &path) {
+                        selected.remove(at);
+                    } else {
+                        selected.push(path);
+                    }
+                }
+            }
+            DialogPart::SvnIncomingPage => {
+                if let Some(FormKind::SvnIncoming {
+                    changes, offset, ..
+                }) = self
+                    .overlays
+                    .form_dialog
+                    .as_mut()
+                    .map(|dialog| &mut dialog.kind)
+                {
+                    *offset = if *offset + 8 >= changes.entries.len() {
+                        0
+                    } else {
+                        *offset + 8
+                    };
+                }
+            }
             part @ (DialogPart::RebaseRow(_)
             | DialogPart::RebaseAction(_)
             | DialogPart::RebaseUp

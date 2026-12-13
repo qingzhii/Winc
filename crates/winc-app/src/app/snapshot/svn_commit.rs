@@ -111,6 +111,11 @@ fn the_commit_tab_opens_the_svn_commit_view() {
     assert_eq!(app.panels.sidebar.view, SidebarView::Commit);
     assert!(app.svn_commit_shown());
     paint(&mut app);
+    let parts = app.svn_commit_parts();
+    assert!(
+        parts.card.bottom() - parts.button_row.bottom() >= crate::app::svn::commit::CARD_INSET,
+        "提交按钮与卡片底部应保留内边距"
+    );
     let (conflicted, changed, unversioned) = app.svn_commit_rows();
     assert_eq!(
         (conflicted.len(), changed.len(), unversioned.len()),
@@ -118,6 +123,7 @@ fn the_commit_tab_opens_the_svn_commit_view() {
     );
     for target in [
         SvnCommitTarget::Pick(0),
+        SvnCommitTarget::ToggleAll,
         SvnCommitTarget::Commit,
         SvnCommitTarget::Message,
     ] {
@@ -131,12 +137,28 @@ fn the_commit_tab_opens_the_svn_commit_view() {
 
 /// 点勾选框切换该行的勾选：默认全部勾选，点一下取消、再点一下勾上。
 #[test]
-fn clicking_the_checkbox_toggles_the_row() {
+fn clicking_the_checkbox_toggles_the_row_and_selection_summary_actions() {
     let (mut app, dir) = svn_commit_app("svn-commit-check");
     open_commit_view(&mut app);
     paint(&mut app);
-    // 列表第一行是冲突组的 Cargo.toml。
+    // 所有三项变更默认勾选；摘要中的按钮一次取消全部，再次全选。
     let first = app.svn_commit_row_at(0).unwrap();
+    assert!(app.svn.commit.picked(&first));
+    click_svn_target(&mut app, SvnCommitTarget::ToggleAll);
+    assert!(
+        app.svn
+            .status
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| {
+                !entry
+                    .unstaged
+                    .is_some_and(|_| app.svn.commit.picked(&entry.path))
+            })
+    );
+    click_svn_target(&mut app, SvnCommitTarget::ToggleAll);
     assert!(app.svn.commit.picked(&first));
     click_svn_target(&mut app, SvnCommitTarget::Pick(0));
     assert!(!app.svn.commit.picked(&first));
@@ -224,12 +246,60 @@ fn conflicted_files_jump_between_conflict_markers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// SVN 属性或树冲突不应出现只能处理文本冲突的「留我／留TA／已解决」。
+#[test]
+fn non_text_conflicts_offer_external_resolution_only() {
+    let (mut app, dir) = svn_commit_app_with("svn-property-conflict", |root| {
+        vec![Entry {
+            path: root.join("props.txt"),
+            from: None,
+            staged: None,
+            unstaged: Some(Change::Conflicted),
+            is_dir: false,
+        }]
+    });
+    let path = app.svn.root.as_ref().unwrap().join("props.txt");
+    app.svn
+        .status
+        .as_mut()
+        .unwrap()
+        .property_conflicts
+        .push(path);
+    open_commit_view(&mut app);
+    paint(&mut app);
+    let row = app
+        .hits
+        .svn_commit
+        .iter()
+        .find(|(_, target)| matches!(target, SvnCommitTarget::OpenFile(0)))
+        .unwrap()
+        .0;
+    right_click(&mut app, (row.x + 20.0, row.y + row.h / 2.0));
+    let commands = menu_commands(&app);
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].0, MenuCommand::SvnShowDiff);
+    assert_eq!(commands[1].0, MenuCommand::SvnConflictHelp);
+    app.run_menu_command(MenuCommand::SvnConflictHelp);
+    assert_eq!(
+        app.status.message.as_deref(),
+        Some(t!("svn-conflict-external-help").as_ref())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 变更列表的键盘流与右键菜单：点文件行选中该行、焦点给列表，上下键在文件行之间移动，
-/// 空格切换勾选；右键的菜单项按该文件的变化过滤（冲突行三项解决，未跟踪的加入版本控制，
-/// 其余的还原、标记删除），命令经 `press_svn_commit` 复用文件行的处理。
+/// 空格切换勾选；右键的菜单项按该文件的变化过滤（文本冲突三项解决，属性/树冲突提示外部处理，
+/// 未跟踪的加入版本控制，其余的还原、标记删除）。
 #[test]
 fn the_change_list_takes_keys_and_a_context_menu() {
     let (mut app, dir) = svn_commit_app("svn-commit-keys");
+    let root = app.svn.root.clone().unwrap();
+    app.svn
+        .status
+        .as_mut()
+        .unwrap()
+        .text_conflicts
+        .push(root.join("Cargo.toml"));
     open_commit_view(&mut app);
     paint(&mut app);
 
@@ -268,7 +338,7 @@ fn the_change_list_takes_keys_and_a_context_menu() {
     );
     app.pointer.modifiers = ModifiersState::empty();
 
-    // 右键点冲突文件行（Cargo.toml）：三项解决；点未跟踪的文件行（data.bin）：加入版本控制。
+    // 右键文本冲突时提供三项解决；点未跟踪的文件行则加入版本控制。
     paint(&mut app);
     let conflicted = app
         .hits

@@ -12,6 +12,7 @@ use winit::event::KeyEvent;
 use winit::keyboard::{Key, NamedKey};
 
 use winc_editor::git::Change;
+use winc_editor::svn::SvnStatus;
 
 use crate::app::svn::Operation;
 use crate::app::{App, Focus, MESSAGE_LINE, MESSAGE_PAD, UserEvent};
@@ -21,7 +22,9 @@ use cpui_render::Rect;
 use winc_i18n::t;
 
 /// 标题行（修订版本与更新、清理按钮）的行高（逻辑像素）。
-pub(crate) const TITLE: f32 = 32.0;
+pub(crate) const TITLE: f32 = 34.0;
+/// 选择摘要行的行高（逻辑像素）。
+pub(crate) const SUMMARY: f32 = 30.0;
 /// 列表一行的行高（逻辑像素）。
 pub(crate) const ROW: f32 = 24.0;
 /// 一组标题行的行高（逻辑像素）。
@@ -42,7 +45,8 @@ pub(crate) const LAST_H: f32 = FOOTER_H;
 pub(crate) const LAST_GAP: f32 = FOOTER_GAP;
 /// 提交信息框显示的行数范围（行）：空的信息也有两行高，与 git 相同。
 const MESSAGE_MIN_LINES: usize = 2;
-const MESSAGE_MAX_LINES: usize = 6;
+const MESSAGE_MAX_LINES: usize = 4;
+const MESSAGE_LABEL_H: f32 = 18.0;
 
 /// 提交视图中的可点击区域，绘制时记录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,8 +64,10 @@ pub(crate) enum SvnCommitTarget {
     /// 行尾悬停出现的「加入」：把未纳入版本控制的文件加入版本管理。
     Add(usize),
     /// 冲突行行尾的「解决」按钮：按 `accept`（`mine-conflict`、`theirs-conflict` 或
-    /// `working`）解决该行（列表中的下标）的冲突。
+    /// `working`）解决文本冲突。
     Resolve(usize, &'static str),
+    /// 属性、树或类型未知的冲突：提示使用专门的 SVN 工具解决。
+    ConflictHelp(usize),
     /// 一个目录行（变更列表中的下标）：折叠或展开该目录。
     ///
     /// 与 git 的提交视图一样用行号而不是路径：`Hover` 要求可以按值复制。
@@ -76,6 +82,8 @@ pub(crate) enum SvnCommitTarget {
     UndoLast,
     /// 「上次提交」一行的「查看」：打开该提交（两侧修订版本）里各文件的差异。
     ViewLast,
+    /// 文件清单摘要里的「全选／取消全选」。
+    ToggleAll,
     /// 底部的提交按钮：提交勾选的文件。
     Commit,
     /// 标题行的「更新」：更新工作副本到最新修订版本。
@@ -107,6 +115,8 @@ pub(crate) struct SvnCommitState {
     /// 的差异；鼠标点文件行时同样记下。与 git 的选中（[`crate::app::git::commit`] 的
     /// `selected`）同一形态，记路径而不是行号：目录折叠后行号会变。
     pub selected: Option<PathBuf>,
+    /// 当前按 changelist 筛选的提交组及其路径；筛选不修改文件的勾选状态。
+    pub changelist_filter: Option<(String, HashSet<PathBuf>)>,
     /// 上一次提交（提交成功后记下）：「上次提交」一行据此提供撤销、查看。换了工作副本清掉。
     pub last: Option<SvnLastCommit>,
     /// 提交信息。
@@ -124,10 +134,14 @@ pub(crate) struct SvnCommitState {
 pub(crate) struct SvnCommitParts {
     /// 标题行。
     pub title: Rect,
+    /// 已选文件数摘要与全选按钮。
+    pub summary: Rect,
     /// 变更列表（不含标题行，含组标题）。
     pub list: Rect,
     /// 提交卡片：整张卡片就是提交信息的输入框（git 的提交卡片同一形态）。
     pub card: Rect,
+    /// 卡片中的提交说明标签。
+    pub message_label: Rect,
     /// 卡片中的信息文字区。
     pub message: Rect,
     /// 卡片内信息区下方的一行：提交按钮。
@@ -155,6 +169,23 @@ pub(crate) enum SvnCommitRow {
 }
 
 impl SvnCommitState {
+    /// 返回当前勾选、且位于活动 changelist 筛选范围内的有变化路径。
+    pub(in crate::app) fn picked_files(&self, status: &SvnStatus) -> Vec<PathBuf> {
+        status
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.picked(&entry.path)
+                    && entry.unstaged.is_some()
+                    && self
+                        .changelist_filter
+                        .as_ref()
+                        .is_none_or(|(_, paths)| paths.contains(&entry.path))
+            })
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
     /// 文件 `path` 是否勾选。
     pub(crate) fn picked(&self, path: &PathBuf) -> bool {
         !self.unpicked.contains(path)
@@ -171,6 +202,30 @@ impl SvnCommitState {
     /// 目录收起判断同一形态。
     pub(crate) fn dir_collapsed(&self, dir: &Path) -> bool {
         self.collapsed.contains(dir)
+    }
+
+    /// 在当前提交范围内全选或取消全选。
+    pub(crate) fn toggle_all(&mut self, status: &SvnStatus) {
+        let paths: Vec<_> = status
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.unstaged.is_some()
+                    && self
+                        .changelist_filter
+                        .as_ref()
+                        .is_none_or(|(_, paths)| paths.contains(&entry.path))
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        let clear = !paths.is_empty() && paths.iter().all(|path| self.picked(path));
+        for path in paths {
+            if clear {
+                self.unpicked.insert(path);
+            } else {
+                self.unpicked.remove(&path);
+            }
+        }
     }
 
     /// 折叠或展开目录 `dir`（相对工作副本根）。
@@ -287,6 +342,15 @@ impl App {
         let mut groups: [Vec<Item<'_>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         if let Some(status) = &self.svn.status {
             for (index, entry) in status.entries.iter().enumerate() {
+                if self
+                    .svn
+                    .commit
+                    .changelist_filter
+                    .as_ref()
+                    .is_some_and(|(_, paths)| !paths.contains(&entry.path))
+                {
+                    continue;
+                }
                 let Some(change) = entry.unstaged else {
                     continue;
                 };
@@ -327,7 +391,7 @@ impl App {
     /// 未纳入版本控制的文件先加入版本管理，再一起提交；两步作为一次后台任务执行，完成后
     /// 清空信息、记入提交信息的历史并刷新状态。
     pub(in crate::app) fn svn_commit_submit(&mut self) {
-        if !self.svn_commit_shown() || self.svn.commit.running {
+        if !self.svn_commit_shown() || self.svn.commit.running || self.svn.operating {
             return;
         }
         let Some(status) = self.svn.status.clone() else {
@@ -338,12 +402,7 @@ impl App {
             self.flash(t!("svn-commit-empty-message"));
             return;
         }
-        let picked: Vec<PathBuf> = status
-            .entries
-            .iter()
-            .filter(|entry| self.svn.commit.picked(&entry.path) && entry.unstaged.is_some())
-            .map(|entry| entry.path.clone())
-            .collect();
+        let picked = self.svn.commit.picked_files(&status);
         if picked.is_empty() {
             self.flash(t!("svn-commit-no-paths"));
             return;
@@ -522,7 +581,7 @@ impl App {
         + Send
         + 'static,
     ) {
-        if !self.svn_enabled() || self.svn.operating {
+        if !self.svn_enabled() || self.svn.operating || self.svn.commit.running {
             return;
         }
         let Some(root) = self.svn.root.clone() else {
@@ -562,9 +621,23 @@ impl App {
             .len()
             .clamp(MESSAGE_MIN_LINES, MESSAGE_MAX_LINES);
         let message_h = lines as f32 * MESSAGE_LINE + 2.0 * MESSAGE_PAD;
-        let card_h = message_h + FOOTER_GAP + FOOTER_H + CARD_INSET;
+        let message_label_h = MESSAGE_LABEL_H;
+        let message_gap = 4.0;
+        let card_h =
+            2.0 * CARD_INSET + message_label_h + message_gap + message_h + FOOTER_GAP + FOOTER_H;
         let card = Rect::new(inner_x, panel.bottom() - MARGIN - card_h, inner_w, card_h);
-        let message = Rect::new(card.x, card.y, card.w, message_h);
+        let message_label = Rect::new(
+            card.x + CARD_INSET,
+            card.y + CARD_INSET,
+            card.w - 2.0 * CARD_INSET,
+            message_label_h,
+        );
+        let message = Rect::new(
+            card.x + CARD_INSET,
+            message_label.bottom() + message_gap,
+            (card.w - 2.0 * CARD_INSET).max(0.0),
+            message_h,
+        );
         let button_row = Rect::new(
             card.x + CARD_INSET,
             message.bottom() + FOOTER_GAP,
@@ -578,17 +651,20 @@ impl App {
             .last
             .is_some()
             .then(|| Rect::new(inner_x, card.y - LAST_GAP - LAST_H, inner_w, LAST_H));
+        let summary = Rect::new(title.x, title.bottom(), title.w, SUMMARY);
         let list = Rect::new(
-            title.x,
-            title.bottom(),
-            title.w,
-            (last.map_or(card.y, |row| row.y) - crate::theme::SIDEBAR_LIST_GAP - title.bottom())
+            summary.x,
+            summary.bottom(),
+            summary.w,
+            (last.map_or(card.y, |row| row.y) - crate::theme::SIDEBAR_LIST_GAP - summary.bottom())
                 .max(0.0),
         );
         SvnCommitParts {
             title,
+            summary,
             list,
             card,
+            message_label,
             message,
             button_row,
             last,
@@ -671,9 +747,15 @@ impl App {
                     });
                 }
             }
+            SvnCommitTarget::ConflictHelp(_) => self.flash(t!("svn-conflict-external-help")),
             SvnCommitTarget::Fold(row) => {
                 if let Some(SvnCommitRow::Dir { dir, .. }) = self.svn_commit_display_row(row) {
                     self.svn.commit.toggle_fold(&dir);
+                }
+            }
+            SvnCommitTarget::ToggleAll => {
+                if let Some(status) = &self.svn.status {
+                    self.svn.commit.toggle_all(status);
                 }
             }
             SvnCommitTarget::PrevConflict => {
@@ -711,6 +793,50 @@ impl App {
             .map(|entry| entry.path.clone())
     }
 
+    /// 冲突 `index` 是否仅为文本冲突，因而适用 `mine-conflict` 等内容选择。
+    pub(crate) fn svn_text_conflict_at(&self, index: usize) -> bool {
+        let Some(status) = self.svn.status.as_ref() else {
+            return false;
+        };
+        let Some(path) = status.entries.get(index).map(|entry| entry.path.as_path()) else {
+            return false;
+        };
+        status
+            .text_conflicts
+            .iter()
+            .any(|conflict| conflict == path)
+            && !status
+                .property_conflicts
+                .iter()
+                .any(|conflict| conflict == path)
+            && !status
+                .tree_conflicts
+                .iter()
+                .any(|conflict| conflict == path)
+    }
+
+    /// 冲突 `index` 是属性、树或未分类冲突，需提示使用专门的 SVN 冲突工具。
+    pub(crate) fn svn_external_conflict_at(&self, index: usize) -> bool {
+        let Some(status) = self.svn.status.as_ref() else {
+            return false;
+        };
+        let Some(path) = status.entries.get(index).map(|entry| entry.path.as_path()) else {
+            return false;
+        };
+        status
+            .property_conflicts
+            .iter()
+            .any(|conflict| conflict == path)
+            || status
+                .tree_conflicts
+                .iter()
+                .any(|conflict| conflict == path)
+            || !status
+                .text_conflicts
+                .iter()
+                .any(|conflict| conflict == path)
+    }
+
     /// 菜单里对 SVN 提交视图文件 `index`（状态条目的下标）选中的命令：经 [`SvnCommitTarget`]
     /// 复用文件行的处理（还原、删除先确认；见 [`crate::view::svn_commit`]）。
     pub(in crate::app) fn run_svn_commit_file_command(
@@ -721,6 +847,13 @@ impl App {
         use crate::app::input::context_menu::MenuCommand;
         let target = match command {
             MenuCommand::SvnShowDiff => SvnCommitTarget::OpenFile(index),
+            MenuCommand::SvnConflictHelp => {
+                if self.svn_external_conflict_at(index) {
+                    SvnCommitTarget::ConflictHelp(index)
+                } else {
+                    return;
+                }
+            }
             MenuCommand::SvnRevertFile => SvnCommitTarget::Revert(index),
             MenuCommand::SvnDeleteFile => SvnCommitTarget::Delete(index),
             MenuCommand::SvnAddFile => SvnCommitTarget::Add(index),
@@ -877,7 +1010,8 @@ impl App {
             | SvnCommitTarget::Revert(i)
             | SvnCommitTarget::Delete(i)
             | SvnCommitTarget::Add(i)
-            | SvnCommitTarget::Resolve(i, _) => i,
+            | SvnCommitTarget::Resolve(i, _)
+            | SvnCommitTarget::ConflictHelp(i) => i,
             _ => return None,
         };
         self.svn.status.as_ref()?.entries.get(index)?;
@@ -900,12 +1034,17 @@ impl App {
             .and_then(|s| s.entries.get(index))
             .and_then(|e| e.unstaged);
         match change {
-            Some(Change::Conflicted) => vec![
+            Some(Change::Conflicted) if self.svn_text_conflict_at(index) => vec![
                 MenuEntry::Item(MenuCommand::SvnShowDiff, true),
                 MenuEntry::Separator,
                 MenuEntry::Item(MenuCommand::SvnResolve("mine-conflict"), true),
                 MenuEntry::Item(MenuCommand::SvnResolve("theirs-conflict"), true),
                 MenuEntry::Item(MenuCommand::SvnResolve("working"), true),
+            ],
+            Some(Change::Conflicted) => vec![
+                MenuEntry::Item(MenuCommand::SvnShowDiff, true),
+                MenuEntry::Separator,
+                MenuEntry::Item(MenuCommand::SvnConflictHelp, true),
             ],
             Some(Change::Untracked) => vec![MenuEntry::Item(MenuCommand::SvnAddFile, true)],
             Some(_) => vec![

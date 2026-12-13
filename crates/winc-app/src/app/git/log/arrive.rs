@@ -121,31 +121,30 @@ impl App {
                 }
                 Loaded::Details {
                     doc,
+                    root,
                     oid,
                     message,
                     files,
+                    svn_files,
                     base,
                 } => {
-                    self.git.log.fetching.remove(&oid);
+                    self.git
+                        .log
+                        .fetching
+                        .remove(&(doc, root.clone(), oid.clone()));
                     let Some(view) = self
                         .log_document_mut(doc)
                         .and_then(|d| d.log.as_deref_mut())
+                        .filter(|view| view.root.as_ref() == Some(&root))
                     else {
                         continue;
                     };
                     let error = message.as_ref().err().or(files.as_ref().err()).cloned();
                     let mut files = files.unwrap_or_default();
+                    let mut svn_files = svn_files;
                     // 文件历史中查看的文件排在最前，回车即打开该文件；重命名过的文件按文件名匹配。
                     if let Some(path) = &view.query.path {
-                        let name = path.file_name();
-                        let at = files
-                            .iter()
-                            .position(|f| &f.path == path)
-                            .or_else(|| files.iter().position(|f| f.path.file_name() == name));
-                        if let Some(at) = at {
-                            let file = files.remove(at);
-                            files.insert(0, file);
-                        }
+                        Self::pin_svn_details_file(&mut files, &mut svn_files, path);
                     }
                     // 包含它的分支可能先查到了，记在占位的详情上：换上取回的详情时留着。
                     let branches = (view.details.iter().chain(view.cached(&oid)))
@@ -158,6 +157,7 @@ impl App {
                         error,
                         branches,
                         base,
+                        svn_files,
                     };
                     // 出错的详情不缓存，下次选中时重新读取。
                     if details.error.is_none() {

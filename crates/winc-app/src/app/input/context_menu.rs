@@ -480,6 +480,8 @@ pub enum MenuCommand {
     ),
     /// SVN 提交视图里的文件：打开它和 `BASE` 的差异。
     SvnShowDiff,
+    /// 属性或树冲突：说明如何使用专门的 SVN 工具处理。
+    SvnConflictHelp,
     /// SVN 提交视图里的文件：还原未提交的修改（先确认）。
     SvnRevertFile,
     /// SVN 提交视图里的文件：标记删除（先确认，磁盘上的文件同时删除）。
@@ -873,6 +875,7 @@ impl MenuCommand {
             MenuCommand::DiffCopyToRight => t!("cmd-diff-copy-to-right"),
             // SVN 的提交视图与 git 的共用「显示差异」的说法；其余项与文件行的悬停按钮同一文案。
             MenuCommand::SvnShowDiff => t!("menu-git-show-diff"),
+            MenuCommand::SvnConflictHelp => t!("svn-conflict-external-help"),
             MenuCommand::SvnRevertFile => t!("svn-revert"),
             MenuCommand::SvnDeleteFile => t!("svn-delete"),
             MenuCommand::SvnAddFile => t!("svn-add"),

@@ -97,7 +97,7 @@ pub(in crate::app) fn worktree_text(path: &Path, name: &str) -> Result<String, S
 }
 
 /// 把文件内容 `bytes` 解码为文字；超过 [`LARGE_FILE`] 或是二进制内容时返回说明原因的文字。
-fn checked_text(bytes: &[u8], name: &str) -> Result<String, String> {
+pub(super) fn checked_text(bytes: &[u8], name: &str) -> Result<String, String> {
     if bytes.len() as u64 > LARGE_FILE {
         return Err(t!("git-diff-too-large", name = name));
     }

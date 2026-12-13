@@ -125,6 +125,79 @@ impl QuestionView {
         }
     }
 
+    /// 返回 SVN 文本属性编辑器：多行值区域使用询问卡片的说明文字几何。
+    pub(super) fn svn_property_value(name: &str) -> Self {
+        Self {
+            title: t!("svn-property-value-title", name = name).to_owned(),
+            message: None,
+            message_lines: 6,
+            values: Vec::new(),
+            inputs: Vec::new(),
+            confirm: t!("svn-property-save-button"),
+        }
+    }
+
+    /// 返回入站状态预览：每个路径一行，行首标出勾选状态。
+    pub(super) fn svn_incoming(
+        changes: &winc_editor::svn::IncomingChanges,
+        selected: &[std::path::PathBuf],
+        offset: usize,
+    ) -> Self {
+        let rows = changes
+            .entries
+            .iter()
+            .skip(offset)
+            .take(8)
+            .map(|entry| {
+                let checked = selected.contains(&entry.path);
+                let local = entry
+                    .local
+                    .map(|change| format!("{change:?}"))
+                    .unwrap_or_else(|| "—".into());
+                let remote = entry
+                    .remote
+                    .map(|change| format!("{change:?}"))
+                    .unwrap_or_else(|| "—".into());
+                let conflict = if entry.potential_conflict {
+                    format!(" · {}", t!("svn-incoming-potential-conflict"))
+                } else {
+                    String::new()
+                };
+                QuestionValue {
+                    label: if checked { "☑" } else { "☐" },
+                    text: format!("{local} / {remote}{conflict}  {}", entry.path.display()),
+                    mono: true,
+                }
+            })
+            .collect();
+        let extra = changes.entries.len().saturating_sub(offset + 8);
+        let message = if changes.entries.len() > 8 {
+            Some(
+                t!(
+                    "svn-incoming-preview-page",
+                    first = offset + 1,
+                    last = (offset + 8).min(changes.entries.len()),
+                    total = changes.entries.len(),
+                    extra = extra
+                )
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        Self {
+            title: t!(
+                "svn-incoming-preview-title",
+                revision = changes.revision.as_deref().unwrap_or("?")
+            ),
+            message,
+            message_lines: usize::from(changes.entries.len() > 8),
+            values: rows,
+            inputs: Vec::new(),
+            confirm: t!("svn-incoming-update-button"),
+        }
+    }
+
     /// 返回手动添加仓库的对话框内容：一个路径输入框。
     pub(super) fn add_repository() -> Self {
         Self {

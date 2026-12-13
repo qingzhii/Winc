@@ -246,6 +246,22 @@ impl Action {
             | ToggleDiffLayout
             | SvnUpdate
             | SvnCleanup
+            | SvnCheckUpdates
+            | SvnUpdateIncoming
+            | SvnDiagnostics
+            | SvnManageLocks
+            | SvnLockSelected
+            | SvnUnlockSelected
+            | SvnForceUnlockSelected
+            | SvnAssignChangelist
+            | SvnRemoveChangelist
+            | SvnManageChangelists
+            | SvnCommitSelectedChangelist
+            | SvnClearChangelistFilter
+            | SvnManageProperties
+            | SvnSetProperty
+            | SvnDeleteProperty
+            | SvnManageConflicts
             | GitShowChanges
             | GitShowAllChanges
             | GitToggleCombinedDiff
@@ -384,7 +400,24 @@ impl Action {
             | Action::GitBlame
             | Action::ShowCommit
             | Action::GitRevertChange => Some(Module::Git),
-            Action::SvnUpdate | Action::SvnCleanup => Some(Module::Svn),
+            Action::SvnUpdate
+            | Action::SvnCleanup
+            | Action::SvnCheckUpdates
+            | Action::SvnUpdateIncoming
+            | Action::SvnDiagnostics
+            | Action::SvnManageLocks
+            | Action::SvnLockSelected
+            | Action::SvnUnlockSelected
+            | Action::SvnForceUnlockSelected
+            | Action::SvnAssignChangelist
+            | Action::SvnRemoveChangelist
+            | Action::SvnManageChangelists
+            | Action::SvnCommitSelectedChangelist
+            | Action::SvnClearChangelistFilter
+            | Action::SvnManageProperties
+            | Action::SvnSetProperty
+            | Action::SvnDeleteProperty
+            | Action::SvnManageConflicts => Some(Module::Svn),
             Action::ToggleTerminal
             | Action::ToggleTerminalPanel
             | Action::ToggleOtherTerminalPanel

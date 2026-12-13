@@ -392,12 +392,17 @@ impl App {
 
 /// 创建运行格式化工具的 `Formatter`。
 ///
-/// 测试中使用测试进程自身的环境变量，不运行用户的登录 shell；`PATH` 只含系统目录，使项目中
-/// 无法确定格式化工具时的选择结果与本机已安装的工具无关。
+/// 测试中使用测试进程自身的环境变量，不运行用户的登录 shell；Unix 的 `PATH` 只含系统目录。
+/// Windows 没有统一的工具目录，保留本机 `PATH`，不能用 Unix 路径覆盖共享的 Git/SVN 查找环境。
 fn formatter() -> winc_editor::format::Formatter {
     if cfg!(test) {
-        let mut vars: Vec<_> = std::env::vars_os().filter(|(k, _)| k != "PATH").collect();
-        vars.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+        let vars: Vec<_> = std::env::vars_os().collect();
+        #[cfg(unix)]
+        let vars = {
+            let mut vars: Vec<_> = vars.into_iter().filter(|(key, _)| key != "PATH").collect();
+            vars.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+            vars
+        };
         winc_editor::format::Formatter::with_vars(vars)
     } else {
         winc_editor::format::Formatter::default()

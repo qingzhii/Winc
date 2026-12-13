@@ -171,6 +171,8 @@ pub struct Details {
     /// 改动的文件对照的版本：第一个父提交，根提交为 `None`。按路径筛选的日志里列表上的父提交
     /// 是改写过的（[`crate::git::LogQuery::rewrites_parents`]），这里是真正的父提交。
     pub base: Option<String>,
+    /// SVN 提交中与 `files` 按下标对应的仓库路径、URL 和本地路径元数据。
+    pub svn_files: Option<Vec<crate::svn::SvnCommitFile>>,
     /// 取详情失败的原因。
     pub error: Option<String>,
     /// 包含该提交的本地分支和远程分支（[`crate::git::Git::containing_branches`]），本地的在前；

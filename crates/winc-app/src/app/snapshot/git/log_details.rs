@@ -463,3 +463,67 @@ fn the_log_file_trees_fold_and_unfold_all_dirs() {
     assert_eq!(dirs_open(&app.log_file_layout()), Some(false));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// SVN 日志以相对仓库路径展示未映射文件，并阻止它进入本地文件操作。
+#[test]
+fn svn_log_unmapped_file_is_display_only_in_the_details_menu() {
+    use crate::app::input::context_menu::MenuCommand;
+    use winc_editor::git::{Change, CommitFile};
+    use winc_editor::svn::SvnCommitFile;
+
+    let Some((mut app, root)) = history_app("svn-log-unmapped-file", 2, false) else {
+        return;
+    };
+    app.run_action(Action::GitShowLog);
+    paint(&mut app);
+    app.select_log_row(0);
+    let (id, oid) = {
+        let view = app.log_view().unwrap();
+        (
+            app.log_doc().unwrap().id,
+            view.selected_oid().unwrap().to_owned(),
+        )
+    };
+    let metadata = SvnCommitFile {
+        repository_path: "/branches/shared/readme.txt".to_owned(),
+        local_path: None,
+        repository_url: Some("https://example.test/repo/branches/shared/readme.txt".to_owned()),
+        change: Change::Modified,
+        is_dir: false,
+    };
+    {
+        let view = app.log_view_mut().unwrap();
+        view.details = Some(winc_editor::git::log::Details {
+            oid,
+            message: Some("svn history".to_owned()),
+            files: Some(vec![CommitFile {
+                path: "branches/shared/readme.txt".into(),
+                from: None,
+                change: Change::Modified,
+                lines: Some((1, 1)),
+            }]),
+            svn_files: Some(vec![metadata]),
+            ..Default::default()
+        });
+    }
+    app.git.log.svn_roots.insert(root.clone());
+    paint(&mut app);
+    assert_eq!(
+        app.log_file_tip(0).as_deref(),
+        Some("branches/shared/readme.txt")
+    );
+    let before = app.editor.active().unwrap().id;
+    app.run_log_file_command(
+        MenuCommand::GitOpenFile,
+        0,
+        "branches/shared/readme.txt".into(),
+    );
+    app.run_log_file_command(
+        MenuCommand::FileHistory,
+        0,
+        "branches/shared/readme.txt".into(),
+    );
+    assert_eq!(app.editor.active().unwrap().id, before);
+    assert_eq!(app.log_doc().unwrap().id, id);
+    let _ = std::fs::remove_dir_all(&root);
+}

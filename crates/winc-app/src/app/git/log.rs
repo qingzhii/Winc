@@ -16,6 +16,7 @@ mod keys;
 pub(crate) mod menus;
 mod parts;
 mod repository;
+mod svn;
 mod time;
 mod tree;
 
@@ -269,9 +270,12 @@ enum Loaded {
     /// 一个提交的详情。
     Details {
         doc: DocumentId,
+        root: PathBuf,
         oid: String,
         message: Result<String, String>,
         files: Result<Vec<CommitFile>, String>,
+        /// SVN 元数据与 `files` 按下标对应。
+        svn_files: Option<Vec<winc_editor::svn::SvnCommitFile>>,
         /// 改动的文件对照的版本（见 [`Details::base`]）。
         base: Option<String>,
     },
@@ -341,12 +345,18 @@ pub(in crate::app) struct LogDiffSource {
     detail: String,
     /// 改动的文件。
     files: Vec<CommitFile>,
+    /// SVN 文件路径元数据，与 `files` 按下标一一对应。
+    svn_files: Option<Vec<winc_editor::svn::SvnCommitFile>>,
 }
 
 impl LogDiffSource {
     /// 两侧的提交，文件栏按它区分是哪组文件。
     fn id(&self) -> String {
         format!("{}..{}", self.old.as_deref().unwrap_or_default(), self.new)
+    }
+
+    fn is_svn(&self) -> bool {
+        self.svn_files.is_some()
     }
 }
 
@@ -478,7 +488,7 @@ pub(crate) struct LogState {
     /// 详情一栏的最大滚动距离（逻辑像素），绘制时按内容高度计算。
     pub details_max: f32,
     /// 正在后台读取详情的提交（选中的与预取的），同一提交不重复读取。
-    fetching: HashSet<String>,
+    fetching: HashSet<(DocumentId, PathBuf, String)>,
     /// 正在后台查找包含它的分支的提交。
     branches_fetching: HashSet<String>,
     /// 没查出包含它的分支的提交（超时、出错）：详情里不画「所在分支」。
@@ -496,6 +506,8 @@ pub(crate) struct LogState {
     ///
     /// 与 [`Self::streams`] 同样按（标签，代的版本号）保存，代的版本号不一致时整页重来。
     pages: HashMap<DocumentId, (u64, Option<String>)>,
+    /// 已加载过日志的 SVN 工作副本；切换当前仓库后，文件历史仍属于原来的工作副本。
+    svn_roots: HashSet<PathBuf>,
     /// 换了仓库、还没读到它的分支：日志等读到以后按当前分支读取。
     waiting_branches: bool,
     /// 详情栏中已折行的提交说明，绘制时填入（见 [`Wrapped`]）。
@@ -602,6 +614,7 @@ impl Default for LogState {
             branches_due: None,
             streams: HashMap::new(),
             pages: HashMap::new(),
+            svn_roots: HashSet::new(),
             waiting_branches: false,
             wrapped: Default::default(),
             children: Default::default(),
@@ -783,7 +796,10 @@ impl App {
     ///
     /// 文件历史的仓库记在打开时的 `LogView.root`，嵌套时各自跟随。
     fn log_is_svn(&self, root: &Path) -> bool {
-        self.git.root.as_deref() != Some(root) && self.svn.root.as_deref() == Some(root)
+        // Git is the more specific owner when a path sits inside a Git repository. In particular,
+        // a Git repository must never be treated as SVN just because its parent/worktree has `.svn`.
+        self.git_root_at(root).is_none()
+            && (self.git.log.svn_roots.contains(root) || self.svn.root.as_deref() == Some(root))
     }
 
     /// 「转到提交号、分支或标签」的目标是否为 SVN 工作副本：当前日志的仓库是 SVN 工作副本；
@@ -837,6 +853,7 @@ impl App {
         let sender = self.git.log.results.0.clone();
         // SVN 工作副本的日志按修订版本分页；`pages` 记录每一代的下一页起点。
         if self.log_is_svn(&root) {
+            self.git.log.svn_roots.insert(root.clone());
             let (from, drop_n) = match self.git.log.pages.get(&id) {
                 Some((generation, from)) if *generation == request.generation => (from.clone(), 0),
                 // 代已更新（重新读取）：丢弃请求中已读过的条数，从最新开始。
@@ -1055,7 +1072,14 @@ impl App {
             .into_iter()
             .flatten()
             .filter_map(|i| view.commits.get(i))
-            .filter(|c| view.cached(&c.oid).is_none() && !self.git.log.fetching.contains(&c.oid))
+            .filter(|c| {
+                view.cached(&c.oid).is_none()
+                    && !self.git.log.fetching.contains(&(
+                        id,
+                        view.root.clone().unwrap_or_default(),
+                        c.oid.clone(),
+                    ))
+            })
             .map(|c| (c.oid.clone(), c.parents.first().cloned()))
             .collect();
         for (oid, parent) in wanted {
@@ -1067,53 +1091,20 @@ impl App {
         let Some(root) = self.log_root(id) else {
             return;
         };
-        if !self.git.log.fetching.insert(oid.clone()) {
+        if !self
+            .git
+            .log
+            .fetching
+            .insert((id, root.clone(), oid.clone()))
+        {
             return;
         }
         // 按路径筛选时列表上的父提交是改写过的：改动的文件要和真正的第一个父提交比。
         let view = self.log_document(id).and_then(|d| d.log.as_deref());
         let rewritten = view.is_some_and(|v| v.query.rewrites_parents());
         let sender = self.git.log.results.0.clone();
-        // SVN 的详情：完整说明和改动的文件各取一次，再对整个修订版本取一次增删统计填进各
-        // 个文件（一次往返，不逐个文件）；结果随详情缓存，同一提交不重复计算。
-        // 仓库地址读不到（`svn info` 失败等）时传空串继续：文件列表按仓库内的完整路径显示，
-        // 不能因此掉进 git 的取法——在 SVN 工作副本上 git 只会失败，界面上就一条文件都没有了。
-        if self.log_is_svn(&root)
-            && let Some(status) = self.svn.status.clone()
-        {
-            let url = status.url.unwrap_or_default();
-            let repository = status.repository.unwrap_or_default();
-            self.spawn_svn(UserEvent::GitLog, move |tool| {
-                let cancel = Cancel::default();
-                let (message, files) = match tool {
-                    Ok(svn) => {
-                        let files = svn.commit_files(&root, &url, &repository, &oid, &cancel);
-                        let files = match (files, svn.diffstat(&root, &oid, &cancel)) {
-                            (Ok(mut files), Ok(stats)) => {
-                                let counts: HashMap<&Path, Option<(usize, usize)>> = stats
-                                    .iter()
-                                    .map(|(path, lines)| (path.as_path(), *lines))
-                                    .collect();
-                                for file in &mut files {
-                                    file.lines = counts.get(file.path.as_path()).copied().flatten();
-                                }
-                                Ok(files)
-                            }
-                            // 统计取不到（网络断、`svn` 太旧）时文件列表照常显示，只是没有行数。
-                            (files, _) => files,
-                        };
-                        (svn.commit_message(&root, &oid, &cancel), files)
-                    }
-                    Err(e) => (None, Err(e)),
-                };
-                let _ = sender.send(Loaded::Details {
-                    doc: id,
-                    oid,
-                    message: message.ok_or_else(|| t!("svn-run-failed").to_owned()),
-                    files,
-                    base: None,
-                });
-            });
+        if self.log_is_svn(&root) {
+            self.fetch_svn_log_details(id, root, oid);
             return;
         }
         self.spawn_git(UserEvent::GitLog, move |tool| {
@@ -1136,9 +1127,11 @@ impl App {
             };
             let _ = sender.send(Loaded::Details {
                 doc: id,
+                root,
                 oid,
                 message,
                 files,
+                svn_files: None,
                 base,
             });
         });
@@ -1314,6 +1307,7 @@ impl App {
                     subject: String::new(),
                     detail: String::new(),
                     files: compare.files.clone()?,
+                    svn_files: None,
                 });
             }
             let commit = view.commits.get(view.selected?)?;
@@ -1329,6 +1323,7 @@ impl App {
                 subject: commit.subject.clone(),
                 detail: format!("{} · {}", commit.author, commit.local),
                 files: details.files.clone()?,
+                svn_files: details.svn_files.clone(),
             })
         }) else {
             return;
@@ -1346,6 +1341,10 @@ impl App {
         self.git.log.diff_request += 1;
         let request = self.git.log.diff_request;
         let sender = self.git.log.results.0.clone();
+        if source.is_svn() {
+            self.load_svn_log_diff(source, i, request, title);
+            return;
+        }
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let view = match tool {
                 Ok(git) => prepare_log_file(&git, &source, &source.files[i]),

@@ -540,6 +540,13 @@ impl App {
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
             UserEvent::SvnStatus => self.poll_svn(),
             UserEvent::SvnOperation => self.poll_svn_operation(),
+            UserEvent::SvnIncomingUpdate(root, request, paths, revision) => {
+                self.svn_run_incoming_update(root, request, paths, revision)
+            }
+            UserEvent::SvnUnlock(paths, force) => self.svn_run_unlock(paths, force),
+            UserEvent::SvnDeleteProperty(root, path, name) => {
+                self.svn_run_delete_property(root, path, name)
+            }
             UserEvent::SvnRevert(paths) => self.svn_run_paths(paths, |svn, root, paths, cancel| {
                 match svn.revert(root, paths, cancel) {
                     Ok(()) => crate::app::svn::Operation::Reverted(Ok(())),

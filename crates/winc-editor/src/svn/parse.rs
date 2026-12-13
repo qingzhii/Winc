@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use winc_i18n::t;
 
 use super::{LogPage, STATUS_LIMIT, SvnStatus, time};
-use crate::git::{Blame, BlameCommit, Change, Commit, CommitFile, Entry};
+use crate::git::{Blame, BlameCommit, Change, Commit, Entry};
 
 /// 批量补齐追溯说明的修订版本数（个，取自调参）：一批一次往返，50 个一批。
 pub(super) const BLAME_DATE_BATCH: usize = 50;
@@ -44,11 +44,25 @@ pub(super) fn status(xml: &[u8], root: &Path) -> Result<SvnStatus, String> {
         else {
             continue;
         };
-        let props_modified = entry
-            .children()
-            .find(|n| n.has_tag_name("wc-status"))
+        let wc_status = entry.children().find(|n| n.has_tag_name("wc-status"));
+        let props = wc_status
             .and_then(|n| n.attribute("props"))
-            .is_some_and(|props| props == "modified");
+            .unwrap_or("none");
+        let props_modified = props == "modified";
+        let property_conflict = props == "conflicted";
+        let tree_conflict = wc_status
+            .and_then(|n| n.attribute("tree-conflicted"))
+            .is_some_and(|value| value == "true");
+        let text_conflict = mark == "conflicted";
+        if text_conflict {
+            status.text_conflicts.push(path.clone());
+        }
+        if property_conflict {
+            status.property_conflicts.push(path.clone());
+        }
+        if tree_conflict {
+            status.tree_conflicts.push(path.clone());
+        }
         match mark {
             "ignored" => status.ignored.push(path),
             "external" => status.externals.push(path),
@@ -66,7 +80,12 @@ pub(super) fn status(xml: &[u8], root: &Path) -> Result<SvnStatus, String> {
                 if leftover {
                     continue;
                 }
-                let Some(change) = change_of(mark, props_modified) else {
+                let change = if tree_conflict || property_conflict {
+                    Some(Change::Conflicted)
+                } else {
+                    change_of(mark, props_modified)
+                };
+                let Some(change) = change else {
                     continue;
                 };
                 status.entries.push(Entry {
@@ -108,11 +127,7 @@ pub(super) fn info(xml: &[u8]) -> Option<(String, String, String)> {
     let text = std::str::from_utf8(xml).ok()?;
     let doc = roxmltree::Document::parse(text).ok()?;
     let entry = doc.descendants().find(|n| n.has_tag_name("entry"))?;
-    let revision = entry
-        .children()
-        .find(|n| n.has_tag_name("commit"))?
-        .attribute("revision")?
-        .to_owned();
+    let revision = entry.attribute("revision")?.to_owned();
     let url = text_of(&entry, "url")?;
     let repository = entry
         .children()
@@ -175,59 +190,6 @@ pub(super) fn log(xml: &[u8], max: usize) -> Result<LogPage, String> {
     Ok(LogPage { commits, next_from })
 }
 
-/// 解析单个提交的文件列表（`svn log --xml --verbose -r <revision>`）。
-///
-/// 条目的路径是仓库内的绝对路径（如 `/trunk/src/main.rs`），按仓库根地址和工作副本地址剥出
-/// 工作副本内的部分，再按 `root` 换成绝对路径。两处地址剥不出前缀时（仓库根地址缺失，或与
-/// 工作副本地址的大小写、端口写法对不上），文件保留仓库内的完整路径：列表仍能显示改了哪些
-/// 文件（与其他目录、打不开的文件一并照实列出），只是不再换算成工作副本内的路径。
-pub(super) fn log_files(xml: &[u8], root: &Path, url: &str, repository: &str) -> Vec<CommitFile> {
-    let Ok(text) = std::str::from_utf8(xml) else {
-        return Vec::new();
-    };
-    let Ok(doc) = roxmltree::Document::parse(text) else {
-        return Vec::new();
-    };
-    // 工作副本的地址在仓库内的部分（如 `/trunk`）：条目路径剥掉它就是工作副本内的路径。
-    // 比较大小写不敏感、忽略结尾的斜杠：地址里主机名的写法大小写两处可能不同。
-    let prefix = {
-        let repository = repository.trim_end_matches('/');
-        let url = url.trim_end_matches('/');
-        (!repository.is_empty()
-            && url.len() >= repository.len()
-            && url
-                .chars()
-                .zip(repository.chars())
-                .all(|(a, b)| a.eq_ignore_ascii_case(&b)))
-        .then_some(&url[repository.len()..])
-    };
-    doc.descendants()
-        .filter(|n| n.has_tag_name("path"))
-        .filter_map(|path| {
-            let text = path.text()?;
-            let change = match path.attribute("action")? {
-                "M" => Change::Modified,
-                "A" => Change::Added,
-                "D" => Change::Deleted,
-                "R" => Change::Replaced,
-                _ => return None,
-            };
-            // 前缀剥得出时按它换算（其他目录的改动跳过）；整个前缀都剥不出（地址缺失或对
-            // 不上）时保留完整路径，列表仍能显示改了哪些文件。
-            let name = match prefix {
-                Some(prefix) => text.strip_prefix(prefix)?.trim_start_matches('/').to_owned(),
-                None => text.trim_start_matches('/').to_owned(),
-            };
-            (!name.is_empty()).then(|| CommitFile {
-                path: root.join(relative(&name)),
-                from: None,
-                change,
-                lines: None,
-            })
-        })
-        .collect()
-}
-
 /// 解析补日期用的 `svn log --xml -r rN,rM,…`：修订版本号 →（Unix 秒，说明第一行）。
 pub(super) fn log_dates(xml: &[u8]) -> HashMap<String, (i64, String)> {
     let Ok(text) = std::str::from_utf8(xml) else {
@@ -287,19 +249,27 @@ struct Section {
 /// 是属性变化（块头是 `##`），不计内容行；写着 `Cannot display: file marked as a binary
 /// type.` 的一节是二进制。没有块的文本文件（加进来的空文件、只改属性的文件）按 0 增 0 删算。
 pub(super) fn diffstat(output: &[u8], root: &Path) -> Vec<(PathBuf, Option<(usize, usize)>)> {
-    let text = String::from_utf8_lossy(output);
+    diffstat_with(output, root, super::text::native)
+}
+
+pub(super) fn diffstat_with(
+    output: &[u8],
+    root: &Path,
+    decode_path: impl Fn(&[u8]) -> String,
+) -> Vec<(PathBuf, Option<(usize, usize)>)> {
     let mut stats = Vec::new();
     let mut section: Option<Section> = None;
     let mut in_hunk = false;
-    for line in text.lines() {
-        if let Some(path) = line.strip_prefix("Index: ") {
+    for line in output.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(path) = line.strip_prefix(b"Index: ") {
             if let Some(section) = section.take() {
                 let lines = (!section.binary).then_some((section.added, section.removed));
                 stats.push((section.path, lines));
             }
             in_hunk = false;
             section = Some(Section {
-                path: root.join(relative(path)),
+                path: root.join(relative(&decode_path(path))),
                 added: 0,
                 removed: 0,
                 binary: false,
@@ -307,6 +277,7 @@ pub(super) fn diffstat(output: &[u8], root: &Path) -> Vec<(PathBuf, Option<(usiz
             });
             continue;
         }
+        let line = String::from_utf8_lossy(line);
         let Some(section) = section.as_mut() else {
             continue;
         };

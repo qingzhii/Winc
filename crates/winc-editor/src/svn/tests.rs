@@ -1,14 +1,15 @@
 //! svn 模块的测试：XML 输出的解析（手写的真实输出夹具）、时间的换算、追溯的行号映射、
-//! 工作副本的发现。全部不运行 `svn`。
+//! 工作副本的发现。普通测试不运行 `svn`；ignored 集成测试使用隔离的本地仓库。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::discover;
 use super::parse;
 use super::time;
-use super::{SvnStatus, map_blame_lines};
+use super::{Svn, SvnStatus, map_blame_lines};
 use crate::git::{Blame, BlameCommit, Change, Commit, CommitFile, Entry};
 use crate::test_util::scratch;
+use crate::tools::shell::{Shell, process::Cancel};
 
 /// `svn status --xml --no-ignore` 的输出夹具：git 侧常见的各种状态各一条，含中文路径和
 /// 冲突的痕迹文件。
@@ -56,6 +57,317 @@ const STATUS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </status>
 "#;
 
+#[test]
+fn diffstat_argv_places_revision_after_change_flag() {
+    let svn = Svn {
+        program: PathBuf::from("svn"),
+    };
+    let command = svn.diffstat_command(Path::new("."), "123");
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let diff = args.iter().position(|arg| arg == "diff").unwrap();
+    assert_eq!(
+        &args[diff..diff + 5],
+        ["diff", "-c", "123", "--internal-diff", "--"]
+    );
+}
+
+#[test]
+fn revision_file_mapping_uses_segment_boundaries_and_encoded_urls() {
+    let xml = r#"<log><logentry revision="3"><paths>
+<path action="M" kind="file">/trunk/a b/百分%.txt</path>
+<path action="M" kind="file">/trunk-extra/other.txt</path>
+<path action="A" kind="dir">/branches/new</path>
+</paths></logentry></log>"#;
+    let root = PathBuf::from("/wc");
+    let files = super::log::parse_revision_files(
+        xml.as_bytes(),
+        &root,
+        "https://SVN.example.com:443/repo/trunk",
+        "https://svn.example.com/repo",
+    )
+    .unwrap();
+    assert_eq!(
+        files[0].local_path.as_deref(),
+        Some(root.join("a b").join("百分%.txt").as_path())
+    );
+    assert_eq!(
+        files[0].repository_url.as_deref(),
+        Some("https://svn.example.com/repo/trunk/a%20b/%E7%99%BE%E5%88%86%25.txt")
+    );
+    assert_eq!(files[1].local_path, None);
+    assert!(files[2].is_dir);
+    assert_eq!(
+        files[2].repository_url.as_deref(),
+        Some("https://svn.example.com/repo/branches/new")
+    );
+    assert!(super::log::parse_revision_files(b"<bad", &root, "", "").is_err());
+}
+
+#[test]
+fn repository_content_command_encodes_url_and_keeps_revision_and_peg_separate() {
+    let svn = Svn {
+        program: PathBuf::from("svn"),
+    };
+    let command = svn
+        .repository_content_command(Path::new("."), "file:///tmp/repo/百分%25%20x", "12", "10")
+        .unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        &args[args.len() - 4..],
+        [
+            "-r",
+            "12",
+            "--",
+            "file:///tmp/repo/%E7%99%BE%E5%88%86%25%20x@10"
+        ]
+    );
+}
+
+#[test]
+fn status_identifies_text_property_and_tree_conflicts() {
+    let xml = r#"<status><target path=".">
+<entry path="text"><wc-status item="conflicted" props="none"/></entry>
+<entry path="props"><wc-status item="modified" props="conflicted"/></entry>
+<entry path="tree"><wc-status item="conflicted" props="none" tree-conflicted="true"/></entry>
+</target></status>"#;
+    let root = PathBuf::from("/wc");
+    let status = parse::status(xml.as_bytes(), &root).unwrap();
+    assert_eq!(
+        status.text_conflicts,
+        [root.join("text"), root.join("tree")]
+    );
+    assert_eq!(status.property_conflicts, [root.join("props")]);
+    assert_eq!(status.tree_conflicts, [root.join("tree")]);
+}
+
+/// Requires `svn`; this test creates an isolated repository and never touches a user working copy.
+#[test]
+#[ignore = "runs svnadmin and svn in a private temporary repository"]
+fn file_url_repository_integration() {
+    let svnadmin = std::process::Command::new("svnadmin")
+        .arg("--version")
+        .output()
+        .expect("svnadmin is required to run this integration test");
+    assert!(
+        svnadmin.status.success(),
+        "svnadmin is required to run this integration test"
+    );
+    let svn = Svn::find(&Shell::default(), None).expect("svn executable required");
+    let temp = scratch("file-url-repository-integration");
+    let repo = temp.join("repo");
+    assert!(
+        std::process::Command::new("svnadmin")
+            .args(["create"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let checkout = temp.join("工作 副本");
+    let repo_url = url::Url::from_file_path(&repo).unwrap().to_string();
+    assert!(
+        std::process::Command::new(svn.program())
+            .args(["checkout", &repo_url])
+            .arg(&checkout)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = temp.join("second-working-copy");
+    assert!(
+        std::process::Command::new(svn.program())
+            .args(["checkout", &repo_url])
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir(checkout.join("子目录")).unwrap();
+    std::fs::create_dir(checkout.join("unchanged")).unwrap();
+    std::fs::write(
+        checkout.join("子目录").join("百分% 空 格.txt"),
+        b"revision content\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(svn.program())
+            .current_dir(&checkout)
+            .args(["add", "--", "子目录", "unchanged"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new(svn.program())
+            .current_dir(&checkout)
+            .args(["commit", "-m", "add file"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = svn.status(&checkout, &Cancel::default()).unwrap();
+    let files = svn
+        .revision_files(
+            &checkout,
+            status.url.as_deref().unwrap(),
+            status.repository.as_deref().unwrap(),
+            "1",
+            &Cancel::default(),
+        )
+        .unwrap();
+    let file = files.iter().find(|file| !file.is_dir).unwrap();
+    let file_path = checkout.join("子目录").join("百分% 空 格.txt");
+    assert_eq!(file.local_path.as_deref(), Some(file_path.as_path()));
+    assert_eq!(
+        svn.repository_content(
+            &checkout,
+            file.repository_url.as_deref().unwrap(),
+            "1",
+            "1",
+            &Cancel::default()
+        )
+        .unwrap(),
+        b"revision content\n"
+    );
+    let stats = svn.diffstat(&checkout, "1", &Cancel::default()).unwrap();
+    assert!(
+        stats
+            .iter()
+            .any(|(path, lines)| { path == &file_path && *lines == Some((1, 0)) }),
+        "unexpected diffstat: {stats:?}"
+    );
+
+    // Change the file through the public SVN operations, then verify both revisions via the URL path.
+    std::fs::write(&file_path, b"updated content\n").unwrap();
+    assert_eq!(
+        svn.commit(
+            &checkout,
+            "modify file",
+            std::slice::from_ref(&file_path),
+            &Cancel::default(),
+            None,
+        )
+        .unwrap()
+        .as_deref(),
+        Some("2")
+    );
+    let status = svn.status(&checkout, &Cancel::default()).unwrap();
+    let files = svn
+        .revision_files(
+            &checkout,
+            status.url.as_deref().unwrap(),
+            status.repository.as_deref().unwrap(),
+            "2",
+            &Cancel::default(),
+        )
+        .unwrap();
+    let file = files.iter().find(|file| !file.is_dir).unwrap();
+    assert_eq!(file.change, Change::Modified);
+    let url = file.repository_url.as_deref().unwrap();
+    assert_eq!(
+        svn.repository_content(&checkout, url, "1", "2", &Cancel::default())
+            .unwrap(),
+        b"revision content\n"
+    );
+    assert_eq!(
+        svn.repository_content(&checkout, url, "2", "2", &Cancel::default())
+            .unwrap(),
+        b"updated content\n"
+    );
+    let stats = svn.diffstat(&checkout, "2", &Cancel::default()).unwrap();
+    assert!(
+        stats
+            .iter()
+            .any(|(path, lines)| { path == &file_path && *lines == Some((1, 1)) })
+    );
+
+    assert!(svn.update(&other, &Cancel::default(), None).is_ok());
+    // 仓库全局版本前进后，未改动目录的节点版本与 last-changed revision 不同。
+    let updated = svn.status(&other, &Cancel::default()).unwrap();
+    assert_eq!(updated.revision.as_deref(), Some("2"));
+    assert_eq!(
+        std::fs::read(other.join("子目录").join("百分% 空 格.txt")).unwrap(),
+        b"updated content\n"
+    );
+    let unchanged = other.join("unchanged");
+    assert_eq!(
+        svn.status(&unchanged, &Cancel::default())
+            .unwrap()
+            .revision
+            .as_deref(),
+        Some("2")
+    );
+    let info = std::process::Command::new(svn.program())
+        .current_dir(&unchanged)
+        .args(["info", "--xml"])
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    let info = String::from_utf8(info.stdout).unwrap();
+    let info = roxmltree::Document::parse(&info).unwrap();
+    let entry = info
+        .descendants()
+        .find(|node| node.has_tag_name("entry"))
+        .unwrap();
+    let changed = entry
+        .children()
+        .find(|node| node.has_tag_name("commit"))
+        .unwrap();
+    assert_eq!(entry.attribute("revision"), Some("2"));
+    assert_eq!(changed.attribute("revision"), Some("1"));
+
+    assert!(
+        svn.delete(
+            &checkout,
+            std::slice::from_ref(&file_path),
+            &Cancel::default()
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        svn.commit(
+            &checkout,
+            "delete file",
+            std::slice::from_ref(&file_path),
+            &Cancel::default(),
+            None,
+        )
+        .unwrap()
+        .as_deref(),
+        Some("3")
+    );
+    let status = svn.status(&checkout, &Cancel::default()).unwrap();
+    let files = svn
+        .revision_files(
+            &checkout,
+            status.url.as_deref().unwrap(),
+            status.repository.as_deref().unwrap(),
+            "3",
+            &Cancel::default(),
+        )
+        .unwrap();
+    let file = files.iter().find(|file| !file.is_dir).unwrap();
+    assert_eq!(file.change, Change::Deleted);
+    assert_eq!(file.local_path.as_deref(), Some(file_path.as_path()));
+    assert_eq!(
+        svn.repository_content(
+            &checkout,
+            file.repository_url.as_deref().unwrap(),
+            "2",
+            "2",
+            &Cancel::default()
+        )
+        .unwrap(),
+        b"updated content\n"
+    );
+}
+
 /// 状态的条目种类：修改、未跟踪、新增、删除、缺失、替换、冲突、仅属性修改。
 #[test]
 fn status_items_map_to_changes() {
@@ -101,7 +413,7 @@ fn status_ignored_externals_and_leftovers() {
 fn info_fields() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <info>
-<entry kind="dir" path=".">
+<entry kind="dir" path="." revision="125">
 <url>https://svn.example.com/repo/trunk</url>
 <repository>
 <root>https://svn.example.com/repo</root>
@@ -115,7 +427,7 @@ fn info_fields() {
 </info>
 "#;
     let (revision, url, repository) = parse::info(xml.as_bytes()).expect("解析失败");
-    assert_eq!(revision, "120");
+    assert_eq!(revision, "125");
     assert_eq!(url, "https://svn.example.com/repo/trunk");
     assert_eq!(repository, "https://svn.example.com/repo");
 }
@@ -181,12 +493,14 @@ fn log_files_strip_url_prefix() {
 </log>
 "#;
     let root = PathBuf::from("C:/wc");
-    let files = parse::log_files(
+    let files = super::log::parse_revision_files(
         xml.as_bytes(),
         &root,
         "https://svn.example.com/repo/trunk",
         "https://svn.example.com/repo",
-    );
+    )
+    .expect("解析失败");
+    let files = super::log::legacy_files(files);
     let names: Vec<(String, Change)> = files
         .iter()
         .map(|file| (file.path.to_string_lossy().replace('\\', "/"), file.change))
@@ -225,20 +539,41 @@ fn log_files_without_a_usable_prefix_keeps_the_full_paths() {
             .collect()
     };
     // 仓库根地址缺失（`svn info` 失败时传空串）：保留仓库内的完整路径。
-    let files = parse::log_files(xml.as_bytes(), &root, "", "");
-    assert_eq!(names(&files), ["C:/wc/trunk/src/main.rs".to_owned()]);
+    let files = super::log::legacy_files(
+        super::log::parse_revision_files(xml.as_bytes(), &root, "", "").unwrap(),
+    );
+    assert!(names(&files).is_empty());
     // 主机名的大小写写法不同：仍能剥出工作副本内的部分。
-    let files = parse::log_files(
+    let files = super::log::parse_revision_files(
         xml.as_bytes(),
         &root,
         "https://SVN.Example.COM/repo/trunk",
         "https://svn.example.com/repo",
-    );
+    )
+    .expect("解析失败");
+    let files = super::log::legacy_files(files);
     assert_eq!(names(&files), ["C:/wc/src/main.rs".to_owned()]);
 }
 
 /// `svn diff -c --internal-diff` 的解析：文本文件数 `@@` 块里的 `+`/`-` 行，二进制为 `None`，
 /// 属性一节与 `---`/`+++` 文件头、被删的块外内容不计。
+#[test]
+fn diffstat_decodes_legacy_encoded_path_headers_without_decoding_diff_content() {
+    let path = "百分% 空 格.txt";
+    let (encoded, _, errors) = encoding_rs::GBK.encode(path);
+    assert!(!errors);
+    let mut diff = b"Index: ".to_vec();
+    diff.extend_from_slice(&encoded);
+    diff.extend_from_slice(b"\r\n===================================================================\r\n@@ -0,0 +1 @@\r\n+payload\xff\r\n");
+    let root = PathBuf::from("C:/wc");
+    let stats = parse::diffstat_with(&diff, &root, |bytes| {
+        let (decoded, _, errors) = encoding_rs::GBK.decode(bytes);
+        assert!(!errors);
+        decoded.into_owned()
+    });
+    assert_eq!(stats, [(root.join(path), Some((1, 0)))]);
+}
+
 #[test]
 fn diffstat_counts_added_and_removed_lines() {
     let diff = "\

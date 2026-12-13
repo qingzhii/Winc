@@ -304,6 +304,12 @@ pub enum UserEvent {
     SvnStatus,
     /// 后台的 SVN 操作（更新、清理）已结束。
     SvnOperation,
+    /// 用户确认后按 incoming preview 的固定路径和修订版本执行更新。
+    SvnIncomingUpdate(PathBuf, u64, Vec<PathBuf>, Option<String>),
+    /// 用户确认后执行 SVN 正常或强制解锁。
+    SvnUnlock(Vec<PathBuf>, bool),
+    /// 用户确认后删除一个 SVN 版本属性。
+    SvnDeleteProperty(PathBuf, PathBuf, String),
     /// 确认框中确认还原 SVN 文件的修改。
     SvnRevert(Vec<PathBuf>),
     /// 确认框中确认标记删除 SVN 文件。

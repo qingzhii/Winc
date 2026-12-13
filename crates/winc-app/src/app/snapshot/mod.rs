@@ -39,6 +39,7 @@ mod settings;
 mod shots;
 mod status;
 mod svn_commit;
+mod svn_manage;
 mod table;
 #[cfg(unix)]
 mod terminal;

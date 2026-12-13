@@ -463,6 +463,19 @@ impl App {
         i: usize,
         path: PathBuf,
     ) {
+        if let Some(file) = self.svn_log_file(i) {
+            let is_mapped_file = !file.is_dir && file.local_path.as_ref() == Some(&path);
+            match command {
+                MenuCommand::GitShowDiff
+                | MenuCommand::CopyPath
+                | MenuCommand::CopyRelativePath
+                | MenuCommand::CopyFileName => {}
+                MenuCommand::GitOpenFile if is_mapped_file => {}
+                MenuCommand::Reveal if is_mapped_file => {}
+                MenuCommand::RevealInTree if is_mapped_file => {}
+                _ => return,
+            }
+        }
         match command {
             MenuCommand::GitShowDiff => self.open_log_file(i),
             MenuCommand::GitOpenFile => {

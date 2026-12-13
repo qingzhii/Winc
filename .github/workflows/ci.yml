@@ -203,7 +203,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/linux-packages
-          key: linux-packages-${{ steps.image.outputs.version }}-zsh-fish-dejavu-noto-cjk
+          key: linux-packages-${{ steps.image.outputs.version }}-zsh-fish-subversion-dejavu-noto-cjk
 
       # The restored files go back to the archive directory of apt, which then installs them
       # without the network: apt reads package files as an unprivileged user that has no access
@@ -214,7 +214,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RESTORED: ${{ steps.packages.outputs.cache-hit }}
-          PACKAGES: zsh fish fonts-dejavu-core fonts-noto-cjk
+          PACKAGES: zsh fish subversion fonts-dejavu-core fonts-noto-cjk
         run: |
           if [[ "${RESTORED}" == true ]] \
             && sudo cp ~/linux-packages/*.deb /var/cache/apt/archives/ \
@@ -231,6 +231,12 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
+
+      # Parser fixtures do not run SVN; these tests create private file:// repositories for history,
+      # Unicode paths, incoming updates, locks, changelists, and properties.
+      - name: Test SVN file repository integrations
+        if: runner.os == 'Linux'
+        run: cargo test -p winc-editor --lib svn:: --locked -- --ignored --nocapture
 
       # The step above runs on the system's ConPTY; this one repeats the end-to-end tests on the
       # version the installers ship. The files are removed so the build cache never holds them.

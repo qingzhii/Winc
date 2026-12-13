@@ -50,6 +50,10 @@ pub enum DialogPart {
     RebaseList,
     /// 交互式变基列表的第几行。
     RebaseRow(usize),
+    /// SVN 入站预览中的第几条路径。
+    SvnIncomingRow(usize),
+    /// SVN 入站预览中的下一页路径。
+    SvnIncomingPage,
     /// 交互式变基列表第几行的处理方式。
     RebaseAction(usize),
     /// 把选中的行上移。

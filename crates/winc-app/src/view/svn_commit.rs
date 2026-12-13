@@ -9,7 +9,6 @@
 
 use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
-use std::path::PathBuf;
 
 use winc_editor::git::Change;
 use winc_i18n::t;
@@ -42,6 +41,7 @@ pub(in crate::view) fn draw_svn_commit(app: &mut App, frame: &mut Frame<'_>) -> 
     app.hits.svn_commit.clear();
 
     draw_title(app, frame, parts.title);
+    draw_summary(app, frame, parts.summary);
 
     // 变更列表：滚动位置按内容的高度收紧，组标题随内容一起滚动。
     // 列表的下沿在卡片上方留出与组标题相同的间隔。
@@ -196,8 +196,15 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
     let p = app.palette.clone();
     let size = app.fonts.ui;
     let mut x = rect.x + LEAD;
-    ui_text(frame, app, x, rect, "SVN", p.text, rect);
-    x += frame.measure(Font::ui(size), "SVN") + 8.0;
+    let title = app
+        .svn
+        .commit
+        .changelist_filter
+        .as_ref()
+        .map_or_else(|| "SVN".to_owned(), |(name, _)| format!("SVN · {name}"));
+    let title = fit(frame, &title, size, rect.w * 0.52, false);
+    ui_text(frame, app, x, rect, &title, p.text, rect);
+    x += frame.measure(Font::ui(size), &title) + 8.0;
     if let Some(revision) = app.svn_commit_revision_text() {
         ui_text(frame, app, x, rect, &revision, p.text_dim, rect);
     }
@@ -239,6 +246,57 @@ fn draw_title(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
         app.hits.svn_commit.push((button, target));
         right = button.x - 10.0;
     }
+}
+
+/// 文件选择摘要与全选操作；选择范围遵循当前的 Changelist 筛选。
+fn draw_summary(app: &mut App, frame: &mut Frame<'_>, rect: Rect) {
+    let p = app.palette.clone();
+    frame.rect_clipped(rect, 0.0, p.sidebar_bg, rect);
+    frame.rect_clipped(
+        Rect::new(rect.x, rect.bottom() - 1.0, rect.w, 1.0),
+        0.0,
+        p.separator,
+        rect,
+    );
+    let (selected, total) = svn_selection_counts(app);
+    let summary = t!("svn-selection-summary", selected = selected, total = total);
+    ui_text_small(
+        frame,
+        app,
+        rect.x + LEAD,
+        rect,
+        &summary,
+        p.text_muted,
+        rect,
+    );
+    let label = if total > 0 && selected == total {
+        t!("svn-selection-none")
+    } else {
+        t!("svn-selection-all")
+    };
+    let size = app.fonts.ui;
+    let width = frame.measure(Font::ui(size), label) + 16.0;
+    let button = Rect::new(
+        rect.right() - LEAD - width,
+        rect.y + 3.0,
+        width,
+        rect.h - 6.0,
+    );
+    let hovered = app.pointer.hover == Hover::SvnCommit(SvnCommitTarget::ToggleAll);
+    draw_button(frame, &p, button, rect, hovered, false);
+    let text_width = frame.measure(Font::ui(size), label);
+    ui_text(
+        frame,
+        app,
+        button.x + (button.w - text_width) / 2.0,
+        button,
+        label,
+        if hovered { p.text } else { p.accent },
+        rect,
+    );
+    app.hits
+        .svn_commit
+        .push((button, SvnCommitTarget::ToggleAll));
 }
 
 /// 一组标题与它的各行；`y` 是当前的绘制位置（滚动区域的坐标，已减去滚动量）。
@@ -414,6 +472,7 @@ fn draw_row(app: &mut App, frame: &mut Frame<'_>, rect: Rect, row: &SvnCommitRow
                 | SvnCommitTarget::Delete(i)
                 | SvnCommitTarget::Add(i)
                 | SvnCommitTarget::Resolve(i, _)
+                | SvnCommitTarget::ConflictHelp(i)
         ) if i == *index
     );
     // 键盘（或右键）选中的行铺选中色，悬停的行铺浅色；与 git 的改动列表（[`row_color`]）
@@ -481,7 +540,7 @@ fn draw_row(app: &mut App, frame: &mut Frame<'_>, rect: Rect, row: &SvnCommitRow
             Change::Untracked => {
                 vec![(Cow::Borrowed(t!("svn-add")), SvnCommitTarget::Add(*index))]
             }
-            Change::Conflicted => vec![
+            Change::Conflicted if app.svn_text_conflict_at(*index) => vec![
                 (
                     Cow::Borrowed(t!("svn-resolve-mine")),
                     SvnCommitTarget::Resolve(*index, "mine-conflict"),
@@ -495,6 +554,10 @@ fn draw_row(app: &mut App, frame: &mut Frame<'_>, rect: Rect, row: &SvnCommitRow
                     SvnCommitTarget::Resolve(*index, "working"),
                 ),
             ],
+            Change::Conflicted => vec![(
+                Cow::Borrowed(t!("svn-conflict-help-short")),
+                SvnCommitTarget::ConflictHelp(*index),
+            )],
             _ => vec![
                 (
                     Cow::Borrowed(t!("svn-delete")),
@@ -536,6 +599,26 @@ fn draw_footer(
     let p = app.palette.clone();
     let focused = app.focus == Focus::CommitMessage && app.svn_message_shown();
     field_box(app, frame, parts.card, p.sidebar_bg, focused, false);
+    ui_text_small(
+        frame,
+        app,
+        parts.message_label.x,
+        parts.message_label,
+        t!("svn-commit-message-label"),
+        p.text_muted,
+        parts.card,
+    );
+    frame.rect_clipped(
+        Rect::new(
+            parts.message_label.x,
+            parts.message_label.bottom() - 1.0,
+            parts.message_label.w,
+            1.0,
+        ),
+        0.0,
+        p.separator,
+        parts.card,
+    );
 
     // 折行：宽度按信息文字区的内边距算（与 git 的 `message_area` 相同的内缩）。
     let side = crate::app::MESSAGE_PAD
@@ -621,17 +704,36 @@ fn draw_footer(
     caret
 }
 
+/// 当前筛选范围内的已选与总文件数。
+fn svn_selection_counts(app: &App) -> (usize, usize) {
+    let Some(status) = &app.svn.status else {
+        return (0, 0);
+    };
+    let mut selected = 0;
+    let mut total = 0;
+    for entry in &status.entries {
+        if entry.unstaged.is_none()
+            || app
+                .svn
+                .commit
+                .changelist_filter
+                .as_ref()
+                .is_some_and(|(_, paths)| !paths.contains(&entry.path))
+        {
+            continue;
+        }
+        total += 1;
+        selected += usize::from(app.svn.commit.picked(&entry.path));
+    }
+    (selected, total)
+}
+
 /// 当前勾选的文件数与是否可以提交；不可以提交时按钮置灰。
 fn svn_commit_count(app: &App) -> (Option<usize>, bool) {
-    let Some(status) = &app.svn.status else {
+    let Some(_) = &app.svn.status else {
         return (None, false);
     };
-    let picked: Vec<PathBuf> = status
-        .entries
-        .iter()
-        .filter(|entry| app.svn.commit.picked(&entry.path) && entry.unstaged.is_some())
-        .map(|entry| entry.path.clone())
-        .collect();
+    let (selected, _) = svn_selection_counts(app);
     let message_ok = !app.svn.commit.message.text().trim().is_empty();
-    (Some(picked.len()), !picked.is_empty() && message_ok)
+    (Some(selected), selected > 0 && message_ok)
 }

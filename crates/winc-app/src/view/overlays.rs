@@ -251,6 +251,25 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("workspace-stash-placeholder"),
                 t!("workspace-stash-hint").to_owned(),
             ),
+            crate::app::PromptKind::SvnChangelist(_) => (
+                t!("svn-changelist-prompt-title"),
+                t!("svn-changelist-prompt-placeholder"),
+                String::new(),
+            ),
+            crate::app::PromptKind::SvnLockComment(_) => (
+                t!("svn-lock-comment-prompt-title"),
+                t!("svn-lock-comment-prompt-placeholder"),
+                String::new(),
+            ),
+            crate::app::PromptKind::SvnPropertyName { delete, .. } => (
+                if *delete {
+                    t!("svn-property-delete-title")
+                } else {
+                    t!("svn-property-name-title")
+                },
+                t!("svn-property-name-placeholder"),
+                String::new(),
+            ),
             crate::app::PromptKind::RenameBranch { .. } => (
                 t!("workspace-rename-branch-title"),
                 t!("workspace-rename-branch-placeholder"),

@@ -73,6 +73,12 @@ pub enum PromptKind {
     Stash,
     /// 储藏这些文件的更改时输入说明。
     StashFiles(Vec<PathBuf>),
+    /// 给这些已捕获路径分配 SVN changelist。
+    SvnChangelist(Vec<PathBuf>),
+    /// 锁这些已捕获路径时输入说明。
+    SvnLockComment(Vec<PathBuf>),
+    /// 输入要创建、修改或删除的属性名。
+    SvnPropertyName { path: PathBuf, delete: bool },
     /// 新 Git 标签的名称；`at` 为标签指向的提交（完整的提交号）。
     NewTag { at: String },
     /// 分支的新名称；`old` 为当前名称。
@@ -93,7 +99,13 @@ impl PromptKind {
     pub fn takes_text(&self) -> bool {
         matches!(
             self,
-            Self::Stash | Self::StashFiles(_) | Self::NewTag { .. } | Self::RenameBranch { .. }
+            Self::Stash
+                | Self::StashFiles(_)
+                | Self::SvnChangelist(_)
+                | Self::SvnLockComment(_)
+                | Self::SvnPropertyName { .. }
+                | Self::NewTag { .. }
+                | Self::RenameBranch { .. }
         )
     }
 }

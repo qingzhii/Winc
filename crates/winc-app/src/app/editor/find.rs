@@ -711,6 +711,20 @@ impl App {
             PromptKind::GoToOffset => self.go_to_offset(&input),
             PromptKind::Stash => self.git_stash(&input),
             PromptKind::StashFiles(paths) => self.git_stash_files(&input, paths),
+            PromptKind::SvnChangelist(paths) => {
+                self.svn_set_changelist(paths, input.trim().to_owned())
+            }
+            PromptKind::SvnLockComment(paths) => self.svn_lock_paths(paths, input),
+            PromptKind::SvnPropertyName { path, delete } => {
+                let name = input.trim().to_owned();
+                if !name.is_empty() {
+                    if delete {
+                        self.svn_delete_property_ask(path, name);
+                    } else {
+                        self.svn_open_property_value(path, name);
+                    }
+                }
+            }
             PromptKind::NewTag { at } => self.git_new_tag(&input, at),
             PromptKind::RenameBranch { old } => self.git_rename_branch(old, &input),
             PromptKind::VimSearch { .. } | PromptKind::VimCommand => {

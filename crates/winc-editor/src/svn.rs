@@ -11,14 +11,23 @@
 //! 访问仓库，离线时失败并提示；`svn status` 和 `svn cat -r BASE` 只读工作副本，离线可用。
 //! 界面线程不调用这里的函数。
 
+mod diagnostics;
 pub mod discover;
+mod incoming;
+mod log;
+mod manage;
 mod parse;
+mod text;
 mod time;
 
 #[cfg(test)]
 mod tests;
 
+pub use diagnostics::{SvnDiagnosticProblem, SvnDiagnostics, SvnProblemKind};
 pub use discover::{find_repositories, find_root, scan_repositories};
+pub use incoming::{IncomingChanges, IncomingEntry};
+pub use log::{SvnCommitFile, repository_content, revision_files};
+pub use manage::{SvnLock, SvnProperty};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,6 +80,12 @@ pub struct SvnStatus {
     ///
     /// 冲突文件旁边的 `foo.c.mine`、`foo.c.r120` 等痕迹文件在解析时过滤，不列出。
     pub unresolved: Vec<PathBuf>,
+    /// SVN 标记的文本冲突，与文件是否仍含冲突标记无关。
+    pub text_conflicts: Vec<PathBuf>,
+    /// SVN 标记的属性冲突。
+    pub property_conflicts: Vec<PathBuf>,
+    /// SVN 标记的树冲突（包括缺失、删除的条目）。
+    pub tree_conflicts: Vec<PathBuf>,
     /// 有变化的文件超过 [`STATUS_LIMIT`] 个、`entries` 只含前一部分时为 `true`。
     pub truncated: bool,
 }
@@ -268,7 +283,8 @@ impl Svn {
             .entries
             .iter()
             .filter(|entry| {
-                entry.conflicted() && crate::git::merge::file_has_conflicts(&entry.path)
+                status.text_conflicts.contains(&entry.path)
+                    && crate::git::merge::file_has_conflicts(&entry.path)
             })
             .map(|entry| entry.path.clone())
             .collect();
@@ -390,15 +406,8 @@ impl Svn {
         revision: &str,
         cancel: &Cancel,
     ) -> Result<Vec<CommitFile>, String> {
-        let mut command = self.command(root);
-        command.args(["log", "--xml", "--verbose", "-r"]);
-        command.arg(revision);
-        let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
-            .map_err(|e| failure(e, t!("svn-run-failed")))?;
-        if !output.status.success() || is_not_a_working_copy(&output.stderr) {
-            return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
-        }
-        Ok(parse::log_files(&output.stdout, root, url, repository))
+        self.revision_files(root, url, repository, revision, cancel)
+            .map(log::legacy_files)
     }
 
     /// 修订版本 `revision`（`120` 这样不带 `r` 前缀的编号）改动的各文件及其增删行数，按 diff
@@ -416,15 +425,19 @@ impl Svn {
         revision: &str,
         cancel: &Cancel,
     ) -> Result<Vec<DiffCount>, String> {
-        let mut command = self.command(root);
-        command.args(["diff", "-c", "--internal-diff", "--"]);
-        command.arg(revision);
+        let mut command = self.diffstat_command(root, revision);
         let output = process::run(&mut command, Vec::new(), LOG_TIMEOUT, cancel)
             .map_err(|e| failure(e, t!("svn-run-failed")))?;
         if !output.status.success() || is_not_a_working_copy(&output.stderr) {
             return Err(stderr_message(&output.stderr, t!("svn-run-failed")));
         }
         Ok(parse::diffstat(&output.stdout, root))
+    }
+
+    pub(super) fn diffstat_command(&self, root: &Path, revision: &str) -> Command {
+        let mut command = self.command(root);
+        command.args(["diff", "-c", revision, "--internal-diff", "--"]);
+        command
     }
 
     /// 逐行追溯：每一行最后一次由哪个修订版本改动。
@@ -823,7 +836,7 @@ fn is_not_a_working_copy(stderr: &[u8]) -> bool {
 ///
 /// svn 的错误在 stderr 的最后一行（`svn: E175013: ...`）。
 fn stderr_message(stderr: &[u8], fallback: impl Into<String>) -> String {
-    let text = String::from_utf8_lossy(stderr);
+    let text = text::native(stderr);
     let line = text
         .lines()
         .rev()

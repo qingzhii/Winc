@@ -50,6 +50,9 @@ impl App {
         let Some(root) = self.log_root(id) else {
             return;
         };
+        if self.log_is_svn(&root) {
+            return;
+        }
         let view = self.log_document(id).and_then(|d| d.log.as_deref());
         let Some(details) = view.and_then(|v| v.details.as_ref()) else {
             return;

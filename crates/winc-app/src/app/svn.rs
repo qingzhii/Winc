@@ -5,6 +5,7 @@
 //! 相同的形态；提交视图、差异、日志、追溯按需实现，不共用 [`super::git::GitState`]。
 
 pub(crate) mod commit;
+pub(crate) mod manage;
 pub(crate) mod merge;
 
 use std::collections::{HashMap, HashSet};
@@ -62,8 +63,8 @@ impl SharedSvn {
     }
 }
 
-/// 一次状态刷新的结果：（工作副本的根目录，读到的状态或失败原因，是否没有可用的 `svn`）。
-type Outcome = (PathBuf, Result<SvnStatus, String>, bool);
+/// 一次状态刷新的结果：（工作副本根目录、刷新代号、状态或失败原因、是否没有可用的 `svn`）。
+type Outcome = (PathBuf, u64, Result<SvnStatus, String>, bool);
 
 /// 一次 SVN 操作（更新、清理、提交和文件操作）的结果。
 pub(crate) enum Operation {
@@ -84,6 +85,8 @@ pub(crate) enum Operation {
     Deleted(Result<(), String>),
     /// 解决冲突完成或失败原因。
     Resolved(Result<(), String>),
+    /// 管理操作（锁、更改列表、属性）完成或失败。
+    Managed(Result<(), String>),
     /// 没有可用的 `svn`（后台任务的工具查找失败）。
     Failed(String),
 }
@@ -137,6 +140,8 @@ pub(crate) struct SvnState {
     pub(crate) operating_update: Option<bool>,
     /// 提交视图：勾选、提交信息。
     pub commit: commit::SvnCommitState,
+    /// 按需管理与远端预览：后台请求结果和稳定路径选择。
+    pub(crate) manage: manage::SvnManageState,
     /// 冲突标记的识别与跳转（[`merge`]）。
     pub merge: merge::SvnMergeState,
     /// 开着的 SVN 输出标签已经显示到输出记录的第几个字节（见 `winc_editor::git::output_snapshot`）；
@@ -170,6 +175,7 @@ impl Default for SvnState {
             operating: false,
             operating_update: None,
             commit: Default::default(),
+            manage: Default::default(),
             merge: Default::default(),
             output_shown: 0,
         }
@@ -209,7 +215,7 @@ impl App {
 
     /// 在后台运行一次访问仓库的操作；同一时刻最多一个，运行期间再次请求被忽略。
     fn svn_operate(&mut self, update: bool) {
-        if !self.svn_enabled() || self.svn.operating {
+        if !self.svn_enabled() || self.svn.operating || self.svn.commit.running {
             return;
         }
         let Some(root) = self.svn.root.clone() else {
@@ -287,6 +293,28 @@ impl App {
                 Operation::Added(result) => self.notify_operation(result, t!("svn-added")),
                 Operation::Deleted(result) => self.notify_operation(result, t!("svn-deleted")),
                 Operation::Resolved(result) => self.notify_operation(result, t!("svn-resolved")),
+                Operation::Managed(result) => {
+                    let property_form = self.overlays.form_dialog.as_ref().is_some_and(|dialog| {
+                        matches!(
+                            dialog.kind,
+                            crate::app::git::form::FormKind::SvnPropertyValue { .. }
+                        )
+                    });
+                    if property_form {
+                        match result {
+                            Ok(()) => self.close_form_dialog(),
+                            Err(error) => {
+                                if let Some(dialog) = &mut self.overlays.form_dialog {
+                                    dialog.running = None;
+                                    dialog.error = Some(error.clone());
+                                }
+                                self.notify(crate::app::NoticeKind::Error, error);
+                            }
+                        }
+                    } else {
+                        self.notify_operation(result, t!("svn-manage-done"));
+                    }
+                }
                 Operation::Failed(error) => self.notify(crate::app::NoticeKind::Error, error),
             }
             self.svn_refresh();
@@ -515,13 +543,19 @@ impl App {
         if self.svn.root == root {
             return;
         }
+        if let Some(running) = self.svn.running.take() {
+            running.cancel();
+        }
+        self.svn.again = false;
         self.svn.root = root;
+        self.svn.manage.clear();
         self.svn.status = None;
         self.svn.decorations.clear();
         self.svn.ignored_paths.clear();
         // 收起的目录按相对路径记（见 `SvnCommitState`），换了工作副本一并清掉；
         // 「上次提交」记的是这个副本的修订版本，同样清掉。
         self.svn.commit.clear_folded();
+        self.svn.commit.changelist_filter = None;
         self.svn.commit.last = None;
         self.svn.generation += 1;
         self.svn_refresh();
@@ -594,11 +628,12 @@ impl App {
         let cancel = Cancel::default();
         self.svn.running = Some(cancel.clone());
         let sender = self.svn.sender.clone();
+        let generation = self.svn.generation;
         // 上次未找到 `svn` 时本次在后台重新查找（用户可能刚安装）。
         self.spawn_svn(UserEvent::SvnStatus, move |tool| {
             let outcome = match tool {
-                Err(problem) => (root.clone(), Err(problem), true),
-                Ok(svn) => (root.clone(), svn.status(&root, &cancel), false),
+                Err(problem) => (root.clone(), generation, Err(problem), true),
+                Ok(svn) => (root.clone(), generation, svn.status(&root, &cancel), false),
             };
             let _ = sender.send(outcome);
         });
@@ -621,9 +656,10 @@ impl App {
     /// 接收后台刷新的结果；成功时更新文件树的徽章。
     pub(super) fn poll_svn(&mut self) {
         self.svn_take_scan();
-        while let Ok((root, outcome, missing)) = self.svn.receiver.try_recv() {
-            // 期间换了工作副本：结果属于原来的副本，丢弃。
-            if self.svn.root.as_deref() != Some(root.as_path()) {
+        while let Ok((root, generation, outcome, missing)) = self.svn.receiver.try_recv() {
+            // 期间换了工作副本或重开了同一副本：结果属于旧刷新，丢弃。
+            if self.svn.root.as_deref() != Some(root.as_path()) || self.svn.generation != generation
+            {
                 continue;
             }
             self.svn.running = None;
@@ -650,6 +686,7 @@ impl App {
             self.svn.again = false;
             self.svn_refresh_status();
         }
+        self.svn_manage_poll();
     }
 
     /// `.svn` 不在可靠的监视范围内、SVN 模块开着且有当前工作副本时，定时补查本地状态。

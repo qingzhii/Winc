@@ -357,6 +357,38 @@ pub enum Action {
     SvnUpdate,
     /// 清理 SVN 工作副本（`svn cleanup`）。
     SvnCleanup,
+    /// 展示 `svn status -u` 入站预览；更新须再次确认并固定到预览修订版本。
+    SvnCheckUpdates,
+    /// 更新提交视图当前选中的入站路径（没有选中时更新预览全部路径）。
+    SvnUpdateIncoming,
+    /// 只读检查 SVN 工具、工作副本地址和网络连接。
+    SvnDiagnostics,
+    /// 查看所选 SVN 路径的锁及锁所有者。
+    SvnManageLocks,
+    /// 锁定所选路径，输入锁说明。
+    SvnLockSelected,
+    /// 解锁所选路径（不会强行破坏其他用户的锁）。
+    SvnUnlockSelected,
+    /// 强制解锁所选路径（需要单独确认）。
+    SvnForceUnlockSelected,
+    /// 将所选路径分配到 changelist。
+    SvnAssignChangelist,
+    /// 从 changelist 中移除所选路径。
+    SvnRemoveChangelist,
+    /// 查看工作副本的 changelist 分组。
+    SvnManageChangelists,
+    /// 按当前所选文件所属的 changelist 筛选提交列表。
+    SvnCommitSelectedChangelist,
+    /// 清除当前 changelist 筛选，恢复显示全部工作副本改动。
+    SvnClearChangelistFilter,
+    /// 查看所选 SVN 路径的版本属性。
+    SvnManageProperties,
+    /// 创建或编辑所选路径的 SVN 版本属性。
+    SvnSetProperty,
+    /// 删除所选路径上的 SVN 版本属性（确认后执行）。
+    SvnDeleteProperty,
+    /// 打开 SVN 冲突列表和安全解决操作。
+    SvnManageConflicts,
     /// 打开当前文件的差异（Git 或 SVN，按文件所在的工作副本决定）。
     GitShowChanges,
     /// 打开「未提交的更改」标签：所有未提交的更改按文件依次排在一个标签里。
