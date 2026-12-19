@@ -751,10 +751,10 @@ impl Default for LogState {
     }
 }
 
+#[cfg(all(test, unix))]
 impl LogState {
-    /// 把 `root` 记为 SVN 日志根，`App::log_is_svn` 据此识别它。生产代码在打开 SVN 日志时
-    /// 调用；快照测试注入状态时用它代替直接访问私有字段。
-    #[cfg(test)]
+    /// 把 `root` 记为 SVN 日志根，`App::log_is_svn` 据此识别它。快照测试（仅 unix 编译）注入
+    /// 状态时用它代替直接访问私有的 `svn_roots`。
     pub(crate) fn track_svn_root(&mut self, root: &Path) {
         self.svn_roots.insert(root.to_path_buf());
     }
