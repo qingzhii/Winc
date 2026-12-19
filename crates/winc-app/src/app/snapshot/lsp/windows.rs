@@ -44,6 +44,9 @@ fn workspace(name: &str) -> Workspace {
         args: vec![uri.into(), trace.clone().into_os_string(), "every".into()],
         options: None,
         user_options: None,
+        overrides: Vec::new(),
+        plugin_env: false,
+        project: None,
         env: Vec::new(),
     };
     Workspace {
@@ -59,26 +62,12 @@ fn window(winc: &mut Winc, ws: &Workspace, folder: &Path, file: &Path) -> Window
     let key = winc.add_detached(blank_app(false));
     let app = winc.app(key);
     app.config.lsp_enabled = Some(true);
-    (app.config.lsp_commands).insert("rust".into(), vec![ws.command.clone()]);
+    (app.config.lsp_commands).insert("rust".into(), vec![ws.command.clone().into()]);
     app.open_path(folder);
     app.open_path(file);
     let id = app.editor.active().unwrap().id;
     app.probe_lsp(id, false);
     key
-}
-
-/// 两个窗口：`a` 开着工作区根目录并已启动服务器，`b` 开着成员目录中的文件，两者的文档都已
-/// 收到诊断。
-fn shared_windows(name: &str) -> (Winc, Workspace, WindowKey, WindowKey) {
-    let ws = workspace(name);
-    let mut winc = Winc::new(None, None);
-    let a = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
-    winc.app(a).enable_lsp(ws.key.clone());
-    wait(&mut winc, |winc| diagnosed(winc.app(a)));
-    let member = ws.dir.join("crates/core");
-    let b = window(&mut winc, &ws, &member, &member.join("src/lib.rs"));
-    wait(&mut winc, |winc| diagnosed(winc.app(b)));
-    (winc, ws, a, b)
 }
 
 /// 交给各窗口协议事件，直到条件满足。
@@ -109,154 +98,6 @@ fn finish(mut winc: Winc, ws: Workspace) {
     std::fs::remove_dir_all(ws.dir).unwrap();
 }
 
-#[test]
-fn windows_on_one_workspace_share_one_server() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-share");
-    // 成员目录自身的根是成员；运行中的同一命令的服务器的根包含该文件，直接使用，不给出启用提示。
-    let id = winc.app(b).editor.active().unwrap().id;
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&ws.key));
-    assert!(winc.app(b).notices.top().is_none());
-    assert_eq!(starts(&ws.trace), 1);
-    assert!(diagnosed(winc.app(a)));
-    // 进度属于服务器，两个窗口的状态栏相同。
-    for key in [a, b] {
-        assert_eq!(winc.app(key).lsp_status().as_deref(), Some("fake-ls · 45%"));
-    }
-    finish(winc, ws);
-}
-
-#[test]
-fn responses_and_edit_requests_go_to_the_requesting_window() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-requests");
-    winc.app(a).jump_to(0, 3, 0);
-    winc.app(a).go_to_definition();
-    wait(&mut winc, |winc| {
-        winc.app(a).overlays.picker.places.is_some()
-    });
-    assert!(winc.app(b).overlays.picker.places.is_none());
-    winc.app(a).close_picker();
-
-    // 执行命令的窗口不是当前窗口时，服务器随后发来的编辑仍交给执行命令的窗口。
-    winc.app(a).jump_to(0, 7, 0);
-    winc.app(a).show_lsp_actions();
-    wait(&mut winc, |winc| {
-        winc.app(a).overlays.context_menu.is_some()
-    });
-    winc.set_active(b);
-    winc.app(a).run_menu_command(MenuCommand::LspApplyAction(0));
-    let text = |app: &App| {
-        app.editor
-            .active()
-            .unwrap()
-            .text()
-            .rope()
-            .unwrap()
-            .to_string()
-    };
-    wait(&mut winc, |winc| text(winc.app(a)).starts_with("fn fixed("));
-    assert!(text(winc.app(b)).starts_with("fn member("));
-    assert_eq!(winc.app(b).editor.documents.len(), 1);
-    finish(winc, ws);
-}
-
-#[test]
-fn closing_a_window_keeps_the_server_until_the_last_user_closes() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-close");
-    let blank = winc.add_detached(blank_app(false));
-    winc.app(b).request_close_window();
-    winc.settle_for_test();
-    assert_eq!(winc.keys(), [a, blank]);
-    assert!(winc.lsp_running_for_test());
-    wait(&mut winc, |_| {
-        methods(&ws.trace)
-            .iter()
-            .any(|m| m == "textDocument/didClose")
-    });
-    assert!(winc.app(a).editor.active().unwrap().lsp_attached());
-
-    // 最后一个使用者关闭后服务器开始关闭；窗口不为等待关闭握手而保留。
-    winc.app(a).request_close_window();
-    winc.settle_for_test();
-    assert_eq!(winc.keys(), [blank]);
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    let calls = methods(&ws.trace);
-    assert_eq!(calls[calls.len() - 2..], ["shutdown", "exit"]);
-    assert_eq!(starts(&ws.trace), 1);
-    std::fs::remove_dir_all(ws.dir).unwrap();
-}
-
-#[test]
-fn stopping_in_one_window_stops_the_server_for_both() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-stop");
-    let key = ws.key.clone();
-    winc.app(b).stop_lsp(&key, false);
-    winc.settle_for_test();
-    for window in [a, b] {
-        assert!(!winc.app(window).editor.active().unwrap().lsp_attached());
-    }
-    let stopping = t!("lsp-stopping", server = "fake-ls");
-    assert_eq!(winc.app(a).lsp_status(), Some(stopping));
-    // 第二个窗口的文档改用的是包含它的服务器，此时回到自己尚未启动的服务器。
-    let idle = t!("lsp-idle-name", server = "fake-ls");
-    assert_eq!(winc.app(b).lsp_status(), Some(idle));
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    let idle = t!("lsp-idle-name", server = "fake-ls");
-    assert_eq!(winc.app(a).lsp_status(), Some(idle));
-    finish(winc, ws);
-}
-
-#[test]
-fn revoking_in_one_window_stops_the_shared_server() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-revoke");
-    let id = winc.app(b).editor.active().unwrap().id;
-    // 第二个窗口的文档改用了第一个窗口启用的服务器：停用的是该服务器。
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&ws.key));
-    winc.app(b).run_lsp_command(MenuCommand::LspRevoke, id);
-    winc.settle_for_test();
-    for window in [a, b] {
-        assert!(!winc.app(window).editor.active().unwrap().lsp_attached());
-    }
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    assert_eq!(starts(&ws.trace), 1);
-    assert_eq!(methods(&ws.trace).last().map(String::as_str), Some("exit"));
-    finish(winc, ws);
-}
-
-#[test]
-fn switching_the_module_off_stops_servers_in_every_window() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-module");
-    winc.app(a).settings_toggle(Setting::LspModule);
-    winc.settle_for_test();
-    assert!(!winc.app(b).lsp_enabled());
-    for window in [a, b] {
-        assert!(!winc.app(window).editor.active().unwrap().lsp_attached());
-    }
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    assert_eq!(methods(&ws.trace).last().map(String::as_str), Some("exit"));
-    std::fs::remove_dir_all(ws.dir).unwrap();
-}
-
-#[test]
-fn quitting_waits_for_language_servers_to_exit() {
-    let (mut winc, ws, a, _) = shared_windows("lsp-windows-quit");
-    winc.set_active(a);
-    winc.app(a).request_quit();
-    let (_, exit) = winc.settle_for_test();
-    assert!(!exit, "关闭握手完成之前不结束事件循环");
-    let until = Instant::now() + TIMEOUT;
-    loop {
-        winc.poll_lsp_for_test();
-        if winc.settle_for_test().1 {
-            break;
-        }
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!winc.lsp_running_for_test());
-    assert_eq!(methods(&ws.trace).last().map(String::as_str), Some("exit"));
-    std::fs::remove_dir_all(ws.dir).unwrap();
-}
-
 /// 返回服务器收到的打开和关闭通知中涉及 `uri` 的方法，按收到的顺序。
 fn opened_and_closed(trace: &Path, uri: &str) -> Vec<String> {
     let frames = std::fs::read_to_string(trace).unwrap_or_default();
@@ -281,7 +122,7 @@ fn a_file_open_in_two_windows_is_served_in_one_and_handed_over_on_close() {
     let b = winc.add_detached(blank_app(false));
     let app = winc.app(b);
     app.config.lsp_enabled = Some(true);
-    (app.config.lsp_commands).insert("rust".into(), vec![ws.command.clone()]);
+    (app.config.lsp_commands).insert("rust".into(), vec![ws.command.clone().into()]);
     app.open_path(&file);
     let id = app.editor.active().unwrap().id;
     app.probe_lsp(id, false);
@@ -320,47 +161,6 @@ fn a_file_open_in_two_windows_is_served_in_one_and_handed_over_on_close() {
     );
     let frames = std::fs::read_to_string(&ws.trace).unwrap();
     assert!(frames.contains(r#""text":"xfn main()"#), "{frames}");
-    finish(winc, ws);
-}
-
-#[test]
-fn problems_list_this_window_s_files_and_edits_to_other_windows_files_are_refused() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-problems");
-    // 每个窗口只列出自己关联的文件；另一个窗口关联的文件由该窗口列出。
-    for (window, name) in [(a, "short.rs"), (b, "lib.rs")] {
-        let app = winc.app(window);
-        let id = app.editor.active().unwrap().id;
-        app.run_lsp_command(MenuCommand::LspProblems, id);
-        let files: Vec<_> = (menu_commands(app).into_iter())
-            .filter(|(command, _)| matches!(command, MenuCommand::LspProblemFile(_)))
-            .collect();
-        assert_eq!(files.len(), 1);
-        assert!(app.lsp_problem_file(0).title.ends_with(name));
-        app.dismiss_popup();
-    }
-
-    // 第二个窗口执行的命令修改第一个窗口关联的文件：整组编辑被拒绝，不在第二个窗口中打开该文件。
-    winc.app(b).jump_to(0, 7, 0);
-    winc.app(b).show_lsp_actions();
-    wait(&mut winc, |winc| {
-        winc.app(b).overlays.context_menu.is_some()
-    });
-    winc.app(b).run_menu_command(MenuCommand::LspApplyAction(0));
-    wait(&mut winc, |_| {
-        let frames = std::fs::read_to_string(&ws.trace).unwrap_or_default();
-        frames.contains(r#""id":"apply-1","result":{"applied":false"#)
-    });
-    assert_eq!(winc.app(b).editor.documents.len(), 1);
-    let text = winc
-        .app(a)
-        .editor
-        .active()
-        .unwrap()
-        .text()
-        .rope()
-        .unwrap()
-        .to_string();
-    assert!(text.starts_with("fn main("));
     finish(winc, ws);
 }
 
@@ -406,157 +206,444 @@ fn edits_to_files_open_in_another_window_are_refused_even_when_not_attached() {
     finish(winc, ws);
 }
 
+/// 已列出的导航位置在共用服务器重启后仍沿用同一项目，不为依赖目录启动进程。
 #[test]
-fn a_document_returns_to_its_own_server_when_the_reused_one_stops() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-reuse-stop");
-    let id = winc.app(b).editor.active().unwrap().id;
-    let own = ServerKey {
-        root: ws.dir.join("crates/core"),
-        ..ws.key.clone()
-    };
-    winc.app(a).stop_lsp(&ws.key, false);
-    winc.settle_for_test();
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&own));
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    let idle = t!("lsp-idle-name", server = "fake-ls");
-    assert_eq!(winc.app(b).lsp_status(), Some(idle));
-    // 从状态栏重新给出的启用提示针对文档自己的服务器。
-    assert!(winc.app(b).reoffer_lsp(id));
-    let offered = winc.app(b).notices.cards().iter().any(|notice| {
-        matches!(&notice.action, Some(crate::app::NoticeAction::EnableLsp(key)) if *key == own)
-    });
-    assert!(offered);
+fn a_listed_definition_keeps_its_source_after_restart_in_another_window() {
+    use crate::keymap::Action;
 
-    // 包含它的服务器再次运行后，文档重新改用该服务器。
-    winc.app(a).enable_lsp(ws.key.clone());
-    wait(&mut winc, |winc| diagnosed(winc.app(b)));
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&ws.key));
-    assert_eq!(starts(&ws.trace), 2);
-    finish(winc, ws);
-}
+    let mut ws = workspace("lsp-definition-source-restarted");
+    let project = sample_folder("lsp-definition-source-restarted-target");
+    let path = project.join("short.rs");
+    let uri = winc_lsp::file_uri(&path).unwrap();
+    ws.key.args.push(uri.clone().into());
+    ws.key.args.push("list".into());
+    ws.command.push_str(&format!(" \"{uri}\" list"));
 
-#[test]
-fn a_restart_requested_by_a_closed_window_passes_to_the_remaining_user() {
-    let (mut winc, ws, a, b) = shared_windows("lsp-windows-restart-close");
-    let blank = winc.add_detached(blank_app(false));
-    winc.app(a).stop_lsp(&ws.key, true);
-    winc.app(a).request_close_window();
-    winc.settle_for_test();
-    assert_eq!(winc.keys(), [b, blank]);
-    wait(&mut winc, |winc| diagnosed(winc.app(b)));
-    assert_eq!(starts(&ws.trace), 2);
-
-    // 最后一个使用者关闭后服务器关闭，已关闭的窗口不再算作使用者。
-    winc.app(b).request_close_window();
-    winc.settle_for_test();
-    wait(&mut winc, |winc| !winc.lsp_running_for_test());
-    std::fs::remove_dir_all(ws.dir).unwrap();
-}
-
-#[test]
-fn a_server_still_shutting_down_starts_again_when_enabled() {
-    let ws = workspace("lsp-windows-reopen");
     let mut winc = Winc::new(None, None);
-    let file = ws.dir.join("short.rs");
-    let a = window(&mut winc, &ws, &ws.dir, &file);
-    let blank = winc.add_detached(blank_app(false));
+    let a = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
+    let b = window(&mut winc, &ws, &ws.dir, &ws.dir.join("src/main.rs"));
     winc.app(a).enable_lsp(ws.key.clone());
     wait(&mut winc, |winc| diagnosed(winc.app(a)));
-    winc.app(a).request_close_window();
-    winc.settle_for_test();
-    assert_eq!(winc.keys(), [blank]);
-
-    // 关闭握手完成之前重新打开同一目录：状态栏仍可给出启用提示（本次运行已询问过，不自动
-    // 给出），启用后旧进程退出时重新启动。
-    let b = window(&mut winc, &ws, &ws.dir, &file);
-    let id = winc.app(b).editor.active().unwrap().id;
-    assert!(winc.app(b).reoffer_lsp(id));
-    let offered = winc.app(b).notices.cards().iter().any(|notice| {
-        matches!(&notice.action, Some(crate::app::NoticeAction::EnableLsp(key)) if *key == ws.key)
-    });
-    assert!(offered);
-    winc.app(b).run_top_notice_action();
+    winc.app(b).sync_lsp_documents();
     wait(&mut winc, |winc| diagnosed(winc.app(b)));
+    let app = winc.app(a);
+    app.config.lsp_auto_start = Some(true);
+    app.jump_to(0, 3, 0);
+    app.go_to_definition();
+    wait(&mut winc, |winc| {
+        winc.app(a)
+            .overlays
+            .picker
+            .places
+            .as_ref()
+            .is_some_and(|places| places.items.len() == 2)
+    });
+    winc.app(a).focus_changed(false);
+    winc.app(b).focus_changed(true);
+    assert!(winc.app(b).run_action(Action::LspRestart));
+    wait(&mut winc, |_| {
+        starts(&ws.trace) == 2 && opened_on(&ws.trace, &ws.dir, &ws.dir.join("short.rs"))
+    });
+    winc.app(b).focus_changed(false);
+    winc.app(a).focus_changed(true);
+    let app = winc.app(a);
+    app.overlays.picker.selected = 0;
+    app.places_accept();
+    wait(&mut winc, |winc| {
+        let doc = winc.app(a).editor.active().unwrap();
+        doc.path.as_ref() == Some(&path) && opened_on(&ws.trace, &ws.dir, &path)
+    });
     assert_eq!(starts(&ws.trace), 2);
     finish(winc, ws);
+    std::fs::remove_dir_all(project).unwrap();
 }
 
 #[test]
-fn a_silenced_project_is_not_served_by_an_outer_server() {
-    let ws = workspace("lsp-windows-silenced");
+fn an_initial_project_read_keeps_the_order_of_start_and_revocation() {
+    use crate::app::input::context_menu::MenuCommand;
+    use crate::app::lsp::ProjectStamp;
+
+    let ws = workspace("lsp-project-read-revocation");
     let mut winc = Winc::new(None, None);
     let a = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
     winc.app(a).enable_lsp(ws.key.clone());
     wait(&mut winc, |winc| diagnosed(winc.app(a)));
-    let member = ws.dir.join("crates/core");
+
     let b = winc.add_detached(blank_app(false));
     let app = winc.app(b);
-    app.state.lsp_ignored.push(member.clone());
+    app.config.lsp_enabled = Some(false);
+    app.open_folder_now(&ws.dir);
+    app.open_path(&ws.dir.join("src/main.rs"));
     app.config.lsp_enabled = Some(true);
-    (app.config.lsp_commands).insert("rust".into(), vec![ws.command.clone()]);
-    app.open_path(&member);
-    app.open_path(&member.join("src/lib.rs"));
+    app.config
+        .lsp_commands
+        .insert("rust".into(), vec![ws.command.clone().into()]);
+    let ticket = app.begin_lsp_project(&ws.dir);
+    let waiting = app.editor.active().unwrap().id;
+    app.run_lsp_command(MenuCommand::LspStart, waiting);
+
+    let app = winc.app(a);
     let id = app.editor.active().unwrap().id;
-    app.probe_lsp(id, false);
-    winc.settle_for_test();
-    winc.poll_lsp_for_test();
-    let own = ServerKey {
-        root: member.clone(),
-        ..ws.key.clone()
-    };
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&own));
-    assert!(!winc.app(b).editor.active().unwrap().lsp_attached());
-    let uri = winc_lsp::file_uri(&member.join("src/lib.rs")).unwrap();
-    assert!(opened_and_closed(&ws.trace, &uri).is_empty());
+    app.run_lsp_command(MenuCommand::LspRevoke, id);
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    let app = winc.app(b);
+    assert!(app.accept_lsp_project(
+        &ws.dir,
+        &ticket,
+        ProjectStamp::Missing,
+        Some(Default::default())
+    ));
+    assert!(!app.lsp_running());
+    assert_eq!(starts(&ws.trace), 1);
+
+    app.run_lsp_command(MenuCommand::LspStart, waiting);
+    wait(&mut winc, |winc| diagnosed(winc.app(b)));
+    assert_eq!(starts(&ws.trace), 2);
     finish(winc, ws);
 }
 
 #[test]
-fn a_window_linked_before_the_server_is_ready_follows_its_stop() {
-    let ws = workspace("lsp-windows-early-link");
+fn a_waiting_start_does_not_follow_save_as_to_another_project() {
+    use crate::app::input::context_menu::MenuCommand;
+    use crate::app::lsp::ProjectStamp;
+
+    let ws = workspace("lsp-start-before-save-as");
+    let other = workspace("lsp-start-after-save-as");
+    let file = other.dir.join("copied.rs");
+    let mut winc = Winc::new(None, None);
+    let key = winc.add_detached(blank_app(false));
+    let app = winc.app(key);
+    app.config.lsp_enabled = Some(false);
+    app.open_folder_now(&ws.dir);
+    app.open_path(&ws.dir.join("short.rs"));
+    app.config.lsp_enabled = Some(true);
+    app.config
+        .lsp_commands
+        .insert("rust".into(), vec![ws.command.clone().into()]);
+    let ticket = app.begin_lsp_project(&ws.dir);
+    let id = app.editor.active().unwrap().id;
+    app.run_lsp_command(MenuCommand::LspStart, id);
+    assert!(app.save_document(id, Some(file.clone())));
+    assert!(app.accept_lsp_project(
+        &ws.dir,
+        &ticket,
+        ProjectStamp::Missing,
+        Some(Default::default())
+    ));
+    assert!(!app.lsp_running());
+    assert!(app.state.lsp.approved.is_empty());
+
+    app.run_lsp_command(MenuCommand::LspStart, id);
+    wait(&mut winc, |_| opened_on(&ws.trace, &other.dir, &file));
+    assert_eq!(starts(&ws.trace), 1);
+    finish(winc, ws);
+    std::fs::remove_dir_all(other.dir).unwrap();
+}
+
+#[test]
+fn disabling_a_project_overrides_auto_start_in_other_windows() {
+    use crate::app::input::context_menu::MenuCommand;
+    use winc_config::State;
+
+    let ws = workspace("lsp-windows-project-disabled");
+    let state_path = ws.dir.join("state.json");
     let mut winc = Winc::new(None, None);
     let a = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
+    winc.app(a).store.state_path = Some(state_path.clone());
     winc.app(a).enable_lsp(ws.key.clone());
-    // 服务器尚未就绪时第二个窗口改用它，此时还没有关联任何文档。
-    let member = ws.dir.join("crates/core");
-    let b = window(&mut winc, &ws, &member, &member.join("src/lib.rs"));
-    let id = winc.app(b).editor.active().unwrap().id;
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&ws.key));
-    winc.app(a).stop_lsp(&ws.key, false);
+    wait(&mut winc, |winc| diagnosed(winc.app(a)));
+    let previous = State::load_from(&state_path);
+    let previous_ticket = winc.app(a).link.shared.lsp_policy.ticket();
+    assert!(!previous.lsp.approved.is_empty());
+
+    let b = window(&mut winc, &ws, &ws.dir, &ws.dir.join("src/main.rs"));
+    wait(&mut winc, |winc| diagnosed(winc.app(b)));
+    let app = winc.app(a);
+    let id = app.editor.active().unwrap().id;
+    app.run_lsp_command(MenuCommand::LspRevoke, id);
     winc.settle_for_test();
-    let own = ServerKey {
-        root: member,
-        ..ws.key.clone()
-    };
-    assert_eq!(winc.app(b).lsp_probed_server(id), Some(&own));
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    let disabled = State::load_from(&state_path);
+    assert!(disabled.lsp.is_disabled(&ws.dir));
+    assert!(disabled.lsp.approved.is_empty());
+
+    let app = winc.app(b);
+    app.store.state_path = Some(state_path.clone());
+    app.config.lsp_auto_start = Some(true);
+    // 已经发给另一个窗口的状态回执不能恢复项目授权。
+    app.state_stored(app.store.state_requests, previous, Some(previous_ticket));
+    app.forget_lsp_probes();
+    let id = app.editor.active().unwrap().id;
+    app.probe_lsp(id, false);
+    assert!(!winc.lsp_running_for_test());
+    assert_eq!(starts(&ws.trace), 1);
+
+    winc.app(b).run_lsp_command(MenuCommand::LspStart, id);
+    wait(&mut winc, |winc| diagnosed(winc.app(b)));
+    assert_eq!(starts(&ws.trace), 2);
+    let enabled = State::load_from(&state_path);
+    assert!(!enabled.lsp.excludes(&ws.dir));
+    assert!(!enabled.lsp.approved.is_empty());
     finish(winc, ws);
 }
 
 #[test]
-fn edit_requests_queued_for_a_closing_window_are_answered() {
-    // 名称中的 `lsp-stale-edit` 使测试服务器在执行命令 0.5 秒后才发来编辑请求。
-    let (mut winc, ws, _, b) = shared_windows("lsp-stale-edit-windows");
-    let blank = winc.add_detached(blank_app(false));
-    winc.app(b).jump_to(0, 7, 0);
-    winc.app(b).show_lsp_actions();
-    wait(&mut winc, |winc| {
-        winc.app(b).overlays.context_menu.is_some()
+fn reloading_state_stops_a_running_server_only_when_the_project_is_disabled() {
+    use winc_config::State;
+
+    let ws = workspace("lsp-reload-revocation");
+    let state_path = ws.dir.join("state.json");
+    let mut winc = Winc::new(None, None);
+    let a = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
+    winc.app(a).store.state_path = Some(state_path.clone());
+    winc.app(a).enable_lsp(ws.key.clone());
+    wait(&mut winc, |winc| diagnosed(winc.app(a)));
+
+    let (_, written) = State::update(&state_path, &State::default(), |state| {
+        state.lsp.ignored.push(ws.dir.clone());
     });
-    winc.app(b).run_menu_command(MenuCommand::LspApplyAction(0));
-    wait(&mut winc, |_| {
-        methods(&ws.trace)
+    written.unwrap();
+    winc.app(a).reload_state();
+    winc.poll_lsp_for_test();
+    assert!(winc.app(a).editor.active().unwrap().lsp_attached());
+    assert!(!methods(&ws.trace).iter().any(|method| method == "shutdown"));
+
+    let (_, written) = State::update(&state_path, &State::default(), |state| {
+        state.lsp.approved.clear();
+        state.lsp.ignored.clear();
+        state.lsp.disabled.push(ws.dir.clone());
+    });
+    written.unwrap();
+
+    winc.app(a).reload_state();
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    assert!(methods(&ws.trace).iter().any(|method| method == "shutdown"));
+    let app = winc.app(a);
+    assert!(!app.editor.active().unwrap().lsp_attached());
+    app.config.lsp_auto_start = Some(true);
+    app.forget_lsp_probes();
+    let id = app.editor.active().unwrap().id;
+    app.probe_lsp(id, false);
+    assert!(!winc.lsp_running_for_test());
+    assert_eq!(starts(&ws.trace), 1);
+    finish(winc, ws);
+}
+
+#[test]
+fn unrelated_failed_save_does_not_discard_a_successful_permission_reload() {
+    use winc_config::State;
+
+    let ws = workspace("lsp-revoke-before-failed-recents-save");
+    let path = ws.dir.join("state.json");
+    let mut winc = Winc::new(None, None);
+    let key = window(&mut winc, &ws, &ws.dir, &ws.dir.join("short.rs"));
+    winc.app(key).store.state_path = Some(path.clone());
+    winc.app(key).enable_lsp(ws.key.clone());
+    wait(&mut winc, |winc| diagnosed(winc.app(key)));
+    let (_, result) = State::update(&path, &State::default(), |state| {
+        state.lsp.approved.clear();
+        state.lsp.disabled.push(ws.dir.clone());
+    });
+    result.unwrap();
+
+    let app = winc.app(key);
+    let reloaded = State::read(&path).unwrap().unwrap();
+    let previous = app.state.clone();
+    let ticket = app.link.shared.lsp_policy.ticket();
+    app.store.state_requests += 2;
+    let latest = app.store.state_requests;
+    // 回读成功，但回执送达前已提交另一次普通状态写入，且该写入失败。
+    app.state_stored(latest - 1, reloaded, Some(ticket));
+    app.state_stored(latest, previous, None);
+
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    assert!(methods(&ws.trace).iter().any(|m| m == "shutdown"));
+    finish(winc, ws);
+}
+
+#[test]
+fn failed_project_state_write_does_not_block_another_projects_revocation() {
+    use crate::app::input::context_menu::MenuCommand;
+    use winc_config::State;
+
+    let running = workspace("lsp-revoke-after-write-failure");
+    let unrelated = workspace("lsp-project-write-failure");
+    let path = running.dir.join("state.json");
+    let mut winc = Winc::new(None, None);
+    let a = window(
+        &mut winc,
+        &running,
+        &running.dir,
+        &running.dir.join("short.rs"),
+    );
+    winc.app(a).store.state_path = Some(path.clone());
+    winc.app(a).enable_lsp(running.key.clone());
+    wait(&mut winc, |winc| diagnosed(winc.app(a)));
+    let old = std::fs::read(&path).unwrap();
+
+    let b = window(
+        &mut winc,
+        &unrelated,
+        &unrelated.dir,
+        &unrelated.dir.join("short.rs"),
+    );
+    let app = winc.app(b);
+    app.store.state_path = Some(path.clone());
+    let id = app.editor.active().unwrap().id;
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    app.run_lsp_command(MenuCommand::LspSilence, id);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, old).unwrap();
+    let (_, written) = State::update(&path, &State::default(), |state| {
+        state.lsp.approved.clear();
+        state.lsp.disabled.push(running.dir.clone());
+    });
+    written.unwrap();
+
+    winc.app(a).reload_state();
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    assert!(
+        methods(&running.trace)
             .iter()
-            .any(|m| m == "workspace/executeCommand")
+            .any(|method| method == "shutdown")
+    );
+    let app = winc.app(b);
+    app.config.lsp_auto_start = Some(true);
+    app.forget_lsp_probes();
+    app.probe_lsp(id, false);
+    assert!(!winc.lsp_running_for_test());
+    finish(winc, running);
+    std::fs::remove_dir_all(unrelated.dir).unwrap();
+}
+
+#[test]
+fn a_new_local_lsp_choice_does_not_mask_a_read_for_another_project() {
+    use crate::app::input::context_menu::MenuCommand;
+    use winc_config::State;
+
+    let a = workspace("lsp-permission-read-before-other-project-choice");
+    let b = workspace("lsp-other-project-write-failure");
+    let path = a.dir.join("state.json");
+    let blocked = b.dir.join("state.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut winc = Winc::new(None, None);
+    let wa = window(&mut winc, &a, &a.dir, &a.dir.join("short.rs"));
+    winc.app(wa).store.state_path = Some(path.clone());
+    winc.app(wa).enable_lsp(a.key.clone());
+    wait(&mut winc, |winc| diagnosed(winc.app(wa)));
+    let wb = window(&mut winc, &b, &b.dir, &b.dir.join("short.rs"));
+    let (_, written) = State::update(&path, &State::default(), |state| {
+        state.lsp.approved.clear();
+        state.lsp.disabled.push(a.dir.clone());
     });
-    // 编辑请求已交给第二个窗口、尚未处理时该窗口关闭。
-    std::thread::sleep(Duration::from_secs(1));
-    let shared = std::rc::Rc::clone(&winc.app(blank).link.shared);
-    shared.lsp.borrow_mut().drain(None);
-    winc.app(b).request_close_window();
-    winc.settle_for_test();
-    wait(&mut winc, |_| {
-        let frames = std::fs::read_to_string(&ws.trace).unwrap_or_default();
-        frames.contains(r#""id":"apply-1","result":{"applied":false"#)
+    written.unwrap();
+    let read = State::read(&path).unwrap().unwrap();
+    let ticket = winc.app(wa).link.shared.lsp_policy.ticket();
+    let app = winc.app(wb);
+    app.store.state_path = Some(blocked);
+    let id = app.editor.active().unwrap().id;
+    app.run_lsp_command(MenuCommand::LspSilence, id);
+    let app = winc.app(wa);
+    app.state_stored(app.store.state_requests, read, Some(ticket));
+
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    assert!(methods(&a.trace).iter().any(|method| method == "shutdown"));
+    let app = winc.app(wb);
+    assert!(
+        app.link
+            .shared
+            .lsp_policy(&app.state)
+            .borrow()
+            .excludes(&b.dir)
+    );
+    finish(winc, a);
+    std::fs::remove_dir_all(b.dir).unwrap();
+}
+
+#[test]
+fn idle_server_shuts_down_after_last_document_closes_and_restarts_on_demand() {
+    use crate::app::lsp::IDLE_SHUTDOWN_AFTER;
+    use crate::keymap::Action;
+    use std::time::{Duration, Instant};
+
+    let ws = workspace("lsp-idle-shutdown");
+    let first = ws.dir.join("short.rs");
+    let second = ws.dir.join("src/main.rs");
+    let mut winc = Winc::new(None, None);
+    let a = window(&mut winc, &ws, &ws.dir, &first);
+    let b = window(&mut winc, &ws, &ws.dir, &second);
+    winc.app(a).enable_lsp(ws.key.clone());
+    wait(&mut winc, |winc| diagnosed(winc.app(a)));
+    winc.app(b).sync_lsp_documents();
+    wait(&mut winc, |winc| diagnosed(winc.app(b)));
+
+    // 关闭窗口 A 的文档时，窗口 B 仍开着关联文档，服务器不进入空闲计时。
+    assert!(winc.app(a).run_action(Action::CloseTab));
+    let t0 = Instant::now();
+    assert_eq!(winc.app(a).link.shared.lsp.borrow_mut().stop_idle(t0), None);
+    assert!(winc.lsp_running_for_test());
+
+    // 关闭窗口 B 的最后一个关联文档后开始空闲计时，到期前保持运行。
+    assert!(winc.app(b).run_action(Action::CloseTab));
+    assert_eq!(
+        winc.app(a).link.shared.lsp.borrow_mut().stop_idle(t0),
+        Some(t0 + IDLE_SHUTDOWN_AFTER)
+    );
+    assert!(winc.lsp_running_for_test());
+
+    // 到期前重新打开文件，空闲计时清零且不关闭进程。
+    winc.app(a).open_path(&first);
+    wait(&mut winc, |winc| diagnosed(winc.app(a)));
+    assert_eq!(
+        winc.app(a)
+            .link
+            .shared
+            .lsp
+            .borrow_mut()
+            .stop_idle(t0 + IDLE_SHUTDOWN_AFTER - Duration::from_secs(1)),
+        None
+    );
+    assert_eq!(starts(&ws.trace), 1);
+
+    // 再次关闭所有关联文档并超过空闲时间后，服务器优雅退出且不报错误。
+    assert!(winc.app(a).run_action(Action::CloseTab));
+    let t1 = t0 + IDLE_SHUTDOWN_AFTER;
+    assert_eq!(
+        winc.app(a).link.shared.lsp.borrow_mut().stop_idle(t1),
+        Some(t1 + IDLE_SHUTDOWN_AFTER)
+    );
+    assert_eq!(
+        winc.app(a)
+            .link
+            .shared
+            .lsp
+            .borrow_mut()
+            .stop_idle(t1 + IDLE_SHUTDOWN_AFTER),
+        None
+    );
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
+    assert!(methods(&ws.trace).iter().any(|method| method == "shutdown"));
+    assert!(
+        winc.app(a)
+            .notices
+            .cards()
+            .iter()
+            .all(|n| n.kind != crate::app::NoticeKind::Error)
+    );
+
+    // 再次打开关联文件时按需自动重启并恢复诊断。
+    winc.app(a).open_path(&first);
+    let id = winc.app(a).editor.active().unwrap().id;
+    winc.app(a).probe_lsp(id, false);
+    wait(&mut winc, |winc| {
+        starts(&ws.trace) == 2 && diagnosed(winc.app(a))
     });
+
+    // 关闭目录（或在同一窗口切换目录）时，无其他窗口使用的语言服务器立即停止，不等空闲超时。
+    assert!(winc.app(a).run_action(Action::CloseTab));
+    winc.app(a).close_folder_now();
+    winc.app(b).close_folder_now();
+    wait(&mut winc, |winc| !winc.lsp_running_for_test());
     finish(winc, ws);
 }

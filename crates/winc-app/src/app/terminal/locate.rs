@@ -2,10 +2,13 @@
 //!
 //! 认这几种写法：`路径:行:列`、`路径:行`（`rustc` 的 `--> src/x.rs:3:5`，`gcc`、`grep` 的
 //! `文件:行:列`）、`路径(行,列)`（`tsc`、`msbuild`）、`File "路径", line 行`（Python 调用栈）。
-//! Windows 的盘符路径（`D:\work\a.rs:3`）连同盘符一起认。路径里至少要有一个 `/`、`\` 或 `.`，
-//! 避免把时间（`12:30:45`）、`localhost:8080` 当成文件；文件是否存在由调用方按命令运行时的目录
-//! 查，链接还认不带行号的路径。
+//! Windows 的盘符路径（`D:\work\a.rs:3`）连同盘符一起认。带行号的路径里至少要有一个 `/`、`\`
+//! 或 `.`，避免把时间（`12:30:45`）、`localhost:8080` 当成文件；文件是否存在由调用方按命令运行
+//! 时的目录查，链接还认不带行号的路径，其中的词不必带分隔符（目录、没有扩展名的文件）。
 
+use std::path::{Path, PathBuf};
+
+use super::helper::{bytes_path, reported_path};
 use winc_pty::protocol::Line;
 use winc_pty::width::cells as char_cells;
 
@@ -22,6 +25,26 @@ pub(crate) struct Location {
     pub line: Option<usize>,
     /// 列号，从 1 起；没写时为 `None`。
     pub col: Option<usize>,
+}
+
+/// 命令块的工作目录由 shell 报告，没有报告时沿用终端所在目录。
+pub(super) fn block_cwd(root: Option<&Path>, cwd: &[u8]) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        root.map(PathBuf::from)
+    } else {
+        reported_path(root, bytes_path(cwd))
+    }
+}
+
+impl Location {
+    /// 报错中的绝对路径属于终端所在主机，相对路径按命令的工作目录解析。
+    pub(super) fn resolve(&self, root: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+        let path = reported_path(root, PathBuf::from(&self.path))?;
+        Some(match cwd {
+            Some(dir) if !path.is_absolute() => winc_backend::join(dir, &self.path),
+            _ => path,
+        })
+    }
 }
 
 /// 路径里可以有的字符（不含空格：带空格的路径无法识别，宁可漏掉也不乱认）。
@@ -86,11 +109,8 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
             i = stop;
             continue;
         }
-        if bare
-            && (path.contains('/') || path.contains('\\') || path.contains('.'))
-            && path != "."
-            && path != ".."
-        {
+        // 不带分隔符和点的词（`src`、`Makefile`）也可能是文件或目录，由调用方按是否存在判断。
+        if bare && !path.is_empty() && path != "." && path != ".." {
             out.push(Location {
                 start: col_of(start),
                 end: col_of(path_end),
@@ -110,17 +130,6 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
         }
     }
     out
-}
-
-/// 一行里的网址：（起始格，结束格，网址）。
-#[cfg(test)]
-pub(crate) fn urls(line: &Line) -> Vec<(usize, usize, String)> {
-    let (text, cols, cell_end) = cells(line);
-    let col_of = |i: usize| cols.get(i).copied().unwrap_or(cell_end);
-    scan_urls(&text)
-        .into_iter()
-        .map(|(start, end, url)| (col_of(start), col_of(end), url))
-        .collect()
 }
 
 /// 折行连在一起的几个显示行中，第 `row` 行第 `col` 格上的网址。

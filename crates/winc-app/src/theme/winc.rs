@@ -4,7 +4,7 @@
 //! 取色按可测量的对比度约束：底色不用纯黑纯白；正文至少 7:1（WCAG AAA），次要文字与注释至少
 //! 4.5:1，其余语法色至少 6:1，强调色底上的文字至少 4.5:1。语法色按 `OKLCH` 取相同的明度和彩度，
 //! 只在色相上拉开距离，色相感知较弱的用户仍能靠明度区分；Git 新增用偏青的绿、删除用偏橙的红，
-//! 冲突用品红。
+//! 未跟踪用偏玫瑰的红，冲突用品红。
 
 use super::*;
 
@@ -32,7 +32,15 @@ pub(super) const WINC_NIGHT_TOKENS: Tokens = Tokens {
     gutter: [hex(0x4E5562), hex(0xA9B0BC)],
     error: hex(0xF07F7F),
     warning: hex(0xE2BA6A),
-    git: [hex(0x72A7EC), hex(0x5FBFA0), hex(0xEB7F6C), hex(0xD898E0)],
+    git: [
+        hex(0x72A7EC),
+        hex(0x5FBFA0),
+        hex(0xEB7F6C),
+        hex(0xD898E0),
+        hex(0xEB91A7),
+    ],
+    diff: [None; 3],
+    syntax_extra: [None; 9],
     tinted_tab: true,
     syntax: [
         hex(0xD4D8DF),
@@ -84,7 +92,15 @@ pub(super) const WINC_SLATE_TOKENS: Tokens = Tokens {
     gutter: [hex(0x575E6B), hex(0xADB4BF)],
     error: hex(0xF08585),
     warning: hex(0xE2BD70),
-    git: [hex(0x78ABEC), hex(0x66C2A5), hex(0xEC8573), hex(0xDA9DE2)],
+    git: [
+        hex(0x78ABEC),
+        hex(0x66C2A5),
+        hex(0xEC8573),
+        hex(0xDA9DE2),
+        hex(0xEF98AB),
+    ],
+    diff: [None; 3],
+    syntax_extra: [None; 9],
     tinted_tab: true,
     syntax: [
         hex(0xCED3DB),
@@ -138,7 +154,15 @@ pub(super) const WINC_DAY_TOKENS: Tokens = Tokens {
     gutter: [hex(0xA4AAB5), hex(0x5A606B)],
     error: hex(0xC2373A),
     warning: hex(0x9A6200),
-    git: [hex(0x2B66D2), hex(0x16805F), hex(0xC4432F), hex(0xA43F98)],
+    git: [
+        hex(0x2B66D2),
+        hex(0x16805F),
+        hex(0xC4432F),
+        hex(0xA43F98),
+        hex(0xB33959),
+    ],
+    diff: [None; 3],
+    syntax_extra: [None; 9],
     tinted_tab: true,
     syntax: [
         hex(0x24272E),
@@ -191,7 +215,15 @@ pub(super) const WINC_PAPER_TOKENS: Tokens = Tokens {
     gutter: [hex(0xA9A398), hex(0x5F5A52)],
     error: hex(0xBB3434),
     warning: hex(0x935C00),
-    git: [hex(0x2A62C8), hex(0x157A5A), hex(0xBC402C), hex(0x9D3B92)],
+    git: [
+        hex(0x2A62C8),
+        hex(0x157A5A),
+        hex(0xBC402C),
+        hex(0x9D3B92),
+        hex(0xAD3655),
+    ],
+    diff: [None; 3],
+    syntax_extra: [None; 9],
     tinted_tab: true,
     syntax: [
         hex(0x2A2824),

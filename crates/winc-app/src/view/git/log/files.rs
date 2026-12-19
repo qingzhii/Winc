@@ -339,6 +339,8 @@ pub(super) struct Label<'a> {
     pub color: Color,
     /// 名字的左边和平时能写到的右端（逻辑像素）。
     pub span: (f32, f32),
+    /// 要在名字中标出匹配的查找内容；空串不标。
+    pub query: &'a str,
 }
 
 /// 排好的名字：各部分和本帧的过渡状态。
@@ -408,13 +410,20 @@ pub(super) fn draw_laid(
     let width = (laid.end - clip.x).max(0.0);
     let clip = Rect::new(clip.x, clip.y, width, clip.h).intersect(clip);
     let place = (left, row, label.folder, label.color);
-    draw_name(app, frame, place, (&laid.parts, &laid.view), clip);
+    draw_name(
+        app,
+        frame,
+        place,
+        (&laid.parts, &laid.view),
+        label.query,
+        clip,
+    );
     let content = parts_width(app, frame, &laid.parts, label.folder);
     let reach = NAME_FADE * stage(laid.view.progress, FADE_FROM, 1.0);
     if !laid.wanted && left + content > laid.end + 0.5 && reach > 0.0 {
         let solid = shade.map_or(p.editor_bg, |c| over(p.editor_bg, c));
         let edge = Rect::new(laid.end - reach, row.y, reach, row.h);
-        frame.within(clip, |frame| fade(frame, edge, solid, false));
+        frame.within(clip, |frame| fade(app, frame, edge, solid, false));
     }
 }
 
@@ -439,11 +448,13 @@ pub(super) fn row_base(
     lane: &Lane<'_>,
     (row, depth, end): (Rect, usize, f32),
     color: Option<Color>,
+    radii: [f32; 4],
     clip: Rect,
 ) -> Option<Rect> {
     let p = &*app.palette;
     let (x, _) = lane.content;
-    let right = end + 8.0;
+    // 与名字排版预留的行尾间距一致，截断的名字不应让底色伸出列表。
+    let right = end + ROW_PAD;
     let spill = (lane.spill.is_some() && right > row.right())
         .then(|| Rect::new(row.right(), row.y, right - row.right(), row.h));
     if let Some(color) = color {
@@ -452,9 +463,10 @@ pub(super) fn row_base(
             Some(_) => {
                 let pill = Rect::new(row.x, row.y, right - row.x, row.h);
                 let color = over(p.editor_bg, color);
-                frame.rect_clipped(pill, RADIUS_ROW, color, label_clip(lane, clip));
+                let corners = [radii[0], RADIUS_ROW, RADIUS_ROW, radii[3]];
+                frame.rect_clipped(pill, corners, color, label_clip(lane, clip));
             }
-            None => frame.rect_clipped(row, RADIUS_ROW, color, clip),
+            None => frame.rect_clipped(row, radii, color, clip),
         }
     }
     for level in 0..depth {
@@ -506,10 +518,19 @@ fn draw_dir_row(
         text: (label, None),
         color: p.text,
         span: (left, row.right() - ROW_PAD),
+        query: "",
     };
     let laid = lay_label(app, frame, &list.lane, (&text, row, hovered));
     let color = row_color(p, false, false, hovered);
-    let spill = row_base(app, frame, &list.lane, (row, *depth, laid.end), color, clip);
+    let spill = row_base(
+        app,
+        frame,
+        &list.lane,
+        (row, *depth, laid.end),
+        color,
+        [RADIUS_ROW; 4],
+        clip,
+    );
     let turned = match list.fold {
         Some(f) if f.parent == n => f.reveal(),
         _ => f32::from(u8::from(*open)),
@@ -573,11 +594,12 @@ fn draw_file_row(
         text: (&name, after.as_deref()),
         color: git_color(p, file.change),
         span: (left, stat_x - 12.0),
+        query: "",
     };
     let laid = lay_label(app, frame, &list.lane, (&text, row, hovered));
     let color = row_color(p, chosen, focused, hovered);
     let place = (row, depth.unwrap_or(0), laid.end);
-    let spill = row_base(app, frame, &list.lane, place, color, clip);
+    let spill = row_base(app, frame, &list.lane, place, color, [RADIUS_ROW; 4], clip);
     let label_clip = label_clip(&list.lane, clip);
     draw_file_icon(frame, p, (icon, cy), &name, label_clip);
     draw_laid(app, frame, (&text, &laid, row), color, label_clip);

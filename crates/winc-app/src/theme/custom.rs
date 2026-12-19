@@ -40,9 +40,11 @@ const COLOR_KEYS: [&str; 11] = [
 /// `colors.gutter` 的键：普通行、光标所在行的行号。
 const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
 /// `colors.git` 的键。
-const GIT_KEYS: [&str; 4] = ["modified", "added", "deleted", "conflict"];
-/// `colors.syntax` 的键，顺序同 `Tokens::syntax`。
-const SYNTAX_KEYS: [&str; 10] = [
+const GIT_KEYS: [&str; 5] = ["modified", "added", "deleted", "conflict", "untracked"];
+/// `colors.diff` 的键：修改、新增、删除。
+const DIFF_KEYS: [&str; 3] = ["modified", "added", "deleted"];
+/// `colors.syntax` 的键，顺序同 [`Tokens::resolved_syntax`]。
+const SYNTAX_KEYS: [&str; 19] = [
     "text",
     "keyword",
     "type",
@@ -53,6 +55,15 @@ const SYNTAX_KEYS: [&str; 10] = [
     "decorator",
     "property",
     "interpolation",
+    "variable",
+    "parameter",
+    "constant",
+    "namespace",
+    "builtin",
+    "operator",
+    "tag",
+    "attribute",
+    "escape",
 ];
 /// `colors.ansi` 的键，顺序同 `Tokens::ansi`。
 pub(super) const ANSI_KEYS: [&str; 16] = [
@@ -153,10 +164,30 @@ fn apply_colors(tokens: &mut Tokens, value: &Json, problems: &mut Vec<String>) {
     for (key, value) in fields {
         let path = format!("colors.{key}");
         match key.as_str() {
-            "gutter" => apply_group(&mut tokens.gutter, GUTTER_KEYS, value, &path, problems),
-            "git" => apply_group(&mut tokens.git, GIT_KEYS, value, &path, problems),
-            "syntax" => apply_group(&mut tokens.syntax, SYNTAX_KEYS, value, &path, problems),
-            "ansi" => apply_group(&mut tokens.ansi, ANSI_KEYS, value, &path, problems),
+            "gutter" => apply_group(&GUTTER_KEYS, value, &path, problems, |i, c| {
+                tokens.gutter[i] = c;
+            }),
+            "git" => {
+                apply_group(&GIT_KEYS, value, &path, problems, |i, c| {
+                    tokens.git[i] = c;
+                });
+                // 兼容旧自定义主题：只改了 `added` 而未单独指定 `untracked` 时，`untracked` 随 `added` 更新。
+                if value
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("added") && !m.contains_key("untracked"))
+                {
+                    tokens.git[4] = tokens.git[1];
+                }
+            }
+            "diff" => apply_group(&DIFF_KEYS, value, &path, problems, |i, c| {
+                tokens.diff[i] = Some(c);
+            }),
+            "syntax" => apply_group(&SYNTAX_KEYS, value, &path, problems, |i, c| {
+                tokens.set_syntax(i, c);
+            }),
+            "ansi" => apply_group(&ANSI_KEYS, value, &path, problems, |i, c| {
+                tokens.ansi[i] = c;
+            }),
             key => match color_mut(tokens, key) {
                 Some(target) => apply_color(target, value, &path, problems),
                 None => problems.push(t!("config-unknown-key", key = path)),
@@ -206,13 +237,31 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
             format!("    \"{key}\": {}", hex(color))
         })
         .collect();
-    let groups: [(&str, &[&str], &[Color]); 4] = [
+    let groups: [(&str, &[&str], &[Color]); 2] = [
         ("gutter", &GUTTER_KEYS, &tokens.gutter),
         ("git", &GIT_KEYS, &tokens.git),
-        ("syntax", &SYNTAX_KEYS, &tokens.syntax),
-        ("ansi", &ANSI_KEYS, &tokens.ansi),
     ];
     for (key, keys, values) in groups {
+        colors.push(format!("    \"{key}\": {}", group(keys, values)));
+    }
+    // `diff` 单独写出：`deleted` 未覆盖时以注释提示，保持新主题文件与原内置主题配色完全一致。
+    let diff_modified = tokens.diff[0].unwrap_or(tokens.git[0]);
+    let diff_added = tokens.diff[1].unwrap_or(tokens.git[1]);
+    let diff_block = match tokens.diff[2] {
+        Some(deleted) => group(&DIFF_KEYS, &[diff_modified, diff_added, deleted]),
+        None => format!(
+            "{{\n      \"modified\": {},\n      \"added\": {},\n      // \"deleted\": {}\n    }}",
+            hex(diff_modified),
+            hex(diff_added),
+            hex(tokens.git[2]),
+        ),
+    };
+    colors.push(format!("    \"diff\": {diff_block}"));
+    let syntax = tokens.resolved_syntax();
+    for (key, keys, values) in [
+        ("syntax", &SYNTAX_KEYS[..], &syntax[..]),
+        ("ansi", &ANSI_KEYS[..], &tokens.ansi[..]),
+    ] {
         colors.push(format!("    \"{key}\": {}", group(keys, values)));
     }
     let lines = [
@@ -228,12 +277,12 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
     lines.join("\n")
 }
 
-fn apply_group<const N: usize>(
-    targets: &mut [Color; N],
-    names: [&str; N],
+fn apply_group(
+    names: &[&str],
     value: &Json,
     path: &str,
     problems: &mut Vec<String>,
+    mut set: impl FnMut(usize, Color),
 ) {
     let Some(fields) = value.as_object() else {
         problems.push(t!("config-not-object", name = path));
@@ -242,7 +291,11 @@ fn apply_group<const N: usize>(
     for (key, value) in fields {
         let path = format!("{path}.{key}");
         if let Some(index) = names.iter().position(|&name| name == key) {
-            apply_color(&mut targets[index], value, &path, problems);
+            if let Some(color) = value.as_str().and_then(parse_color) {
+                set(index, color);
+            } else {
+                problems.push(t!("config-custom-theme-invalid-color", name = path));
+            }
         } else {
             problems.push(t!("config-unknown-key", key = path));
         }
@@ -259,17 +312,25 @@ fn apply_color(target: &mut Color, value: &Json, path: &str, problems: &mut Vec<
 
 fn parse_color(text: &str) -> Option<Color> {
     let digits = text.strip_prefix('#')?;
-    if !matches!(digits.len(), 3 | 6) || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
-    let rgb = u32::from_str_radix(digits, 16).ok()?;
-    if digits.len() == 6 {
-        return Some(Color::hex(rgb));
-    }
-    let red = (rgb >> 8) * 17;
-    let green = ((rgb >> 4) & 0xf) * 17;
-    let blue = (rgb & 0xf) * 17;
-    Some(Color::hex((red << 16) | (green << 8) | blue))
+    let hex = u32::from_str_radix(digits, 16).ok()?;
+    let rgba = match digits.len() {
+        3 | 4 => {
+            let v = if digits.len() == 3 {
+                (hex << 4) | 0xf
+            } else {
+                hex
+            };
+            let c = |shift: u32| ((v >> shift) & 0xf) * 17;
+            (c(12) << 24) | (c(8) << 16) | (c(4) << 8) | c(0)
+        }
+        6 => (hex << 8) | 0xff,
+        8 => hex,
+        _ => return None,
+    };
+    Some(Color::hex(rgba >> 8).alpha((rgba & 0xff) as f32 / 255.0))
 }
 
 #[cfg(test)]
@@ -377,19 +438,102 @@ mod tests {
     }
 
     #[test]
-    fn colors_require_three_or_six_ascii_hex_digits() {
-        for text in [
-            "123456",
-            "#+12345",
-            "#1234",
-            "#12345678",
-            "#éABCD",
-            "#12fg56",
-        ] {
+    fn colors_accept_three_four_six_or_eight_ascii_hex_digits() {
+        for text in ["123456", "#+12345", "#12", "#12345", "#éABCD", "#12fg56"] {
             assert!(parse_color(text).is_none(), "{text}");
         }
         assert_eq!(parse_color("#AbC"), Some(Color::hex(0xAABBCC)));
         assert_eq!(parse_color("#aB12Ef"), Some(Color::hex(0xAB12EF)));
         assert_eq!(parse_color("#000").unwrap().a, 1.0);
+        assert_eq!(
+            parse_color("#AbC8"),
+            Some(Color::hex(0xAABBCC).alpha(0x88 as f32 / 255.0))
+        );
+        assert_eq!(
+            parse_color("#12345680"),
+            Some(Color::hex(0x123456).alpha(0x80 as f32 / 255.0))
+        );
+    }
+
+    #[test]
+    fn git_untracked_supports_separate_color_and_falls_back_to_added() {
+        let separate = r##"{
+            "colors": { "git": { "added": "#11aa22", "untracked": "#cc7733" } }
+        }"##;
+        let (theme, problems) = parse_theme("separate", separate).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!(theme.palette.git_added, Color::hex(0x11aa22));
+        assert_eq!(theme.palette.git_untracked, Color::hex(0xcc7733));
+
+        let legacy = r##"{
+            "colors": { "git": { "added": "#11aa22" } }
+        }"##;
+        let (theme, problems) = parse_theme("legacy", legacy).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!(theme.palette.git_added, Color::hex(0x11aa22));
+        assert_eq!(theme.palette.git_untracked, Color::hex(0x11aa22));
+    }
+
+    #[test]
+    fn diff_colors_default_to_soft_deleted_mark_and_allow_overrides() {
+        let night = BuiltIn::by_id("winc-night").unwrap();
+        // 默认差异正文保持中性灰，概览标尺/行号栏标记使用柔和的 `git.deleted` 混色以区分滚动条。
+        assert_eq!(
+            night.palette.diff_deleted.line,
+            super::super::shade(super::super::DELETED_DARK, night.tokens.card, true).line
+        );
+        assert_eq!(
+            night.palette.diff_deleted.mark,
+            super::super::shade(night.tokens.git[2], night.tokens.card, true).mark
+        );
+
+        let custom = r##"{
+            "base": "winc-night",
+            "colors": {
+                "diff": {
+                    "modified": "#2266dd",
+                    "added": "#11aa44",
+                    "deleted": "#e5534b"
+                }
+            }
+        }"##;
+        let (theme, problems) = parse_theme("diff-custom", custom).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            theme.palette.diff_modified,
+            super::super::shade(Color::hex(0x2266dd), night.tokens.card, true)
+        );
+        assert_eq!(
+            theme.palette.diff_added,
+            super::super::shade(Color::hex(0x11aa44), night.tokens.card, true)
+        );
+        assert_eq!(
+            theme.palette.diff_deleted,
+            super::super::shade(Color::hex(0xe5534b), night.tokens.card, true)
+        );
+    }
+
+    #[test]
+    fn extended_syntax_colors_inherit_base_fallbacks_and_allow_overrides() {
+        let base_only = r##"{
+            "base": "winc-night",
+            "colors": { "syntax": { "type": "#123456", "property": "#654321" } }
+        }"##;
+        let (theme, problems) = parse_theme("base-only", base_only).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(theme.palette.syntax_namespace, Color::hex(0x123456));
+        assert_eq!(theme.palette.syntax_constant, Color::hex(0x123456));
+        assert_eq!(theme.palette.syntax_parameter, Color::hex(0x654321));
+
+        let custom = r##"{
+            "base": "winc-night",
+            "colors": { "syntax": { "variable": "#111111", "builtin": "#555555", "operator": "#666666" } }
+        }"##;
+        let (theme, problems) = parse_theme("custom-extra", custom).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(theme.palette.syntax_variable, Color::hex(0x111111));
+        assert_eq!(theme.palette.syntax_parameter, Color::hex(0x111111));
+        assert_eq!(theme.palette.syntax_constant, Color::hex(0x555555));
+        assert_eq!(theme.palette.syntax_operator, Color::hex(0x666666));
     }
 }

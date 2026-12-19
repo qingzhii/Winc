@@ -1,5 +1,6 @@
 ## Text shared across areas: common buttons and options.
 
+common-button-mnemonic = { $title } ({ $key })
 common-cancel = Cancel
 common-dont-ask = Don’t ask again
 common-open = Open
@@ -70,7 +71,13 @@ common-dialog-branch-name = branch-name
 common-dialog-copy-ignored = Copy Ignored Files
 common-dialog-open-in-new-window = Open in New Window
 common-dialog-checkout-after-create = Check Out After Creating
+common-dialog-track-remote = Track Selected Remote Branch
+common-dialog-upstream-hint = Upstream: {$upstream}
+common-dialog-no-upstream-hint = No upstream
 common-dialog-creating = Creating…
+common-dialog-error-title = Error Details
+common-dialog-error-details = Details
+common-dialog-copy-error = Copy Error
 
 ## Move to the Applications folder
 
@@ -93,4 +100,5 @@ net-certificate = Couldn’t verify the server’s certificate
 net-timeout = The connection timed out
 net-network = Couldn’t reach the server
 net-server = The server returned an error
+net-rate-limited = Too many requests. Try again later
 net-invalid = The response wasn’t valid

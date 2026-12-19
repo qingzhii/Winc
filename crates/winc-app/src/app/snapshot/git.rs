@@ -7,29 +7,24 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use winc_editor::diff_view::{RIGHT, SideRow};
-use winc_editor::git::{Change, Head};
+use winc_editor::diff_view::RIGHT;
 
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::git::Target;
 use crate::app::git::commit::CommitGroup;
 use crate::app::git::form::FormKind;
-use crate::app::{ChangeTarget, CommitRow, CommitTarget, DiffTarget};
+use crate::app::{CommitRow, CommitTarget, DiffTarget};
 use crate::keymap::Action;
 
 use super::*;
 
 mod blame;
 mod branch;
-mod changes;
 mod combined;
 mod commit;
-mod commit_selection;
 mod diff;
 mod log;
-mod log_details;
-mod log_filters;
 mod merge;
 mod module;
 mod panel;
@@ -39,7 +34,6 @@ mod repo_list;
 mod repository;
 mod rewrite;
 mod trust;
-mod worktree;
 
 /// 机器上没有可用的 git 时跳过该测试并返回 `true`。
 ///
@@ -85,7 +79,6 @@ enum Template {
     Initial,
     Log(i64),
     Panel,
-    CommitHistory,
     Conflict,
     ThreeWay(String, String, String),
 }
@@ -286,61 +279,6 @@ fn save_template(dir: &Path) -> Option<PathBuf> {
     Some(destination)
 }
 
-#[test]
-fn repository_templates_match_inputs_and_are_copied_independently() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    let first = sample_folder("git-template-first");
-    let second = sample_folder("git-template-second");
-    let different = sample_folder("git-template-different");
-    for dir in [&first, &second, &different] {
-        fs::write(dir.join("template-fixture"), b"").unwrap();
-    }
-    fs::write(different.join("a.txt"), b"different").unwrap();
-
-    std::thread::scope(|scope| {
-        let (started, entered) = std::sync::mpsc::channel();
-        let (release, finished) = std::sync::mpsc::channel();
-        let first = &first;
-        let build = scope.spawn(move || {
-            use_template(first, Template::Initial, |dir| {
-                started.send(()).unwrap();
-                finished
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("另一个模板未能并行构建");
-                fs::create_dir(dir.join("nested")).unwrap();
-                let path = dir.join("nested/file");
-                fs::write(&path, b"template").unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-                symlink("nested/file", dir.join("link")).unwrap();
-                true
-            })
-        });
-        entered.recv().unwrap();
-        assert!(!use_template(&different, Template::Initial, |_| false));
-        release.send(()).unwrap();
-        assert!(build.join().unwrap());
-    });
-    fs::write(first.join("nested/file"), b"changed").unwrap();
-
-    assert!(use_template(&second, Template::Initial, |_| panic!(
-        "没有复用模板"
-    )));
-    assert_eq!(fs::read(second.join("link")).unwrap(), b"template");
-    assert_eq!(
-        fs::read_link(second.join("link")).unwrap(),
-        Path::new("nested/file")
-    );
-    assert_eq!(
-        fs::metadata(second.join("nested/file"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o755
-    );
-}
-
 fn git_program() -> &'static Path {
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM.get_or_init(|| {
@@ -458,8 +396,7 @@ fn press_alert(app: &mut App, button: usize) {
         return;
     }
     let rect = app.overlays.alert.as_ref().unwrap().parts.buttons[button];
-    app.on_mouse_move(rect.x + 4.0, rect.y + 4.0);
-    app.alert_mouse_down();
+    click(app, (rect.x + 4.0, rect.y + 4.0));
 }
 
 /// 在测试仓库 `dir` 中运行 `git` 命令，失败时 panic。

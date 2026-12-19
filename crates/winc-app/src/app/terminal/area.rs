@@ -137,7 +137,7 @@ impl App {
             && (self.terminal.editor_document())
                 .is_some_and(|id| self.editor.active().is_none_or(|doc| doc.id != id))
         {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
             self.leave_editor_terminal();
         }
         self.sync_terminal_editor_visibility();
@@ -168,7 +168,7 @@ impl App {
         if !self.bind_editor_terminal() {
             return false;
         }
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.terminal_activated();
         true
     }
@@ -223,6 +223,15 @@ impl App {
         let at = t.groups.len().max(1);
         t.insert_group(at, dock);
         at
+    }
+
+    /// 为所有仍开着且含辅助标签的面板补回宿主栏（如清理空终端栏之后）。
+    pub(in crate::app) fn ensure_open_aux_dock_groups(&mut self) {
+        for dock in Dock::ALL {
+            if self.has_aux_tabs_in(dock) && self.terminal.dock(dock).open {
+                self.ensure_terminal_dock_group(dock);
+            }
+        }
     }
 
     /// 把正在看的面板终端移到当前编辑器窗格，shell 和拆分状态不变。
@@ -380,7 +389,7 @@ impl App {
         self.reveal_terminal_dock(dock);
         self.set_dock_open(dock, true);
         self.terminal.drag_opened = false;
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.terminal_activated();
         self.relayout();
         self.remember_session();

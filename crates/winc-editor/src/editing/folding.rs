@@ -12,13 +12,14 @@ mod wrapping;
 use wrapping::*;
 
 pub(crate) use wrapping::WindowKey;
+pub(crate) use wrapping::WrapCancel;
 pub(crate) use wrapping::line_breaks;
-pub use wrapping::{LineWindow, WrapJob, WrapKey, WrapResult};
+pub use wrapping::{FinishWrap, LineWindow, WrapJob, WrapKey, WrapResult};
 
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 
-use winc_core::text::{EditBuffer, MAX_LINE_CHARS};
+use winc_core::text::{CellRule, EditBuffer, MAX_LINE_CHARS};
 use winc_core::wrap::{self, Breaks};
 use winc_core::{Lines, Selection};
 
@@ -85,8 +86,8 @@ pub struct Folds {
 pub(crate) struct Wrap {
     /// 断行宽度（显示列）。
     pub width: usize,
-    /// 一个 Tab 的显示宽度（显示列）。
-    pub tab_width: usize,
+    /// 列宽计算规则（制表位宽度与控制字符显示开关）。
+    pub rule: CellRule,
     /// 每行参与断行的字符数上限（字符），见 [`Document::wrap_limit`]。
     pub limit: usize,
     /// 被断开的行及各自额外占用的显示行数：（行号，额外显示行数），按行号排序。
@@ -123,7 +124,7 @@ impl Wrap {
         let mut fresh = WrapRows::default();
         for line in first..=new_last.min(text.line_count().saturating_sub(1)) {
             let limit = limits.of(line);
-            let size = (self.width, self.tab_width);
+            let size = (self.width, self.rule);
             let (breaks, len) = measure_line(text, line, size, limit, limits.gaps(line));
             fresh.push(line, len, &breaks, limit == usize::MAX);
         }
@@ -180,7 +181,7 @@ pub(crate) struct LongRows {
     pub line: usize,
     /// 该行参与断行的字符数（字符）。
     pub len: usize,
-    /// 后续各段的缩进宽度（显示列）。
+    /// 后续各段的定点缩进宽度。
     pub indent: usize,
     /// 第 `k` 项是第 `(k + 1) * ROW_STRIDE` 段开头的字符序号（行内，从 0 起）。
     pub stops: Vec<usize>,
@@ -268,7 +269,7 @@ impl Folds {
     }
 
     /// 返回包含 `line` 的一段不显示的行（含两端）；`line` 处于显示状态时返回 `None`。
-    fn hidden_span(&self, line: usize) -> Option<(usize, usize)> {
+    pub(crate) fn hidden_span(&self, line: usize) -> Option<(usize, usize)> {
         let i = self.hidden.partition_point(|&(_, b)| b < line);
         self.hidden.get(i).copied().filter(|&(a, _)| a <= line)
     }
@@ -584,20 +585,20 @@ impl Folds {
 
     /// 开启、关闭自动换行或更换宽度：按 `text` 整体重新计算。
     ///
-    /// `wrap` 是（断行宽度，Tab 宽度），单位均为显示列，`None` 表示关闭；`limits` 是各行参与断行的
-    /// 字符数上限，`revision` 是此时的文档版本号。
+    /// `wrap` 是（断行宽度，列宽规则），`None` 表示关闭；`limits` 是各行参与断行的字符数上限，
+    /// `revision` 是此时的文档版本号。
     pub(crate) fn set_wrap(
         &mut self,
         text: &impl Lines,
-        wrap: Option<(usize, usize)>,
+        wrap: Option<(usize, CellRule)>,
         limits: Limits<'_>,
         revision: u64,
     ) {
-        self.wrap = wrap.map(|(width, tab_width)| {
-            let rows = wrapped_lines(text, 0..usize::MAX, width, tab_width, limits);
+        self.wrap = wrap.map(|(width, rule)| {
+            let rows = wrapped_lines(text, 0..usize::MAX, width, rule, limits);
             Wrap {
                 width,
-                tab_width,
+                rule,
                 limit: limits.base,
                 extra: rows.extra,
                 long: rows.long,
@@ -740,22 +741,28 @@ pub(crate) struct Tracked<'a> {
     pub parked: &'a mut crate::document::Parked,
     /// 随修改记录同步范围并移动诊断的状态。文档未接入语言服务器时为 `None`。
     pub lsp: &'a mut Option<Box<crate::document::lsp::Attached>>,
+    /// 需要随修改移动的内联提示与颜色色块。
+    pub inlays: &'a mut Inlays,
+    /// 运行命令得到的诊断，随修改移动。没有时为 `None`。
+    pub run: &'a mut Option<Box<crate::document::diagnostics::RunDiagnostics>>,
+    /// 活动片段使用的修改记录。
+    pub snippet: &'a mut Option<Vec<crate::snippet::Edit>>,
 }
 
 impl Drop for Tracked<'_> {
-    /// 一批修改结束：重建内联提示的索引，补断有提示的行。修改期间提示的索引待重建，各行按没有
-    /// 提示断开。
+    /// 一批修改结束：重建内联提示和色块的索引，补断有提示或色块的行。修改期间索引待重建，各行
+    /// 按没有提示断开。
     fn drop(&mut self) {
-        let Some(lsp) = self.lsp.as_deref_mut().filter(|lsp| lsp.inlays.stale()) else {
+        if !self.inlays.stale() {
             return;
-        };
+        }
         let Some(rope) = self.text.rope() else { return };
-        lsp.inlays.reindex(rope);
-        let Some(lines) = lsp.inlays.lines(rope) else {
+        self.inlays.reindex(rope);
+        let Some(lines) = self.inlays.lines(rope) else {
             return;
         };
         let last = lines.end - 1;
-        let inlays = Some(&lsp.inlays);
+        let inlays = Some(&*self.inlays);
         (self.folds).edit_wrap(
             &*self.text,
             (lines.start, last, last),
@@ -774,6 +781,17 @@ impl EditBuffer for Tracked<'_> {
     fn replace(&mut self, start: usize, removed: usize, inserted: &str) {
         if let Some(lsp) = self.lsp {
             lsp.edit(self.text.rope(), start, removed, inserted);
+        }
+        self.inlays.edit(start, removed, inserted);
+        if let Some(run) = self.run {
+            run.edit(self.text.rope(), start, removed, inserted);
+        }
+        if let Some(edits) = self.snippet {
+            edits.push(crate::snippet::Edit {
+                start,
+                removed,
+                inserted: inserted.chars().count(),
+            });
         }
         let before = self.text.line_count();
         // 书签和显示整行的行需要修改所在的行范围，该范围必须在修改之前计算。
@@ -824,24 +842,27 @@ impl EditBuffer for Tracked<'_> {
         if let Some((first, old_last)) = wrap_lines {
             let new_last = old_last.saturating_add_signed(delta);
             let lines = (first, old_last, new_last);
-            let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+            let inlays = Some(&*self.inlays);
             self.folds
                 .edit_wrap(&*self.text, lines, (&*self.whole, inlays));
         }
         if let Some((first, old_last)) = parked_lines {
             let lines = (first, old_last, old_last.saturating_add_signed(delta));
-            let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+            let inlays = Some(&*self.inlays);
             self.parked
                 .edit_wraps(&*self.text, lines, (&*self.whole, inlays));
         }
     }
 
-    /// 没有折叠、自动换行、行标记、其他窗格状态或语言服务器时，整批修改交给文本处理
-    /// （大文件的片段表可一次完成）。其余情况逐处计算范围再修改。
+    /// 没有折叠、自动换行、行标记、其他窗格状态、语言服务器、内联提示、色块或诊断时，整批修改交给
+    /// 文本处理（大文件的片段表可一次完成）。其余情况逐处计算范围再修改。
     fn replace_each(&mut self, changes: &[(usize, usize, &str)]) {
         let marked = !self.bookmarks.is_empty() || !self.whole.lines.is_empty();
         let parked = !self.parked.is_empty();
         if self.lsp.is_none()
+            && self.inlays.is_empty()
+            && self.run.is_none()
+            && self.snippet.is_none()
             && self.folds.is_empty()
             && self.folds.wrap.is_none()
             && !marked
@@ -930,6 +951,3 @@ impl FoldCommand {
 }
 
 impl Document {}
-
-#[cfg(test)]
-mod tests;

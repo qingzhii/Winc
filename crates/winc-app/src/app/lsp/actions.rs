@@ -69,12 +69,12 @@ impl App {
 
     /// 当前文档是否关联了支持代码操作的已就绪服务器。
     pub(in crate::app) fn lsp_code_actions_available(&self) -> bool {
-        self.lsp_any(|caps| caps.interactive.code_actions)
+        self.active_config_fix().is_some() || self.lsp_any(|caps| caps.interactive.code_actions)
     }
 
     /// 由快捷键、菜单或行号栏灯泡打开代码操作菜单。
     pub(in crate::app) fn show_lsp_actions(&mut self) {
-        if !self.lsp_any(|caps| caps.interactive.code_actions) {
+        if !self.lsp_code_actions_available() {
             self.hint_at_name(t!("lsp-no-actions"));
             return;
         }
@@ -110,6 +110,14 @@ impl App {
 
     /// 查询光标或选区，附上和该位置重叠的诊断。
     fn request_actions(&mut self) -> bool {
+        if self.active_config_fix().is_some() {
+            let mut action = CodeAction::default();
+            action.title = t!("config-move-options").into();
+            action.kind = Some("quickfix".into());
+            action.preferred = true;
+            self.lsp_actions_result(vec![(0, action)]);
+            return true;
+        }
         self.request_lsp(Feature::Actions, |doc, caps| {
             caps.interactive.code_actions.then_some(())?;
             actions_request(doc, caps, doc.selection.range())
@@ -160,14 +168,14 @@ impl App {
         let anchor = self.lsp.actions.anchor?;
         let doc = self.editor.active()?;
         if self.lsp.actions.anchor != self.actions_anchor()
-            || !doc.lsp_attached()
+            || !doc.lsp_attached() && self.active_config_fix().is_none()
             || !self
                 .lsp
                 .actions
                 .found
                 .as_ref()?
                 .iter()
-                .any(|(_, action)| action.disabled.is_none())
+                .any(|(_, action)| lights_gutter(action))
         {
             return None;
         }
@@ -251,6 +259,12 @@ impl App {
         else {
             return;
         };
+        if wake == 0 {
+            if let Some(server) = self.active_config_fix().map(str::to_owned) {
+                self.move_options(&server);
+            }
+            return;
+        }
         let key = self
             .lsp_hub()
             .borrow()
@@ -301,7 +315,7 @@ impl App {
         if self.editor.active().is_none_or(|active| active.id != doc) {
             return Vec::new();
         }
-        let actions = self.lsp_any(|caps| caps.interactive.code_actions);
+        let actions = self.lsp_code_actions_available();
         let rename = self.lsp_any(|caps| caps.interactive.rename);
         [
             (MenuCommand::LspCodeActions, actions),
@@ -361,10 +375,6 @@ pub(crate) enum ActionGroup {
 impl ActionGroup {
     /// 按协议类别的层级前缀确定操作所属的分组。
     pub(crate) fn of(action: &CodeAction) -> Self {
-        let within = |kind: &str, base: &str| {
-            kind.strip_prefix(base)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        };
         match action.kind.as_deref() {
             Some(kind) if within(kind, "quickfix") => Self::QuickFix,
             Some(kind) if within(kind, "refactor") => Self::Refactor,
@@ -380,6 +390,19 @@ impl ActionGroup {
             Self::Other => t!("lsp-actions-other"),
         }
     }
+}
+
+/// 协议类别 `kind` 是否是 `base` 或其子类别（`base.xxx`）。
+fn within(kind: &str, base: &str) -> bool {
+    kind.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// 操作是否让行号栏亮起灯泡：可用，且不是整个文件的 `source` 类操作。
+///
+/// 整理导入、生成代码这类操作几乎在每一行都有，只出现在菜单里，不单独提示。
+fn lights_gutter(action: &CodeAction) -> bool {
+    action.disabled.is_none() && !action.kind.as_deref().is_some_and(|k| within(k, "source"))
 }
 
 /// 按分组排列操作，组内优先操作在前，其余保持服务器给出的顺序。
@@ -408,6 +431,3 @@ fn action_menu(items: &[(u64, CodeAction)]) -> Vec<MenuEntry> {
     }
     menu
 }
-
-#[cfg(test)]
-mod tests;

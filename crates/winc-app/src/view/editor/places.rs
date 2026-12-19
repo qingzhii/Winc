@@ -259,11 +259,17 @@ pub(in crate::view) fn draw_title(
 ) {
     let p = &*app.palette;
     let mut x = bar.x + PICKER_ICON_X;
+    let name = places.name.as_str();
     let (title, kind) = match places.kind {
-        PlacesKind::Usages => (places.name.as_str(), t!("editor-places-usages-suffix")),
-        PlacesKind::Definitions => (places.name.as_str(), t!("editor-places-definitions-suffix")),
+        PlacesKind::Usages => (name, t!("editor-places-usages-suffix")),
+        PlacesKind::Definitions => (name, t!("editor-places-definitions-suffix")),
+        PlacesKind::Implementations => (name, t!("editor-places-implementations-suffix")),
+        PlacesKind::Supertypes => (name, t!("editor-places-supertypes-suffix")),
+        PlacesKind::Declarations => (name, t!("editor-places-declarations-suffix")),
+        PlacesKind::TypeDefinitions => (name, t!("editor-places-type-definitions-suffix")),
         PlacesKind::Bookmarks => (t!("editor-places-bookmarks"), ""),
-        PlacesKind::Search => (places.name.as_str(), ""),
+        PlacesKind::JumpHistory => (t!("editor-places-jump-history"), ""),
+        PlacesKind::Search => (name, ""),
     };
     let title = ellipsize(frame, title, app.fonts.ui, (clip.right() - x) * 0.5);
     x = ui_text(frame, app, x, bar, &title, p.text, clip);
@@ -288,10 +294,9 @@ pub(in crate::view) fn draw_rows(
         .filter_map(|i| Some((i, view.places.items.get(*view.hits.get(i)?)?)))
         .collect();
 
-    // 书签都在同一个文件里，只显示行号；其余显示文件名和行号。各行的代码从同一列开始，
-    // 这一列按全部条目中最宽的「文件名 + 行号」定（如果只看可见行，滚动时这一列会左右跳），
-    // 最多占整行的 `LABEL_SHARE`。条目和字号不变时只量一次（`Places::widest_label`）。
-    let bookmarks = view.places.kind == PlacesKind::Bookmarks;
+    // 各行显示文件名和行号。各行的代码从同一列开始，这一列按全部条目中最宽的「文件名 + 行号」
+    // 定（如果只看可见行，滚动时这一列会左右跳），最多占整行的 `LABEL_SHARE`。条目和字号不变时
+    // 只量一次（`Places::widest_label`）。
     // 行号写进同一个缓冲区，不必每条分配一个字符串。
     let mut number = String::new();
     let line_of = |number: &mut String, place: &Place| {
@@ -301,7 +306,7 @@ pub(in crate::view) fn draw_rows(
     let sizes = (app.fonts.ui, app.fonts.ui_small);
     let widest = view.places.widest_label(sizes, |items| {
         items.iter().fold(0.0, |widest: f32, place| {
-            let name = if bookmarks { "" } else { file_name(place) };
+            let name = file_name(place);
             let name_w = frame.measure(Font::ui(app.fonts.ui), name);
             let gap = if name.is_empty() { 0.0 } else { 6.0 };
             line_of(&mut number, place);
@@ -326,7 +331,7 @@ pub(in crate::view) fn draw_rows(
         draw_file_icon(frame, p, icon, file_name(place), clip);
 
         // 文件名平时用次要色，选中的那一行用正文色。
-        let name = if bookmarks { "" } else { file_name(place) };
+        let name = file_name(place);
         line_of(&mut number, place);
         let line = number.as_str();
         let label_clip =
@@ -394,10 +399,24 @@ pub(in crate::view) fn draw_code_from(
     let p = &*app.palette;
 
     let cell = app.metrics.cell;
-    let fit = (area.w / cell).floor() as usize;
+    let widths = loose_units(
+        &chars,
+        text::CellRule::plain(4).with_advance(app.metrics.advance),
+    );
+    let fit = app.metrics.text_x(0.0).units(area.w);
     let skip = match place.marks.first() {
         Some(_) if scroll.is_some() => 0,
-        Some(mark) if mark.end + 2 > fit => (mark.end + 4).saturating_sub(fit).min(mark.start),
+        Some(mark) => {
+            let mut end = widths[..mark.end.min(chars.len())].iter().sum::<usize>();
+            let mut skip = 0;
+            if end + 2 * text::SUB > fit {
+                while skip < mark.start.min(chars.len()) && end + 4 * text::SUB > fit {
+                    end -= widths[skip];
+                    skip += 1;
+                }
+            }
+            skip
+        }
         _ => 0,
     };
     let origin = area.x - scroll.unwrap_or(0.0);
@@ -408,8 +427,8 @@ pub(in crate::view) fn draw_code_from(
 
     // 先排好每个字符的位置（格），再绘制名字的底色，最后绘制字。
     let lead = usize::from(skip > 0);
-    let mut cells = lead;
-    let widths = loose_cells(&chars, 4);
+    let mut cells = lead * text::SUB;
+    let x_of = |units| app.metrics.text_x(origin).x(units);
     let placed: Vec<(usize, char, usize, usize)> = chars
         .iter()
         .enumerate()
@@ -420,10 +439,9 @@ pub(in crate::view) fn draw_code_from(
             cells += width;
             (col, c, at, width)
         })
-        .take_while(|&(_, _, at, _)| origin + at as f32 * cell <= area.right())
-        .filter(|&(_, _, at, width)| origin + (at + width) as f32 * cell >= area.x)
+        .take_while(|&(_, _, at, _)| x_of(at) <= area.right())
+        .filter(|&(_, _, at, width)| x_of(at + width) >= area.x)
         .collect();
-    let x_of = |cells: usize| origin + cells as f32 * cell;
 
     for mark in &place.marks {
         let span: Vec<_> = placed
@@ -453,7 +471,7 @@ pub(in crate::view) fn draw_code_from(
     let mut token = 0;
     // emoji 序列随首字符整体绘制；`joined` 之前的字符已经绘制。
     let mut joined = 0;
-    for (col, c, at, _) in placed {
+    for (col, c, at, width) in placed {
         if c.is_whitespace() || col < joined {
             continue;
         }
@@ -471,8 +489,9 @@ pub(in crate::view) fn draw_code_from(
             let c = p.token(kind);
             c.alpha(c.a * alpha)
         };
+        let slot = x_of(at + width) - x_of(at);
         let at = (x_of(at), baseline);
-        let font = (token_font(kind, size, italic_comments), cell);
+        let font = (token_font(kind, size, italic_comments), cell, slot);
         joined = col + draw_grid_char(frame, font, at, (&chars, col), color, area);
     }
 }

@@ -1,6 +1,7 @@
 //! 输入框：找出有焦点的单行输入框，编辑、复制和剪切其中的文字。
 
 use super::*;
+use crate::keymap::Action;
 
 impl App {
     /// 返回 `Focus::Prompt` 对应的输入框：文件树中正在输入名字的那一行，或跳转条；都没有时
@@ -11,6 +12,34 @@ impl App {
         }
 
         self.bars.goto_input.as_mut()
+    }
+
+    /// 焦点在输入框中时，由输入框执行编辑命令 `action`，返回是否已处理。
+    ///
+    /// 从菜单栏选取命令与按快捷键的目标相同。终端的输入框沿用终端键位，复制、粘贴键对应终端的
+    /// 复制、粘贴命令。
+    pub(super) fn run_field_action(&mut self, action: Action) -> bool {
+        use Action::*;
+
+        let edits = matches!(
+            action,
+            Copy | Cut | Paste | TerminalCopy | TerminalPaste | SelectAll | Undo | Redo
+        );
+        if !edits || self.focused_field().is_none() {
+            return false;
+        }
+        match action {
+            Copy | TerminalCopy => self.copy_field(false),
+            Cut => self.copy_field(true),
+            Paste | TerminalPaste => self.paste(),
+            SelectAll => self.edit_field(|field| {
+                field.select_all();
+                false
+            }),
+            Undo => self.edit_field(TextField::undo),
+            _ => self.edit_field(TextField::redo),
+        }
+        true
     }
 
     /// 返回当前持有焦点的输入框；焦点不在输入框上时返回 `None`。
@@ -30,6 +59,7 @@ impl App {
             Focus::SearchMask => Some(&mut self.search_dialog.mask),
             Focus::Setting => self.settings.editing.as_mut().map(|(_, field)| field),
             Focus::KeySearch => Some(&mut self.settings.keys_query),
+            Focus::PluginSearch => Some(&mut self.settings.plugin_query),
             Focus::SettingsSearch => Some(&mut self.settings.search),
             Focus::LogFilter => Some(&mut self.git.log.filter),
             Focus::TreeFilter => self.panels.tree.filter.as_mut(),
@@ -39,8 +69,16 @@ impl App {
                 crate::layout::DialogPart::Third => &mut d.third,
                 _ => &mut d.name,
             }),
+            Focus::PluginInput => self.overlays.plugin_input.as_mut().and_then(|d| {
+                let crate::layout::PluginInputPart::Field(index) = d.focus else {
+                    return None;
+                };
+                let field = d.fields.get_mut(index)?;
+                field.is_text_input().then_some(&mut field.text)
+            }),
             Focus::TerminalFind => self.terminal.find.as_mut().map(|f| &mut f.field),
             Focus::TerminalRename => self.terminal.rename.as_mut().map(|(_, field)| field),
+            Focus::TabRename => self.tabs.rename.as_mut().map(|(_, field)| field),
             Focus::Editor
             | Focus::GitPanel
             | Focus::Tree
@@ -87,14 +125,20 @@ impl App {
                 Focus::LogBranchSearch => self.log_branch_search_changed(),
                 Focus::TerminalFind => self.terminal_find_changed(),
                 Focus::SettingsSearch => self.settings_search_changed(),
+                Focus::PluginSearch => self.plugin_search_changed(),
                 Focus::Dialog => {
+                    if let Some(dialog) = &mut self.overlays.form_dialog {
+                        dialog.error = None;
+                    }
                     self.refresh_transfer_list();
                     self.refresh_clone_check();
                 }
+                Focus::PluginInput => self.plugin_input_field_changed(),
                 // 筛选后列表变短，滚动位置回到顶部。
                 Focus::KeySearch => {
                     self.settings.scroll = 0.0;
                     self.settings.keys_recorded = false;
+                    self.settings.key_spot = None;
                 }
                 _ => {}
             }

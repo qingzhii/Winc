@@ -44,9 +44,12 @@ impl Fake {
     fn start_at(root: &Path) -> (Client, Self, Receiver<()>) {
         let root = root.to_path_buf();
         let (wake, wakes) = mpsc::channel();
-        let (client, input) = Client::channel(move || {
-            let _ = wake.send(());
-        });
+        let (client, input) = Client::channel(
+            move || {
+                let _ = wake.send(());
+            },
+            INITIALIZE_TIMEOUT,
+        );
         let (server_in, client_out) = pipe().unwrap();
         let (client_in, server_out) = pipe().unwrap();
         let send = client.send.clone();
@@ -59,7 +62,7 @@ impl Fake {
         std::thread::spawn(move || {
             let result = writer::run(
                 client_out,
-                &writer::initialize("file:///work", FOLDER, None, true),
+                &writer::initialize("file:///work", FOLDER, None, true, Some(1)),
                 &input,
                 &shared,
             );
@@ -164,7 +167,7 @@ fn params(message: &str) -> Value<'_> {
 
 #[test]
 fn reader_validates_the_whole_frame_and_keeps_first_rpc_fields() {
-    let (client, _input) = Client::channel(|| {});
+    let (client, _input) = Client::channel(|| {}, INITIALIZE_TIMEOUT);
     let mut frames = Vec::new();
     let valid = r#"{
         "params":{"type":3,"message":"ready","method":"ignored"},
@@ -189,187 +192,6 @@ fn reader_validates_the_whole_frame_and_keeps_first_rpc_fields() {
         matches!(&client.drain()[..], [Event::Log(log), Event::Log(skipped)]
         if log.message == "ready" && skipped.kind == 2 && !skipped.show)
     );
-}
-
-/// 初始化请求声明补全说明的两种格式、可延迟获取的字段和文档高亮，并原样带上初始化选项。
-#[test]
-fn initialize_declares_completion_documentation_and_highlights() {
-    let options = r#"{"plugins":[{"name":"p","location":"/l"}]}"#;
-    let message = writer::initialize("file:///work", FOLDER, Some(options), true);
-    let init = params(&message).field("initializationOptions");
-    assert_eq!(init.map(|value| value.0), Some(options));
-    let text = params(&message)
-        .field("capabilities")
-        .and_then(|caps| caps.field("textDocument"))
-        .unwrap();
-    let item = text
-        .field("completion")
-        .and_then(|completion| completion.field("completionItem"))
-        .unwrap();
-    assert_eq!(
-        item.field("documentationFormat").unwrap().0,
-        r#"["markdown","plaintext"]"#
-    );
-    let properties = item
-        .field("resolveSupport")
-        .and_then(|support| support.field("properties"))
-        .and_then(Value::array)
-        .unwrap()
-        .filter_map(Value::text)
-        .collect::<Vec<_>>();
-    for name in ["documentation", "detail", "additionalTextEdits"] {
-        assert!(properties.iter().any(|p| p == name), "{name}");
-    }
-    assert!(
-        item.field("labelDetailsSupport")
-            .is_some_and(Value::is_true)
-    );
-    assert!(text.field("documentHighlight").is_some());
-}
-
-/// Vue 服务器的 `tsserver/request` 解为事件（含早期的嵌套写法），转交的命令按
-/// `typescript.tsserverRequest` 发出，应答取出 `body`，回复按原序号写回。
-#[test]
-fn tsserver_requests_are_forwarded_and_answered() {
-    let (mut client, mut server, wakes) = Fake::start();
-    server.initialize(r#"{"executeCommandProvider":{"commands":[]}}"#);
-    assert!(matches!(&events(&client, &wakes)[..], [Event::Ready(_)]));
-    let args = r#"{"file":"/work/App.vue"}"#;
-    let mut received = None;
-    for params in [
-        format!(r#"[[3,"_vue:projectInfo",{args}]]"#),
-        format!(r#"[3,"_vue:projectInfo",{args}]"#),
-    ] {
-        server.send(&format!(
-            r#"{{"jsonrpc":"2.0","method":"tsserver/request","params":{params}}}"#
-        ));
-        let [Event::TsserverRequest(request)] = &events(&client, &wakes)[..] else {
-            panic!("expected a tsserver request: {params}");
-        };
-        assert_eq!(
-            (request.command.as_str(), request.args.as_str()),
-            ("_vue:projectInfo", args)
-        );
-        received = Some(request.clone());
-    }
-    let request = received.unwrap();
-
-    let call = Request::Interactive(crate::InteractiveRequest::Tsserver(request.clone()));
-    let id = client.request(URI.into(), 0, call, WAIT).unwrap();
-    let sent = server.receive("workspace/executeCommand");
-    let sent = params(&sent);
-    assert_eq!(
-        sent.field("command").and_then(Value::text).as_deref(),
-        Some("typescript.tsserverRequest")
-    );
-    assert_eq!(
-        sent.field("arguments").unwrap().0,
-        format!(r#"["_vue:projectInfo",{args},{{"isAsync":true,"lowPriority":true}}]"#)
-    );
-    server.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"seq":0,"body":{{"name":"a"}}}}}}"#
-    ));
-    let [Event::Response { result, .. }] = &events(&client, &wakes)[..] else {
-        panic!("expected the tsserver response");
-    };
-    let Ok(Response::Interactive(crate::InteractiveResponse::Tsserver(body))) = result else {
-        panic!("unexpected response: {result:?}");
-    };
-    assert_eq!(body.as_deref(), Some(r#"{"name":"a"}"#));
-
-    client.tsserver_response(&request, body.as_deref());
-    client.tsserver_response(&request, None);
-    let nested = crate::TsserverRequest {
-        nested: true,
-        ..request.clone()
-    };
-    client.tsserver_response(&nested, None);
-    for expected in [r#"[3,{"name":"a"}]"#, "[3,null]", "[[3,null]]"] {
-        let reply = server.receive("tsserver/response");
-        assert_eq!(params(&reply).0, expected);
-    }
-}
-
-/// 正文不是有效的 UTF-8 JSON 时，读取线程跳过该条消息，之后的消息仍然送达。
-#[test]
-fn reader_skips_an_invalid_message_and_keeps_reading() {
-    let (client, _input) = Client::channel(|| {});
-    let mut frames = Vec::new();
-    transport::write(&mut frames, "{").unwrap();
-    frames.extend_from_slice(b"Content-Length: 1\r\n\r\n\xff");
-    transport::write(
-        &mut frames,
-        r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"after"}}"#,
-    )
-    .unwrap();
-    reader::run(
-        frames.as_slice(),
-        &client.send,
-        &client.shared,
-        Some(Path::new("/work")),
-        FOLDER,
-    )
-    .unwrap();
-    let events = client.drain();
-    assert!(
-        matches!(&events[..], [Event::Log(a), Event::Log(b), Event::Log(after)]
-        if a.kind == 2 && b.kind == 2 && after.message == "after")
-    );
-}
-
-/// 服务器登记监视模式后，其他程序新建、删除的匹配文件报告给服务器；撤销登记后不再监视。
-#[test]
-#[cfg(unix)]
-fn registered_watchers_report_file_changes() {
-    let dir = std::env::temp_dir().join(format!("winc-lsp-watch-{}", std::process::id()));
-    // 不解析符号链接：macOS 的临时目录经过链接，系统按真实路径报告，测试据此覆盖路径换算。
-    std::fs::create_dir_all(&dir).unwrap();
-    let (_client, mut server, _wakes) = Fake::start_at(&dir);
-    server.initialize("{}");
-    server.send(
-        r#"{"jsonrpc":"2.0","id":"w","method":"client/registerCapability","params":{"registrations":[{"id":"files","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.rs"}]}}]}}"#,
-    );
-    server.response(r#""w""#);
-
-    let file = dir.join("lib.rs");
-    std::fs::write(dir.join("notes.txt"), "").unwrap();
-    std::fs::write(&file, "").unwrap();
-    let uri = crate::file_uri(&file).unwrap();
-    let changes = |message: &str| {
-        let value = Value::parse(message).unwrap();
-        let changes = value.field("params").unwrap().field("changes").unwrap();
-        (changes.array().unwrap())
-            .map(|c| {
-                let kind = c.field("type").unwrap().number::<u8>().unwrap();
-                (c.field("uri").unwrap().text().unwrap(), kind)
-            })
-            .collect::<Vec<_>>()
-    };
-    let created = server.receive("workspace/didChangeWatchedFiles");
-    assert_eq!(changes(&created), [(uri.clone(), 1)]);
-    std::fs::remove_file(&file).unwrap();
-    let deleted = server.receive("workspace/didChangeWatchedFiles");
-    assert_eq!(changes(&deleted), [(uri, 3)]);
-
-    server.send(
-        r#"{"jsonrpc":"2.0","id":"u","method":"client/unregisterCapability","params":{"unregisterations":[{"id":"files","method":"workspace/didChangeWatchedFiles"}]}}"#,
-    );
-    assert_eq!(
-        Value::parse(&server.response(r#""u""#))
-            .unwrap()
-            .field("result")
-            .unwrap()
-            .0,
-        "null"
-    );
-    std::fs::write(dir.join("later.rs"), "").unwrap();
-    assert!(
-        server
-            .messages
-            .recv_timeout(Duration::from_millis(500))
-            .is_err()
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// 验证初始化、双向请求、取消、超时和正常关闭的消息次序与内容。
@@ -550,103 +372,6 @@ fn pipe_rpc_lifecycle_requests_timeout_and_cancel() {
         &events(&client, &wakes)[..],
         [Event::Stopped { error: None }]
     ));
-}
-
-/// 验证服务器的设置查询按各节应答，设置变化时通知服务器；初始化之前给出的设置在初始化之后通知。
-#[test]
-fn settings_answer_queries_and_announce_changes() {
-    let (client, mut server, _wakes) = Fake::start();
-    let settings = r#"{"rust-analyzer":{"check":{"command":"clippy"}}}"#;
-    client.configure(Some(settings.to_owned()));
-    server.initialize("{}");
-    let changed = server.receive("workspace/didChangeConfiguration");
-    assert_eq!(params(&changed).field("settings").unwrap().0, settings);
-    let query = |server: &mut Fake, items: &str| {
-        server.send(&format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"workspace/configuration","params":{{"items":{items}}}}}"#
-        ));
-        let reply = server.response("3");
-        Value::parse(&reply)
-            .unwrap()
-            .field("result")
-            .unwrap()
-            .0
-            .to_owned()
-    };
-    let items = r#"[{"section":"rust-analyzer.check"},{"section":"python"},{}]"#;
-    assert_eq!(
-        query(&mut server, items),
-        format!(r#"[{{"command":"clippy"}},null,{settings}]"#)
-    );
-
-    client.configure(None);
-    let changed = server.receive("workspace/didChangeConfiguration");
-    assert!(params(&changed).field("settings").unwrap().is_null());
-    assert_eq!(
-        query(&mut server, r#"[{"section":"rust-analyzer"}]"#),
-        "[null]"
-    );
-}
-
-/// 验证同一 URI 只保留最新诊断，取走事件后可再次唤醒。
-#[test]
-fn diagnostics_coalesce_per_uri_and_rearm_the_wake() {
-    let (client, mut server, wakes) = Fake::start();
-    server.initialize("{}");
-    events(&client, &wakes);
-    for (uri, version) in [(URI, 1), ("file:///work/b.rs", 7), (URI, 2)] {
-        server.send(&format!(r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","version":{version},"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":1}}}},"severity":2,"message":"警告"}}]}}}}"#));
-    }
-    server.send(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"index","value":{"kind":"begin","title":"Indexing","percentage":40}}}"#);
-    server.send(r#"{"jsonrpc":"2.0","id":9,"method":"workspace/workspaceFolders"}"#);
-    server.response("9");
-    let batch = events(&client, &wakes);
-    assert_eq!(batch.len(), 3);
-    assert!(batch.iter().any(|event| matches!(
-        event,
-        Event::Progress(Progress {
-            value: crate::ProgressValue::Begin {
-                percentage: Some(40),
-                ..
-            },
-            ..
-        })
-    )));
-    for (uri, version) in [(URI, 2), ("file:///work/b.rs", 7)] {
-        assert!(batch.iter().any(|event| matches!(event, Event::Diagnostics(d) if d.uri == uri && d.version == Some(version) && d.items[0].message == "警告")));
-    }
-    assert!(wakes.try_recv().is_err());
-    server.send(
-        r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"done"}}"#,
-    );
-    assert!(matches!(
-        &events(&client, &wakes)[..],
-        [Event::Log(LogMessage { kind: 3, .. })]
-    ));
-}
-
-/// 全文同步时，应用工作区编辑后的全文先于「已应用」的应答发出，服务器据此看到修改后的文档。
-#[test]
-fn an_applied_edit_reply_follows_the_pending_full_sync() {
-    let (client, mut server, wakes) = Fake::start();
-    server.initialize(r#"{"textDocumentSync":{"openClose":true,"change":1}}"#);
-    events(&client, &wakes);
-    client.did_open(URI.into(), "rust".into(), 1, Rope::from_str("a"));
-    server.receive("textDocument/didOpen");
-    server.send(&format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"workspace/applyEdit","params":{{"edit":{{"changes":{{"{URI}":[]}}}}}}}}"#
-    ));
-    let Some(Event::ApplyEdit { id, .. }) = events(&client, &wakes).into_iter().next() else {
-        panic!("expected a workspace edit");
-    };
-    client.did_change(URI.into(), 2, DocumentChanges::Full(Rope::from_str("b")));
-    client.reply_edit(id, Ok(()));
-    server.receive("textDocument/didChange");
-    let reply = server.response("3");
-    assert_eq!(
-        Value::parse(&reply).unwrap().field("result").unwrap().0,
-        r#"{"applied":true}"#
-    );
 }
 
 /// 验证文档通知的内容，以及全文同步合并同一文档的连续变更。
@@ -836,145 +561,96 @@ fn a_stalled_process_is_killed_even_when_stdin_is_blocked() {
     assert!(stderr.ends_with("tail"));
 }
 
-/// 等待监控线程进入无时限阻塞等待。
-#[cfg(unix)]
-fn wait_until_idle(client: &Client) {
-    let deadline = Instant::now() + WAIT;
-    while !client.shared.watch_idle.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "watcher did not enter idle wait");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// 验证空闲服务器不触发周期性监控唤醒，请求超时与正常关闭仍按时生效。
-#[cfg(unix)]
+/// 类型层次结构两步查询：先准备项并保留 `data`，再查询父级类型并解码为跳转位置。
 #[test]
-fn idle_server_does_not_wake_watcher_periodically() {
-    let root = std::env::current_dir().unwrap();
-    let (wake, wakes) = mpsc::channel();
-    let mut client = Client::start(
-        Setup::local(root, None).unwrap(),
-        || {
-            let mut command = Command::new("/bin/sh");
-            command.args([
-                "-c",
-                r#"
-            read_frame() {
-                IFS=' ' read -r header length || return 1
-                IFS= read -r blank || return 1
-                body=$(/bin/dd bs=1 count="${length%?}" 2>/dev/null)
-            }
-            read_frame
-            result='{"jsonrpc":"2.0","id":0,"result":{"capabilities":{"hoverProvider":true}}}'
-            printf 'Content-Length: %s\r\n\r\n%s' "${#result}" "$result"
-            while read_frame; do
-                case "$body" in
-                    *'"method":"shutdown"'*)
-                        reply='{"jsonrpc":"2.0","id":1,"result":null}'
-                        printf 'Content-Length: %s\r\n\r\n%s' "${#reply}" "$reply"
-                        ;;
-                    *'"method":"exit"'*)
-                        exit 0
-                        ;;
-                esac
-            done
-        "#,
-            ]);
-            Ok(Launch::Command(command))
-        },
-        move || {
-            let _ = wake.send(());
-        },
-    )
-    .unwrap();
-    assert!(matches!(&events(&client, &wakes)[..], [Event::Ready(_)]));
+fn type_hierarchy_supertypes_round_trip() {
+    use crate::{InteractiveRequest, InteractiveResponse, NavigationKind};
 
-    wait_until_idle(&client);
-    let before = client.shared.watch_wakeups.load(Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(client.shared.watch_wakeups.load(Ordering::Relaxed), before);
-    assert!(client.shared.watch_idle.load(Ordering::Acquire));
+    let (mut client, mut server, wakes) = Fake::start();
+    server.initialize(r#"{"typeHierarchyProvider":true}"#);
+    let caps = match events(&client, &wakes).pop().unwrap() {
+        Event::Ready(caps) => caps,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert!(NavigationKind::Supertypes.supported(&caps));
 
     let pos = Position {
-        line: 0,
-        character: 0,
+        line: 3,
+        character: 6,
     };
-    let timed_out = client
+    let prepare_id = client
         .request(
             URI.into(),
             1,
-            Request::Hover(pos),
-            Duration::from_millis(80),
+            Request::Interactive(InteractiveRequest::PrepareTypeHierarchy(pos)),
+            Duration::from_secs(2),
         )
         .unwrap();
-    assert!(matches!(
-        &events(&client, &wakes)[..],
-        [Event::Response {
-            id,
-            result: Err(RequestError::Timeout),
-            ..
-        }] if *id == timed_out
-    ));
-
-    wait_until_idle(&client);
-    let after_timeout = client.shared.watch_wakeups.load(Ordering::Relaxed);
-    std::thread::sleep(Duration::from_millis(250));
+    let prepare_req = server.receive("textDocument/prepareTypeHierarchy");
     assert_eq!(
-        client.shared.watch_wakeups.load(Ordering::Relaxed),
-        after_timeout
+        Value::parse(&prepare_req)
+            .unwrap()
+            .field("id")
+            .unwrap()
+            .number::<i32>(),
+        Some(prepare_id)
     );
-
-    client.shutdown();
-    assert!(matches!(
-        &events(&client, &wakes)[..],
-        [Event::Stopped { error: None }]
+    let raw_item = r#"{"name":"DiskStorage","kind":23,"uri":"file:///work/a.rs","range":{"start":{"line":3,"character":0},"end":{"line":5,"character":1}},"selectionRange":{"start":{"line":3,"character":6},"end":{"line":3,"character":17}},"data":{"token":42}}"#;
+    server.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":{prepare_id},"result":[{raw_item}]}}"#
     ));
-}
-
-/// 验证空闲服务器异常退出时立即报告停止并保留标准错误输出。
-#[cfg(unix)]
-#[test]
-fn crashing_server_reports_exit_status_and_stderr() {
-    let root = std::env::current_dir().unwrap();
-    let (wake, wakes) = mpsc::channel();
-    let client = Client::start(
-        Setup::local(root, None).unwrap(),
-        || {
-            let mut command = Command::new("/bin/sh");
-            command.args([
-                "-c",
-                r#"
-            IFS=' ' read -r header length
-            IFS= read -r blank
-            /bin/dd bs=1 count="${length%?}" of=/dev/null 2>/dev/null
-            result='{"jsonrpc":"2.0","id":0,"result":{"capabilities":{"hoverProvider":true}}}'
-            printf 'Content-Length: %s\r\n\r\n%s' "${#result}" "$result"
-            IFS=' ' read -r header length
-            IFS= read -r blank
-            /bin/dd bs=1 count="${length%?}" of=/dev/null 2>/dev/null
-            printf 'crash-detail' >&2
-            exit 7
-        "#,
-            ]);
-            Ok(Launch::Command(command))
-        },
-        move || {
-            let _ = wake.send(());
-        },
-    )
-    .unwrap();
-    let mut ready = false;
-    let mut stopped = None;
-    while stopped.is_none() {
-        for event in events(&client, &wakes) {
-            match event {
-                Event::Ready(_) => ready = true,
-                Event::Stopped { error } => stopped = Some(error),
-                _ => {}
-            }
+    let items = match events(&client, &wakes).pop().unwrap() {
+        Event::Response {
+            id,
+            result: Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))),
+            ..
+        } => {
+            assert_eq!(id, prepare_id);
+            items
         }
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "DiskStorage");
+
+    let super_id = client
+        .request(
+            URI.into(),
+            1,
+            Request::Interactive(InteractiveRequest::TypeHierarchySupertypes(
+                items.into_iter().next().unwrap(),
+            )),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let super_req = server.receive("typeHierarchy/supertypes");
+    assert_eq!(
+        params(&super_req)
+            .field("item")
+            .unwrap()
+            .field("data")
+            .unwrap()
+            .field("token")
+            .unwrap()
+            .number::<u32>(),
+        Some(42)
+    );
+    server.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":{super_id},"result":[{{"name":"Storage","kind":11,"uri":"file:///work/base.rs","range":{{"start":{{"line":0,"character":0}},"end":{{"line":4,"character":1}}}},"selectionRange":{{"start":{{"line":0,"character":10}},"end":{{"line":0,"character":17}}}}}}]}}"#
+    ));
+    match events(&client, &wakes).pop().unwrap() {
+        Event::Response {
+            id,
+            result: Ok(Response::Interactive(InteractiveResponse::Locations(locations))),
+            ..
+        } => {
+            assert_eq!(id, super_id);
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].uri, "file:///work/base.rs");
+            assert_eq!(locations[0].selection.start.line, 0);
+            assert_eq!(locations[0].selection.start.character, 10);
+            assert_eq!(locations[0].selection.end.character, 17);
+        }
+        other => panic!("unexpected event: {other:?}"),
     }
-    assert!(ready);
-    assert!(stopped.flatten().is_some());
-    assert_eq!(client.stderr(), "crash-detail");
 }

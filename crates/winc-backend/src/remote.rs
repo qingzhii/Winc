@@ -28,9 +28,12 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub use deploy::{Abort, ConnectError, Deploy, Program, Stage};
-pub use forward::{forward_port, stop_port_forwards};
-pub use host::{Host, Shell, host};
+pub use deploy::{Abort, ConnectError, Deploy, Program, Stage, encode_powershell};
+pub use forward::{
+    Origin, PortForward, forward_manual, forward_port, is_loopback, port_forwards,
+    stop_port_forward, stop_port_forwards,
+};
+pub use host::{Host, Shell, arch, host};
 pub use running::{Feed, Running, Stopper, spawn};
 #[cfg(feature = "test-support")]
 pub use server::{Builtin, register_builtin};
@@ -50,6 +53,8 @@ pub struct Connection {
     reader: Option<thread::JoinHandle<()>>,
     /// 对端主机的系统和登录 shell；建立在其他字节流上的连接（见 [`Connection::over`]）为 Unix。
     host: Host,
+    /// 对端主机的处理器架构，写法与 `std::env::consts::ARCH` 相同，未识别时为 `None`。
+    arch: Option<&'static str>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -378,6 +383,7 @@ impl Connection {
             link,
             reader: Some(reader),
             host: Host::Unix,
+            arch: None,
         }
     }
 
@@ -456,6 +462,19 @@ impl Connection {
     fn command(&self, kind: u8, payload: Vec<u8>) -> io::Result<()> {
         let reply = self.request(kind, &payload)?;
         Reader::new(&reply).finish()
+    }
+
+    /// 在这条连接的根目录执行准备命令。即使同一目标重新连接，命令也不会转到新连接。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`exec`]。界面线程禁止等待远端时返回 [`io::ErrorKind::WouldBlock`]。
+    pub fn exec_at_root(&self, mut command: Exec, cancel: &dyn Fn() -> bool) -> io::Result<Output> {
+        if !may_block() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        command.cwd = b"/".to_vec();
+        self.exec(&command, cancel, &|_| None)
     }
 
     /// 在远端运行 `exec` 描述的命令并等待它结束，返回退出码和全部输出。
@@ -951,16 +970,20 @@ static CONNECTIONS: Mutex<Option<HashMap<Target, Arc<Connection>>>> = Mutex::new
 
 /// 登记到 `target` 的连接，此后该目标的虚拟路径经它访问；已有的连接被替换并断开，经它的
 /// 端口转发随之停止。
-pub fn register(target: Target, connection: Connection) {
+/// 返回弱引用，供只属于这条连接的后台任务使用，不延长连接的寿命。
+pub fn register(target: Target, connection: Connection) -> std::sync::Weak<Connection> {
     forward::stop_forwards(Some(&target));
+    let connection = Arc::new(connection);
+    let registered = Arc::downgrade(&connection);
     let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
     let replaced = connections
         .get_or_insert_with(HashMap::new)
-        .insert(target, Arc::new(connection));
+        .insert(target, connection);
     drop(connections);
     if let Some(replaced) = replaced {
         replaced.shutdown_in_background();
     }
+    registered
 }
 
 /// 断开到 `target` 的连接并停止它的端口转发；没有连接时没有效果。
@@ -1098,6 +1121,61 @@ pub fn identity(target: &Target) -> Option<String> {
     keys.as_ref()?.get(target).cloned()
 }
 
+/// 各个目标上用户设置的环境变量（变量名和值）。
+type Envs = HashMap<Target, Vec<(String, String)>>;
+
+/// 远端环境变量登记表：所有主机共享的默认变量，以及按主机覆盖的变量。
+#[derive(Default)]
+struct EnvRegistry {
+    default: Vec<(String, String)>,
+    hosts: Envs,
+}
+
+/// 远端环境变量，由 [`set_default_env`] 和 [`set_envs`] 登记。
+static ENVS: Mutex<Option<EnvRegistry>> = Mutex::new(None);
+
+/// [`env()`] 给出的 `PATH` 的值中代表那台主机上原有 `PATH` 的写法，由使用的一方展开。
+pub const PATH_REFERENCE: &str = "$PATH";
+
+/// 改为登记所有远端主机共享的默认环境变量（变量名和值），此前的默认登记全部去掉。
+pub fn set_default_env(env: impl IntoIterator<Item = (String, String)>) {
+    let mut guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get_or_insert_with(EnvRegistry::default).default = env.into_iter().collect();
+}
+
+/// 改为登记 `envs` 中各个目标的环境变量（变量名和值），此前的按主机登记全部去掉。
+///
+/// 这里只保存，不加到命令上：启动用户工具（语言服务器、格式化工具、`git`、终端）的一方取得
+/// 它们（见 [`env()`]）再设置，本程序自己在远端运行的命令不受影响。
+pub fn set_envs(envs: impl IntoIterator<Item = (Target, Vec<(String, String)>)>) {
+    let envs: HashMap<_, _> = envs
+        .into_iter()
+        .filter(|(_, env)| !env.is_empty())
+        .collect();
+    let mut guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get_or_insert_with(EnvRegistry::default).hosts = envs;
+}
+
+/// 返回为 `target` 生效的环境变量（全局默认与单主机覆盖合并，同名以单主机为准），没有登记时为空。
+/// 值原样返回，`PATH` 中的 [`PATH_REFERENCE`] 没有展开。
+pub fn env(target: &Target) -> Vec<(String, String)> {
+    let guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(reg) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = reg.default.clone();
+    if let Some(host) = reg.hosts.get(target) {
+        for (key, value) in host {
+            if let Some(existing) = out.iter_mut().find(|(k, _)| k == key) {
+                existing.1.clone_from(value);
+            } else {
+                out.push((key.clone(), value.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// 套接字地址中路径的最大长度（字节）：取所支持的系统中最小的一个（macOS 的 `sun_path` 为
 /// 104 字节，Linux 为 108）。
 const SOCKET_PATH_MAX: usize = 104;
@@ -1193,14 +1271,45 @@ fn output_within(command: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
     status?.success().then_some(output)
 }
 
+/// 用户登录 shell 的环境中的 `SSH_AUTH_SOCK`，见 [`set_agent_socket`]。
+static AGENT_SOCKET: std::sync::RwLock<Option<OsString>> = std::sync::RwLock::new(None);
+
+/// 记下用户登录 shell 的环境中的 `SSH_AUTH_SOCK`（没有时为 `None`），此后启动的 `ssh` 使用它。
+///
+/// 从图形界面启动的应用继承的是系统给出的代理套接字，Bitwarden、1Password、Secretive 等的
+/// 套接字写在 shell 的启动文件里，只有登录 shell 的环境中才有。
+pub fn set_agent_socket(socket: Option<OsString>) {
+    *AGENT_SOCKET.write().unwrap_or_else(PoisonError::into_inner) =
+        socket.filter(|socket| !socket.is_empty());
+}
+
+/// 返回 [`set_agent_socket`] 记下的套接字；没有记下，或与本进程的 `SSH_AUTH_SOCK` 相同时返回
+/// `None`，此时 `ssh` 沿用本进程的环境。
+pub fn agent_socket() -> Option<OsString> {
+    let socket = AGENT_SOCKET
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    (std::env::var_os("SSH_AUTH_SOCK").as_ref() != Some(&socket)).then_some(socket)
+}
+
+/// 返回不带参数的 `ssh` 命令：不弹出控制台窗口，并使用登录 shell 环境中的代理套接字。
+fn ssh_program() -> Command {
+    let mut command = Command::new("ssh");
+    hide_console(&mut command);
+    if let Some(socket) = agent_socket() {
+        command.env("SSH_AUTH_SOCK", socket);
+    }
+    command
+}
+
 impl Ssh {
     /// 返回为 `target` 补上用户没有设置的各项之后的行为，不向用户提问与否由调用方决定。
     ///
     /// 运行 `ssh -G` 读取对该主机生效的配置，不建立连接。无法运行时什么都不补：不能确定用户
     /// 没有设置时，不替用户添加。
     pub fn filling(target: &Target) -> Self {
-        let mut command = Command::new("ssh");
-        hide_console(&mut command);
+        let mut command = ssh_program();
         if let Some(port) = target.port() {
             command.arg("-p").arg(port.to_string());
         }
@@ -1274,8 +1383,7 @@ fn ssh(target: &Target, options: Ssh) -> Command {
 
 /// 返回连接 `target` 的 `ssh` 命令中主机之前的部分，见 [`ssh`]。
 fn ssh_options(target: &Target, options: Ssh) -> Command {
-    let mut command = Command::new("ssh");
-    hide_console(&mut command);
+    let mut command = ssh_program();
     command.args(["-T", "-o", "RemoteCommand=none"]);
     if options.batch {
         command.args(["-o", "BatchMode=yes"]);

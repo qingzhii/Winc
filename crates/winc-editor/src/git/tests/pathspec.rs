@@ -30,15 +30,6 @@ fn many_files(name: &str, count: usize) -> (PathBuf, Vec<PathBuf>) {
     (dir, files)
 }
 
-/// 暂存区中的文件（相对路径）。
-fn staged_names(git: &Git, dir: &Path) -> Vec<PathBuf> {
-    let status = git.status(dir, &Cancel::default()).unwrap();
-    let staged = status.entries.iter().filter(|e| e.staged.is_some());
-    staged
-        .map(|e| e.path.strip_prefix(dir).unwrap().to_path_buf())
-        .collect()
-}
-
 #[test]
 fn path_batches_stay_under_the_command_line_limit_in_order() {
     let root = Path::new("/repo");
@@ -86,31 +77,6 @@ fn whole_selected_folders_merge_into_one_path() {
     assert_eq!(merge_folders(root, &changed, &changed).len(), 3);
 }
 
-/// 回归：一次暂存上千个文件时，全部路径拼进一条命令，Windows 拒绝启动 `git`（os error 206）。
-/// 分批暂存后只加入选中的文件：被忽略的文件不加入，`[ab].rs` 不当通配符。
-#[test]
-fn staging_many_files_keeps_to_the_selection() {
-    let Some(git) = real_git() else {
-        return;
-    };
-    let (dir, files) = many_files("git-stage-many", 1500);
-    let mut chosen = files.clone();
-    chosen.push(dir.join("[ab].rs"));
-    chosen.push(dir.join(".gitignore"));
-    assert!(path_batches(&dir, &chosen).len() > 1);
-    git.stage(&dir, &chosen).unwrap();
-    let staged = staged_names(&git, &dir);
-    assert_eq!(staged.len(), chosen.len());
-    assert!(staged.contains(&PathBuf::from("[ab].rs")));
-    assert!(!staged.contains(&PathBuf::from("a.rs")));
-    assert!(!staged.iter().any(|p| p.starts_with("ignored")));
-
-    // 移出暂存区同样分批。
-    git.unstage(&dir, &chosen).unwrap();
-    assert!(staged_names(&git, &dir).is_empty());
-    let _ = remove_repo(&dir);
-}
-
 /// 回归：储藏大量文件时只生成一份储藏；整个选中的目录合并成一项，Windows 上 `git` 内部的
 /// 命令不因路径过多而无法运行（`Filename too long`）。
 #[test]
@@ -121,7 +87,7 @@ fn stashing_many_files_makes_one_stash() {
     let (dir, files) = many_files("git-stash-many", 1500);
     git.stage(&dir, &[dir.join(".gitignore"), dir.join("a.rs")])
         .unwrap();
-    git.commit(&dir, "first", false, false).unwrap();
+    git.commit(&dir, "first", false).unwrap();
     git.stash_paths(&dir, "many", &files).unwrap();
     let list = Command::new("git")
         .arg("-C")

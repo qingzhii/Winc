@@ -7,6 +7,16 @@ use winc_editor::svn::{Svn, SvnCommitFile};
 impl App {
     pub(super) fn fetch_svn_log_details(&mut self, id: DocumentId, root: PathBuf, oid: String) {
         self.git.log.svn_roots.insert(root.clone());
+        // SVN 的提交号是修订版本号的十进制写法，来自单仓库日志：仓库记 `None`，界面沿用视图
+        // 的根目录（见 [`winc_editor::git::Commit::key`]）。
+        let key = CommitKey {
+            repository: None,
+            oid: oid.clone(),
+        };
+        let generation = self
+            .log_document(id)
+            .and_then(|d| d.log.as_ref())
+            .map_or(0, |v| v.generation());
         // 当前状态只属于当前工作副本，不能借给保留着的另一个工作副本的文件历史。
         let status = self
             .svn
@@ -54,8 +64,8 @@ impl App {
             let base = previous(&oid);
             let _ = sender.send(Loaded::Details {
                 doc: id,
-                root,
-                oid,
+                generation,
+                key,
                 message: message.ok_or_else(|| t!("svn-run-failed").to_owned()),
                 files,
                 svn_files,

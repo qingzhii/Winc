@@ -237,7 +237,17 @@ pub fn play_scaled(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Col
     );
 }
 
+/// 暂停播放。
+pub fn pause(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::Pause, center, 13.0, RING_STROKE, color, clip);
+}
+
 /// 停止（方形），10×10。
 pub fn stop(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(frame, Icon::Stop, center, 13.0, RING_STROKE, color, clip);
+}
+
+/// 绘制插件页的包图标。
+pub fn package(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::Cube, center, 13.0, RING_STROKE, color, clip);
 }

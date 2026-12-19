@@ -18,7 +18,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui_render::Rect;
 use winc_core::Lines;
-use winc_editor::diff_view::{BlameSource, DiffSide, DiffView};
+use winc_editor::diff_view::{BlameSource, BlameVersion, DiffSide, DiffView};
 use winc_editor::git::Change;
 use winc_editor::git::merge::{self, Conflict, Pick, SideAlign};
 use winc_editor::{Document, DocumentId};
@@ -88,17 +88,6 @@ pub(crate) struct MergeReview {
     pub texts: [String; 2],
 }
 
-/// 审阅时结果一栏逐行追溯的来源。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReviewSource {
-    /// 所在仓库的根目录。
-    pub root: PathBuf,
-    /// 合并结果中的文件路径。
-    pub path: PathBuf,
-    /// 合并提交的提交号。
-    pub rev: String,
-}
-
 /// 三栏合并两侧的内容。
 pub(crate) struct MergePanes {
     /// 对应的文档。
@@ -110,7 +99,7 @@ pub(crate) struct MergePanes {
     /// 三栏（左、结果、右）是否显示逐行追溯；审阅时才有意义，默认全关。
     pub blamed: [bool; 3],
     /// 审阅时结果一栏逐行追溯的来源；冲突的三栏为 `None`。
-    pub review: Option<ReviewSource>,
+    pub review: Option<BlameSource>,
     /// 审阅时从标签上取下的两栏差异，三栏放不下时交还（见 [`App::fit_merge_review`]）。
     fallback: Option<Box<DiffView>>,
     /// 两侧与文档的行对应关系，以及计算时的文档版本号。
@@ -144,6 +133,8 @@ struct SidesAligned {
     doc: DocumentId,
     /// 计算时的文档版本号。
     revision: u64,
+    /// 计算时使用的缩进启发式开关。
+    indent_heuristic: bool,
     /// 当前与对方的对齐。
     aligned: [SideAlign; 2],
 }
@@ -300,6 +291,9 @@ impl App {
             .map(|(_, results)| results.try_iter().collect())
             .unwrap_or_default();
         for result in finished {
+            if result.indent_heuristic != self.editor.diff_indent_heuristic {
+                continue;
+            }
             if let Some(panes) = self
                 .git
                 .merge
@@ -370,11 +364,8 @@ impl App {
             self.unfold_merge_conflicts();
         }
         let name = winc_editor::display_name(&review.path).into_owned();
-        let language = winc_syntax::detect(&name);
         // 差异标签的文字不着色（两栏各自着色）；三栏中间按文件的语言着色。
-        if let Some(doc) = self.editor.documents.iter_mut().find(|d| d.id == id) {
-            doc.set_language(&name);
-        }
+        let language = self.editor.redetect_document_language(id, &name);
         // 换了文件：上一份的逐行追溯不再适用。
         for part in 0..3 {
             self.git.blame.drop_key(Self::merge_blame_key(id, part));
@@ -382,12 +373,10 @@ impl App {
         // 两侧的逐行追溯按各自父提交中的版本查，路径取父提交中的写法（改名前后可能不同）。
         let side = |rev: &str, text: &str| {
             let title = t!("git-merge-review-parent", commit = super::log::short(rev));
-            let blame = BlameSource {
-                root: review.root.clone(),
-                path: review.from.clone(),
-                rev: Some(rev.to_owned()),
-            };
-            DiffSide::new(title, text, None, language).with_blame(blame)
+            let blame = BlameSource::commit(&review.root, &review.from, rev);
+            let mut side = DiffSide::new(title, text, None, language).with_blame(blame);
+            side.highlighter = self.editor.highlighter(language);
+            side
         };
         let [first, second] = &review.texts;
         let sides = [
@@ -399,10 +388,10 @@ impl App {
             kind: PanesKind::Review,
             sides,
             blamed: [false; 3],
-            review: Some(ReviewSource {
+            review: Some(BlameSource {
                 root: review.root,
                 path: review.path,
-                rev: review.oid,
+                version: BlameVersion::Commit(review.oid),
             }),
             fallback: None,
             aligned: None,
@@ -414,6 +403,9 @@ impl App {
     /// 按编辑区的宽度在三栏审阅与两栏差异之间切换：放得下三栏时从标签上取下两栏差异，放不下
     /// 时交还，不会只剩下合并结果。
     pub(in crate::app) fn fit_merge_review(&mut self) {
+        if self.editor_covered() {
+            return;
+        }
         let fits = self.layout.editor.w >= PANES_WIDTH;
         let active = self.editor.active().map(|d| d.id);
         let Some(panes) = (self.git.merge.panes.as_mut())
@@ -534,6 +526,10 @@ impl App {
     /// 修改不可见的冲突标记，因此光标进入时立即展开。不再显示两侧时展开已折叠的冲突。
     pub(crate) fn sync_merge_panes(&mut self) {
         self.drop_finished_merge_panes();
+        // 被遮住时放不下三栏是暂时的，不因此展开折叠的冲突。
+        if self.editor_covered() {
+            return;
+        }
         if !self.merge_panes_placed() {
             self.unfold_merge_conflicts();
             return;
@@ -643,25 +639,39 @@ impl App {
         panes.aligning = Some(revision);
         let sides = [panes.sides[0].text.clone(), panes.sides[1].text.clone()];
         let sender = self.git.merge.aligned.get_or_insert_with(channel).0.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::GitMergeSides, move || {
             let [ours, theirs] = sides;
             let aligned = if review {
                 // 没有冲突标记可依据：两侧各按与结果的逐行差异对齐，再把落在同一处的改动标成
                 // 手工解决的冲突。
-                let mut first = SideAlign::between(&rope, &ours.to_string());
-                let mut second = SideAlign::between(&rope, &theirs.to_string());
+                let mut first = SideAlign::between(&rope, &ours.to_string(), indent_heuristic);
+                let mut second = SideAlign::between(&rope, &theirs.to_string(), indent_heuristic);
                 first.mark_resolved(&second);
                 second.mark_resolved(&first);
                 [first, second]
             } else {
                 [
-                    SideAlign::new(&rope, &conflicts, &ours.to_string(), Pick::Ours),
-                    SideAlign::new(&rope, &conflicts, &theirs.to_string(), Pick::Theirs),
+                    SideAlign::new(
+                        &rope,
+                        &conflicts,
+                        &ours.to_string(),
+                        Pick::Ours,
+                        indent_heuristic,
+                    ),
+                    SideAlign::new(
+                        &rope,
+                        &conflicts,
+                        &theirs.to_string(),
+                        Pick::Theirs,
+                        indent_heuristic,
+                    ),
                 ]
             };
             let _ = sender.send(SidesAligned {
                 doc: id,
                 revision,
+                indent_heuristic,
                 aligned,
             });
         });
@@ -698,7 +708,7 @@ impl App {
         doc.unfold_at(conflict.start);
         let pos = doc.text().line_start(conflict.start + 1);
         self.select(pos, pos);
-        self.focus = crate::app::Focus::Editor;
+        self.set_focus(crate::app::Focus::Editor);
     }
 
     /// 审阅三栏中 (`x`, `y`) 落在哪一栏：左 0、结果 1、右 2。
@@ -824,7 +834,7 @@ impl App {
                 format!("{who} · {label}")
             }
         };
-        let view = DiffView::new(
+        let view = DiffView::new_with(
             DiffSide::new(
                 side(&conflict.ours_label, t!("git-merge-side-current")),
                 &lines(conflict.ours()),
@@ -837,6 +847,7 @@ impl App {
                 None,
                 language,
             ),
+            self.editor.diff_indent_heuristic,
         );
         let title = t!("git-merge-compare-title", name = name, index = i + 1);
         self.editor.show_diff(&title, view);

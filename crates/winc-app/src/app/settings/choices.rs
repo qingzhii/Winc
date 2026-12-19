@@ -87,11 +87,18 @@ impl App {
 
     /// 切换界面语言并记住选择。
     ///
-    /// 界面语言对整个进程生效，各窗口在下一帧使用新语言的文案；菜单栏在下次启动时更新。
+    /// 界面语言对整个进程生效，各窗口和菜单栏在下一帧使用新语言的文案；系统原生面板在下次启动时生效。
     pub(in crate::app) fn set_locale_choice(&mut self, choice: winc_i18n::LocaleChoice) {
-        let changed = self.config.language != Some(choice);
+        // 先同步 AppleLanguages，跟随系统时系统语言不再含上次写入的值。
+        #[cfg(target_os = "macos")]
+        if self.window.handle.is_some() {
+            crate::macos::sync_apple_languages(choice);
+        }
+        let old_locale = crate::current_locale();
+        let next_locale = choice.resolve();
+        let changed = self.config.language != Some(choice) || old_locale != next_locale;
         self.config.language = Some(choice);
-        if crate::set_locale(choice.resolve()) {
+        if crate::set_locale(next_locale) {
             // 汉字改按新的语言选字形，字体要重新加载；新字体总能加载，失败时留着原来的字体。
             let _ = self.apply_fonts();
         }
@@ -137,6 +144,13 @@ impl App {
         self.config.git_log_placement = Some(choice);
         self.save_config();
         self.apply_log_placement(true);
+        self.request_redraw();
+    }
+
+    /// 设置启动且无可恢复的内容时打开的页面。
+    pub(in crate::app) fn set_startup_view(&mut self, choice: winc_config::StartupView) {
+        self.config.startup_view = Some(choice);
+        self.save_config();
         self.request_redraw();
     }
 

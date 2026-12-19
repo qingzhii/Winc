@@ -9,6 +9,7 @@ pub(super) const AI: &[Field] = &[
     bool_field!("verifyCertificate", ai_verify_certificate),
     Field {
         key: "protocol",
+        hint: Hint::String,
         read: |config, value, name, problems| {
             config.ai_protocol = (value.as_str())
                 .and_then(|key| AiProtocol::ALL.into_iter().find(|p| p.key() == key));
@@ -19,32 +20,26 @@ pub(super) const AI: &[Field] = &[
         write: |config| Some(Json::String(config.ai_protocol?.key().into())),
     },
     string_field!("model", ai_model),
+    string_field!("reasoningEffort", ai_reasoning_effort),
     Field {
         key: "timeout",
+        hint: Hint::Number,
         read: |config, value, name, problems| {
             let label = t!("config-label-ai-timeout");
-            let range = Config::AI_TIMEOUT_RANGE;
-            config.ai_timeout = read_number(value, name, range, label, problems)
-                .filter(|v| {
-                    let whole = v.fract() == 0.0;
-                    if !whole {
-                        let value = v.to_string();
-                        problems.push(t!("config-not-integer", name = name, value = value));
-                    }
-                    whole
-                })
-                .map(|v| v as u64)
+            config.ai_timeout = read_u64(value, name, Config::AI_TIMEOUT_RANGE, label, problems);
         },
         write: |config| config.ai_timeout.map(|secs| Json::Number(secs as f64)),
     },
     Field {
         key: "headers",
+        hint: Hint::Object,
         read: |config, value, name, problems| {
             let Some(headers) = value.as_object() else {
                 problems.push(t!("config-not-object", name = name));
                 return;
             };
             for (header, value) in headers {
+                let problems = &mut problems.key(header);
                 match value.as_str().map(str::trim) {
                     Some(value) if Config::ai_header_valid(header, value) => {
                         config.ai_headers.insert(header.clone(), value.to_owned());

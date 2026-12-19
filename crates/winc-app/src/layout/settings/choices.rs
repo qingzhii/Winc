@@ -34,6 +34,24 @@ pub fn split_preview_position_label(position: winc_config::SplitPosition) -> &'s
     }
 }
 
+/// 返回「应用图标」设置中款式 `icon` 的名字。
+pub fn app_icon_label(icon: winc_config::AppIcon) -> &'static str {
+    use winc_config::AppIcon::{
+        Blue, BlueTeal, GraphiteBlue, GraphiteOrange, WhiteBlue, WhiteBlueDot, WhiteOrange,
+        WhiteTeal,
+    };
+    match icon {
+        Blue => t!("settings-app-icon-blue"),
+        GraphiteOrange => t!("settings-app-icon-graphite-orange"),
+        WhiteOrange => t!("settings-app-icon-white-orange"),
+        WhiteBlueDot => t!("settings-app-icon-white-blue-dot"),
+        BlueTeal => t!("settings-app-icon-blue-teal"),
+        GraphiteBlue => t!("settings-app-icon-graphite-blue"),
+        WhiteBlue => t!("settings-app-icon-white-blue"),
+        WhiteTeal => t!("settings-app-icon-white-teal"),
+    }
+}
+
 /// 返回「大纲位置」设置中选项 `position` 的名字。
 pub fn outline_position_label(position: winc_config::OutlinePosition) -> &'static str {
     use winc_config::OutlinePosition::{Bottom, Right, Sidebar};
@@ -70,6 +88,15 @@ pub fn right_click_label(choice: winc_config::TerminalRightClick) -> &'static st
     match choice {
         Menu => t!("settings-terminal-right-click-menu"),
         CopyOrPaste => t!("settings-terminal-right-click-copy-or-paste"),
+    }
+}
+
+/// 返回终端「终端外观」设置中选项 `choice` 的名字（跟随主题 / 浅色 / 深色）。
+pub fn terminal_theme_label(choice: winc_config::ThemeChoice) -> &'static str {
+    match choice {
+        winc_config::ThemeChoice::Auto => t!("settings-terminal-theme-follow"),
+        winc_config::ThemeChoice::Light => t!("settings-theme-light"),
+        winc_config::ThemeChoice::Dark => t!("settings-theme-dark"),
     }
 }
 
@@ -141,6 +168,26 @@ pub fn log_placement_label(choice: winc_config::LogPlacement) -> &'static str {
     }
 }
 
+/// 返回启动页面 `choice` 在设置中显示的名称。
+pub fn startup_view_label(choice: winc_config::StartupView) -> &'static str {
+    use winc_config::StartupView::{NewFile, StartPage, Terminal};
+    match choice {
+        StartPage => t!("settings-startup-view-start-page"),
+        NewFile => t!("settings-startup-view-new-file"),
+        Terminal => t!("settings-startup-view-terminal"),
+    }
+}
+
+/// 返回复制路径的分隔符 `choice` 在设置中显示的名称。
+pub fn path_separator_label(choice: winc_config::PathSeparator) -> &'static str {
+    use winc_config::PathSeparator::{Auto, Backslash, Slash};
+    match choice {
+        Auto => t!("settings-path-separator-auto"),
+        Slash => t!("settings-path-separator-slash"),
+        Backslash => t!("settings-path-separator-backslash"),
+    }
+}
+
 /// 返回拉取方式 `choice` 在设置中显示的名称。
 pub fn pull_mode_label(choice: winc_config::PullMode) -> &'static str {
     use winc_config::PullMode::{Config, Merge, Rebase};
@@ -163,9 +210,10 @@ pub fn vim_clipboard_label(choice: winc_config::VimClipboard) -> &'static str {
 
 /// 返回「空白符」设置中选项 `choice` 的名字。
 pub fn whitespace_label(choice: winc_config::RenderWhitespace) -> &'static str {
-    use winc_config::RenderWhitespace::{All, Leading, None, Selection, Trailing};
+    use winc_config::RenderWhitespace::{All, Boundary, Leading, None, Selection, Trailing};
     match choice {
         None => t!("settings-render-whitespace-none"),
+        Boundary => t!("settings-render-whitespace-boundary"),
         Selection => t!("settings-render-whitespace-selection"),
         Leading => t!("settings-render-whitespace-leading"),
         Trailing => t!("settings-render-whitespace-trailing"),

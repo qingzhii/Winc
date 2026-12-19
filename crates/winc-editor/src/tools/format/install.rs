@@ -5,7 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
+mod lsp;
+pub use lsp::{LspInstall, LspInstallStatus};
+
 use winc_config::Json;
+use winc_config::plugin::Platform;
 use winc_i18n::t;
 
 /// 一种安装方式：系统中有程序（包管理器）`via` 时，运行 `command`。
@@ -83,6 +87,13 @@ const INSTALLS: &[Install] = &[
         note: None,
         url: "https://biomejs.dev/guides/manual-installation/",
         package: Some(Package::Node("@biomejs/biome")),
+    },
+    Install {
+        program: "oxfmt",
+        ways: &[way("npm", "npm install --global oxfmt")],
+        note: None,
+        url: "https://oxc.rs/docs/guide/usage/formatter.html",
+        package: Some(Package::Node("oxfmt")),
     },
     Install {
         program: "eslint",
@@ -174,6 +185,13 @@ const INSTALLS: &[Install] = &[
         package: None,
     },
     Install {
+        program: "fantomas",
+        ways: &[way("dotnet", "dotnet tool install -g fantomas")],
+        note: None,
+        url: "https://fsprojects.github.io/fantomas/docs/end-users/GettingStarted.html",
+        package: None,
+    },
+    Install {
         program: "jq",
         ways: &[
             way("brew", "brew install jq"),
@@ -200,14 +218,22 @@ const INSTALLS: &[Install] = &[
 /// 其他操作系统的安装方式。`in_distro` 为真时文件位于 WSL 发行版中，工具也要装在发行版里，按
 /// Linux 判断。
 pub(super) fn fits_this_system(via: &str, in_distro: bool) -> bool {
-    if in_distro {
-        return !matches!(via, "winget" | "scoop" | "xcode-select");
-    }
+    fits_platform(
+        via,
+        if in_distro {
+            Platform::Linux
+        } else {
+            Platform::LOCAL
+        },
+    )
+}
+
+fn fits_platform(via: &str, platform: Platform) -> bool {
     match via {
-        "apt" => cfg!(target_os = "linux"),
-        "winget" | "scoop" => cfg!(windows),
-        "brew" => cfg!(any(target_os = "macos", target_os = "linux")),
-        "xcode-select" => cfg!(target_os = "macos"),
+        "apt" => platform == Platform::Linux,
+        "winget" | "scoop" => platform == Platform::Windows,
+        "brew" => matches!(platform, Platform::Macos | Platform::Linux),
+        "xcode-select" => platform == Platform::Macos,
         _ => true,
     }
 }

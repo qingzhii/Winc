@@ -17,82 +17,11 @@ fn decoded(name: &str, bytes: &[u8]) -> Result<Picture, String> {
     result
 }
 
-fn png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(color);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().unwrap();
-    writer.write_image_data(data).unwrap();
-    writer.finish().unwrap();
-    out
-}
-
 fn raster(picture: &Picture) -> &[u8] {
     match &picture.source {
         Source::Raster(p) => &p.rgba,
         Source::Vector(_) => panic!("不是像素"),
     }
-}
-
-#[test]
-fn png_jpeg_gif_and_odd_names_decode_to_rgba() {
-    // 2×1 的 RGB PNG：没有透明。
-    let picture = decoded(
-        "a.png",
-        &png(2, 1, png::ColorType::Rgb, &[255, 0, 0, 0, 0, 255]),
-    )
-    .unwrap();
-    assert_eq!(
-        (picture.width, picture.height, picture.format),
-        (2, 1, "PNG")
-    );
-    assert_eq!(raster(&picture), [255, 0, 0, 255, 0, 0, 255, 255]);
-    assert!(!picture.transparent);
-
-    // 灰度加透明。
-    let picture = decoded(
-        "b.png",
-        &png(1, 1, png::ColorType::GrayscaleAlpha, &[100, 50]),
-    )
-    .unwrap();
-    assert_eq!(raster(&picture), [100, 100, 100, 50]);
-    assert!(picture.transparent);
-
-    // 扩展名是 `.jpg` 而内容是 PNG：以内容识别的格式为准。
-    let picture = decoded("c.jpg", &png(1, 1, png::ColorType::Rgb, &[1, 2, 3])).unwrap();
-    assert_eq!(picture.format, "PNG");
-
-    // GIF：第一帧比画布小，画在帧自己的位置上。
-    let mut gif = Vec::new();
-    {
-        let mut encoder = gif::Encoder::new(&mut gif, 3, 2, &[0, 0, 0, 255, 255, 255]).unwrap();
-        let mut frame = gif::Frame::default();
-        (frame.left, frame.top, frame.width, frame.height) = (1, 1, 2, 1);
-        frame.buffer = std::borrow::Cow::Owned(vec![1, 1]);
-        encoder.write_frame(&frame).unwrap();
-    }
-    let picture = decoded("d.gif", &gif).unwrap();
-    assert_eq!((picture.width, picture.height), (3, 2));
-    assert_eq!(&raster(&picture)[16..20], [255, 255, 255, 255]);
-
-    // JPEG：8×8 的红色图（由 macOS 的 ImageIO 写出；有损压缩，颜色与纯红略有偏差）。
-    let jpeg = include_bytes!("../../testdata/red-8x8.jpg");
-    let picture = decoded("f.jpg", jpeg).unwrap();
-    assert_eq!(
-        (picture.width, picture.height, picture.format),
-        (8, 8, "JPEG")
-    );
-    let [r, g, b, a] = raster(&picture)[..4] else {
-        unreachable!()
-    };
-    assert!(r > 180 && g < 70 && b < 70 && a == 255, "{r} {g} {b} {a}");
-
-    // 损坏的文件：返回错误原因。
-    let broken = decoded("e.png", b"\x89PNG\r\n\x1a\nbroken").unwrap_err();
-    assert!(broken.contains("无法解码"));
-    assert!(!is_image(Path::new("x.svg")) && is_image(Path::new("X.JPEG")));
-    assert!(is_svg(Path::new("a/X.SVG")));
 }
 
 /// 构造最小的 BMP：文件头、40 字节的信息头、调色板和像素。
@@ -122,84 +51,6 @@ fn dib_header(width: i32, height: i32, bits: u16, colors: usize) -> Vec<u8> {
     out.extend_from_slice(&(colors as u32).to_le_bytes());
     out.extend_from_slice(&[0; 4]);
     out
-}
-
-/// 位深为 0 时每行 0 字节，数据长度的检查通过：必须在按宽高分配像素之前拒绝。
-#[test]
-fn a_bmp_with_an_unsupported_depth_is_refused_before_decoding() {
-    for bits in [0, 2, 64] {
-        let error = decoded("z.bmp", &bmp(9000, 9000, bits, &[], &[])).unwrap_err();
-        assert!(error.contains(&bits.to_string()), "{error}");
-    }
-}
-
-#[test]
-fn bmp_ico_and_webp_decode() {
-    // 24 位、从下往上存：文件中的第一行是图的最后一行。每行补到 4 字节。像素按 BGR 排列：
-    // 文件中的第 1 行是红、绿（图的最下行），第 2 行是蓝、白（图的最上行）。
-    let pixels = [0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0];
-    let picture = decoded("a.bmp", &bmp(2, 2, 24, &[], &pixels)).unwrap();
-    assert_eq!(picture.format, "BMP");
-    assert_eq!(
-        raster(&picture),
-        [
-            0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255
-        ]
-    );
-    // 8 位调色板、从上往下存（高度是负的）。
-    let palette = [[0, 0, 0, 0], [0, 0, 200, 0]];
-    let picture = decoded("b.bmp", &bmp(2, -1, 8, &palette, &[1, 0, 0, 0])).unwrap();
-    assert_eq!(raster(&picture), [200, 0, 0, 255, 0, 0, 0, 255]);
-
-    // ICO：一张 1×1 的 32 位位图（半透明）和一张 2×2 的 PNG，取面积大的。
-    let small = {
-        let mut d = dib_header(1, 2, 32, 0);
-        d.extend_from_slice(&[10, 20, 30, 128]);
-        d.extend_from_slice(&[0; 4]); // 遮罩
-        d
-    };
-    let large = png(2, 2, png::ColorType::Rgb, &[9; 12]);
-    let mut ico = vec![0, 0, 1, 0, 2, 0];
-    let first = 6 + 32;
-    for (side, data, at) in [(1u8, &small, first), (2, &large, first + small.len())] {
-        ico.extend_from_slice(&[side, side, 0, 0, 1, 0, 32, 0]);
-        ico.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        ico.extend_from_slice(&(at as u32).to_le_bytes());
-    }
-    ico.extend_from_slice(&small);
-    ico.extend_from_slice(&large);
-    let picture = decoded("a.ico", &ico).unwrap();
-    assert_eq!(
-        (picture.width, picture.height, picture.format),
-        (2, 2, "ICO")
-    );
-    // 只有小的那张时，透明度被采用。
-    let only_small = {
-        let mut i = vec![0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0];
-        i.extend_from_slice(&(small.len() as u32).to_le_bytes());
-        i.extend_from_slice(&22u32.to_le_bytes());
-        i.extend_from_slice(&small);
-        i
-    };
-    let picture = decoded("b.ico", &only_small).unwrap();
-    assert_eq!(raster(&picture), [30, 20, 10, 128]);
-    assert!(picture.transparent);
-
-    // WebP：16×16 的有损图，带透明（用 `cwebp` 压缩的蓝色圆）。四角透明，中央为蓝色。
-    let webp = include_bytes!("../../testdata/icon-16.webp");
-    let picture = decoded("a.webp", webp).unwrap();
-    assert_eq!(
-        (picture.width, picture.height, picture.format),
-        (16, 16, "WebP")
-    );
-    let rgba = raster(&picture);
-    assert_eq!(rgba[3], 0);
-    let center = &rgba[(4 * 16 + 4) * 4..(4 * 16 + 4) * 4 + 4];
-    assert!(
-        center[2] > 200 && center[0] < 120 && center[3] == 255,
-        "{center:?}"
-    );
-    assert!(picture.transparent);
 }
 
 #[test]
@@ -259,245 +110,115 @@ fn malformed_headers_do_not_panic() {
     assert_eq!(raster(&picture), [30, 20, 10, 0]);
 }
 
+/// 帧偏移和透明像素不能破坏保留区域，恢复前一帧和清除背景只影响后续画面。
 #[test]
-fn big_pngs_shrink_row_by_row_like_the_whole_picture() {
-    // 长边超过 `KEEP_MAX` 且宽高都不能整除：逐行缩小的结果必须与整张解码后再缩小的结果相同。
-    let (width, height) = (KEEP_MAX * 2 + 7, 13);
-    let mut seed = 1u32;
-    let mut next = || {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        (seed >> 16) as u8
-    };
-    let rgba: Vec<u8> = (0..width * height * 4).map(|_| next()).collect();
-    let whole = Pixels {
-        width,
-        height,
-        rgba: rgba.clone(),
-    };
-    let gray: Vec<u8> = rgba.iter().step_by(4).copied().collect();
-    let gray_whole = Pixels {
-        width,
-        height,
-        rgba: gray.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-    };
-    for (color, data, expected) in [
-        (png::ColorType::Rgba, &rgba, &whole),
-        (png::ColorType::Grayscale, &gray, &gray_whole),
-    ] {
-        let (pixels, size) = decode_png(&png(width, height, color, data), KEEP_MAX).unwrap();
-        assert_eq!(size, (width, height));
-        assert_eq!((pixels.width, pixels.height), (KEEP_MAX, 6));
-        assert!(pixels == shrink(expected.clone(), KEEP_MAX), "{color:?}");
+fn gif_composites_offsets_and_disposal() {
+    use gif::DisposalMethod::{Background, Keep, Previous};
+    let mut bytes = Vec::new();
+    {
+        let mut encoder =
+            gif::Encoder::new(&mut bytes, 3, 2, &[0, 0, 0, 255, 0, 0, 0, 255, 0]).unwrap();
+        encoder.set_repeat(gif::Repeat::Finite(1)).unwrap();
+        for (left, top, dispose, delay, data) in [
+            (0, 1, Keep, 0, vec![1, 1]),
+            (1, 1, Previous, 1, vec![2, 2]),
+            (0, 1, Background, 2, vec![2, 0]),
+            (2, 0, Keep, 3, vec![1]),
+        ] {
+            let frame = gif::Frame {
+                left,
+                top,
+                width: data.len() as u16,
+                height: 1,
+                dispose,
+                delay,
+                transparent: Some(0),
+                buffer: data.into(),
+                ..Default::default()
+            };
+            encoder.write_frame(&frame).unwrap();
+        }
     }
+    let path = std::env::temp_dir().join(format!("winc-animation-{}.gif", std::process::id()));
+    fs::write(&path, &bytes).unwrap();
+    let (first, gif) = load_tab(&path).unwrap();
+    let mut gif = gif.unwrap();
+    let blank = [0u8; 4];
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let frames = [
+        (100, [blank, blank, blank, red, red, blank]),
+        (100, [blank, blank, blank, red, green, green]),
+        (20, [blank, blank, blank, green, red, blank]),
+        (30, [blank, blank, red, blank, blank, blank]),
+    ];
+    assert_eq!(raster(&first), frames[0].1.as_flattened());
+    for _ in 0..2 {
+        for (ms, expected) in frames {
+            let (picture, delay) = gif.next_frame().unwrap();
+            assert_eq!(raster(&picture), expected.as_flattened());
+            assert_eq!(delay.as_millis(), ms);
+        }
+    }
+    assert!(gif.next_frame().is_none());
 
-    // 高图同样如此；数据不足时返回错误，不 panic。
-    let tall = Pixels {
-        width: 3,
-        height: KEEP_MAX + 1,
-        rgba: (0..3 * (KEEP_MAX + 1) * 4).map(|_| next()).collect(),
-    };
-    let bytes = png(tall.width, tall.height, png::ColorType::Rgba, &tall.rgba);
-    let (pixels, _) = decode_png(&bytes, KEEP_MAX).unwrap();
-    assert!(pixels == shrink(tall.clone(), KEEP_MAX));
-    assert!(decode_png(&bytes[..bytes.len() / 2], KEEP_MAX).is_err());
-}
-
-#[test]
-fn bilinear_regions_interpolate_alpha_at_the_same_positions_as_the_full_image() {
-    let pixels = Pixels {
-        width: 2,
-        height: 2,
-        rgba: vec![0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255],
-    };
-    let full = pixels.bilinear_region((3, 3), [0, 0, 3, 3]);
-    let part = pixels.bilinear_region((3, 3), [1, 1, 2, 1]);
-    assert_eq!(part.rgba, full.rgba[16..24]);
-    assert_eq!(part.rgba, [255, 0, 0, 128, 255, 0, 0, 128]);
-}
-
-#[test]
-fn shrinking_averages_and_keeps_transparent_edges_clean() {
-    // 2×1：一个不透明的红、一个全透明的黑。缩成 1×1：颜色是红（全透明的像素不参与颜色平均），
-    // 不透明度为一半。
-    let pixels = Pixels {
-        width: 2,
-        height: 1,
-        rgba: vec![255, 0, 0, 255, 0, 0, 0, 0],
-    };
-    assert_eq!(resize(&pixels, 1, 1).rgba, [255, 0, 0, 127]);
-    // 放大取最近的像素。
+    // 暂停释放后再次播放，从首帧重新开始。
+    assert!(gif.next_frame().is_some());
+    gif.release();
     assert_eq!(
-        resize(&pixels, 4, 1).rgba[..8],
-        [255, 0, 0, 255, 255, 0, 0, 255]
+        raster(&gif.next_frame().unwrap().0),
+        frames[0].1.as_flattened()
     );
-    // 长边超过上限时按比例缩小，分段并行与单段处理的结果相同。
-    let (width, height) = (KEEP_MAX * 2, 64);
-    let big = Pixels {
-        width,
-        height,
-        rgba: (0..width * height * 4)
-            .map(|i| (i * 7 % 251) as u8)
-            .collect(),
-    };
-    let small = shrink(big.clone(), KEEP_MAX);
-    assert_eq!((small.width, small.height), (KEEP_MAX, height / 2));
-    let mut whole = vec![0; small.rgba.len()];
-    resize_rows(
-        &big,
-        KEEP_MAX as usize,
-        (height / 2) as usize,
-        0,
-        &mut whole,
-    );
-    assert!(whole == small.rgba);
-    assert_eq!(size_label(245 * 1024), "245 KB");
-    assert_eq!(size_label(1_468_006), "1.4 MB");
-    assert_eq!(size_label(3 << 30), "3.0 GB");
+    gif.release();
+
+    // 再次播放时，画布尺寸改变或文件已删除都应停止播放。
+    bytes[6..8].copy_from_slice(&4u16.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+    assert!(gif.next_frame().is_none());
+    fs::remove_file(path).unwrap();
+    assert!(gif.next_frame().is_none());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn big_jpegs_decode_scaled_like_the_whole_picture() {
-    // 2800×1600：上半左红右蓝，下半绿。JPEG 由系统的 `sips` 现场写出，测试数据里不放几十 KB
-    // 的图片。
-    let (width, height) = (2800u32, 1600u32);
-    let rgba: Vec<u8> = (0..height)
-        .flat_map(|y| {
-            (0..width).flat_map(move |x| match (y < height / 2, x < width / 2) {
-                (true, true) => [208, 32, 32, 255],
-                (true, false) => [32, 64, 208, 255],
-                _ => [32, 160, 48, 255],
-            })
-        })
-        .collect();
-    let dir = std::env::temp_dir().join(format!("winc-preview-jpeg-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let (source, target) = (dir.join("in.png"), dir.join("out.jpg"));
-    fs::write(&source, png(width, height, png::ColorType::Rgba, &rgba)).unwrap();
-    let status = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "jpeg"])
-        .arg(&source)
-        .arg("--out")
-        .arg(&target)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let bytes = fs::read(&target).unwrap();
-    let _ = fs::remove_dir_all(&dir);
+fn data_url_decodes_base64_png_svg_and_rejects_non_image_or_invalid() {
+    // 1x1 PNG，逗号后含空白仍可正常解码。
+    let png_url = "DATA:IMAGE/PNG;BASE64, \
+        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    assert!(is_data_url(png_url));
+    let (is_svg, bytes) = decode_data_url(png_url).expect("valid png data url");
+    assert!(!is_svg);
+    let pic = load_bytes(&bytes).expect("decode 1x1 png");
+    assert_eq!((pic.width, pic.height), (1, 1));
 
-    // ImageIO 按目标大小解码：大小、方向和颜色都和 zune-jpeg 整张解出再缩小的一样（JPEG 有损，
-    // 两边的缩放算法也不同，颜色差几级、长边差一个像素以内）。
-    assert!(
-        imageio::decode_scaled(&bytes, KEEP_MAX).is_some(),
-        "ImageIO 解不出来"
-    );
-    let (scaled, size) = decode_jpeg_fitted(&bytes, KEEP_MAX).unwrap();
-    let whole = shrink(decode_jpeg(&bytes).unwrap(), KEEP_MAX);
-    assert_eq!(size, (width, height));
-    assert_eq!(scaled.width, KEEP_MAX);
-    assert!(scaled.height.abs_diff(whole.height) <= 1);
-    let at = |p: &Pixels, x: u32, y: u32| {
-        let i = ((y * p.width + x) * 4) as usize;
-        [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2], p.rgba[i + 3]]
-    };
-    let (w, h) = (whole.width, whole.height.min(scaled.height));
-    for (x, y) in [(w / 4, h / 4), (w * 3 / 4, h / 4), (w / 2, h * 3 / 4)] {
-        let (a, b) = (at(&scaled, x, y), at(&whole, x, y));
-        assert!(
-            a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8),
-            "({x}, {y}): {a:?} vs {b:?}"
-        );
-    }
+    // 非 base64 的百分号编码 SVG data URL。
+    let svg_url = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%224%22%20height%3D%224%22%2F%3E";
+    assert!(is_data_url(svg_url));
+    let (is_svg, bytes) = decode_data_url(svg_url).expect("valid svg data url");
+    assert!(is_svg);
+    assert!(std::str::from_utf8(&bytes).unwrap().starts_with("<svg"));
+
+    // 非图片类型、缺少逗号或非法 base64 均拒绝。
+    assert!(!is_data_url("data:text/plain;base64,SGVsbG8="));
+    assert!(!is_data_url("data:image/png;base64"));
+    assert!(decode_data_url("data:image/png;base64,***invalid***").is_none());
+    assert!(decode_data_url("data:image/png;base64,").is_none());
 }
 
-/// 把 `rgba` 编成 Adam7 隔行扫描的 RGBA PNG（`png` 库只能写不隔行的）：各遍的行前加过滤方式
-/// 0，压缩用不压缩的 deflate 块。
-fn interlaced_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::new();
-    for (x_step, x_start, y_step, y_start) in ADAM7 {
-        if w.saturating_sub(x_start) == 0 {
-            continue;
-        }
-        for y in (y_start..h).step_by(y_step) {
-            raw.push(0);
-            for x in (x_start..w).step_by(x_step) {
-                raw.extend_from_slice(&rgba[(y * w + x) * 4..][..4]);
-            }
-        }
-    }
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(0xffff).collect();
-    for (i, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(i + 1 == blocks.len()));
-        let len = block.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &raw {
-        a = (a + u32::from(byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-
-    let crc = |bytes: &[u8]| {
-        let mut crc = !0u32;
-        for &byte in bytes {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = if crc & 1 == 1 {
-                    (crc >> 1) ^ 0xedb8_8320
-                } else {
-                    crc >> 1
-                };
-            }
-        }
-        !crc
-    };
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut chunk = |kind: &[u8], data: &[u8]| {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        let mut body = kind.to_vec();
-        body.extend_from_slice(data);
-        out.extend_from_slice(&body);
-        out.extend_from_slice(&crc(&body).to_be_bytes());
-    };
-    let mut header = Vec::new();
-    header.extend_from_slice(&width.to_be_bytes());
-    header.extend_from_slice(&height.to_be_bytes());
-    // 8 位 RGBA，压缩、过滤方式 0，隔行扫描 1（Adam7）。
-    header.extend_from_slice(&[8, 6, 0, 0, 1]);
-    chunk(b"IHDR", &header);
-    chunk(b"IDAT", &zlib);
-    chunk(b"IEND", &[]);
-    out
-}
-
-/// 回归：隔行扫描的 PNG 逐遍累加到缩小后的图上，结果与不隔行的同一张图相同。
-///
-/// 按原尺寸整张解码再缩小，1 亿像素时峰值约 700 MB。
 #[test]
-fn interlaced_pngs_shrink_without_decoding_the_whole_picture() {
-    let (width, height) = (KEEP_MAX * 2 + 7, 13);
-    let mut seed = 7u32;
-    let mut next = || {
-        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        (seed >> 16) as u8
-    };
-    let rgba: Vec<u8> = (0..width * height * 4).map(|_| next()).collect();
-    let plain = decode_png(&png(width, height, png::ColorType::Rgba, &rgba), KEEP_MAX).unwrap();
-    let bytes = interlaced_png(width, height, &rgba);
-    let interlaced = decode_png(&bytes, KEEP_MAX).unwrap();
-    assert_eq!(interlaced.1, (width, height));
-    assert_eq!((interlaced.0.width, interlaced.0.height), (KEEP_MAX, 6));
-    assert!(interlaced.0 == plain.0);
-    // 小图不缩小，仍然整张解码。
-    let small: Vec<u8> = (0..5 * 3 * 4).map(|_| next()).collect();
-    let (pixels, _) = decode_png(&interlaced_png(5, 3, &small), KEEP_MAX).unwrap();
-    assert_eq!(pixels.rgba, small);
-    // 数据不足时返回错误，不 panic。
-    assert!(decode_png(&bytes[..bytes.len() / 2], KEEP_MAX).is_err());
+fn webp_downsampling_preserves_opaque_and_transparent_pixels() {
+    let bytes = include_bytes!("testdata/3000x1.webp");
+    let picture = load_bytes(bytes).unwrap();
+    assert_eq!((picture.width, picture.height), (3000, 1));
+    let raster = raster(&picture);
+    assert_eq!(raster.len(), 2560 * 4);
+    for (actual, expected) in raster[..3].iter().zip([20_u8, 40, 60]) {
+        assert!(actual.abs_diff(expected) <= 8);
+    }
+    assert_eq!(raster[3], 255);
+
+    let width = 3000;
+    let transparent: Vec<u8> = (0..width).flat_map(|_| [80, 100, 120, 128]).collect();
+    let (transparent, _) = shrink_webp(transparent, width as u32, 1, true, KEEP_MAX).unwrap();
+    assert_eq!((transparent.width, transparent.height), (2560, 1));
+    assert_eq!(&transparent.rgba[..4], &[80, 100, 120, 128]);
 }

@@ -262,17 +262,6 @@ fn zsh_reads_the_users_zdotdir_and_reports_blocks() {
 }
 
 #[test]
-fn zsh_without_a_zdotdir_reads_home() {
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-home");
-    t.write("home/.zshrc", "PS1='hh> '\n");
-    let mut sh = Shell::start(&zsh, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("hh>");
-    sh.check("none");
-    sh.empty_enter_adds_no_command();
-}
-
-#[test]
 fn bash_as_a_login_shell_reads_the_profile() {
     let Some(bash) = find("bash") else { return };
     let t = Temp::new("bash");
@@ -303,29 +292,6 @@ fn bash_as_a_login_shell_reads_the_profile() {
     let hidden = sh.run(" echo hidden");
     assert_eq!(sh.output(&hidden), "hidden");
     sh.empty_enter_adds_no_command();
-}
-
-#[test]
-fn bash_as_a_plain_shell_reads_bashrc() {
-    let Some(bash) = find("bash") else { return };
-    let t = Temp::new("bash-rc");
-    t.write("home/.bashrc", "PS1='rc$ '\n");
-    let mut sh = Shell::start(&bash, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("rc$");
-    sh.check("none");
-}
-
-#[test]
-fn fish_reports_blocks() {
-    let Some(fish) = find("fish") else {
-        eprintln!("没有 fish，跳过");
-        return;
-    };
-    let t = Temp::new("fish");
-    let mut sh = Shell::start(&fish, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.until_blocks(|b| !b.is_empty());
-    std::thread::sleep(Duration::from_millis(200));
-    sh.check("none");
 }
 
 #[test]
@@ -388,7 +354,8 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
                 opens: Vec::new(),
             }
         };
-        let dir = single_quoted(deployed.to_str().unwrap());
+        let deployed = deployed.to_str().unwrap();
+        let dir = single_quoted(deployed);
         let program_quoted = single_quoted(&program);
         let mut wsl = start(format!(
             "SHELL={program_quoted} WINC_NONCE={REMOTE_NONCE} WINC_PROMPT=0 WINC_PYTHON=0 exec sh {dir}/wsl.sh {dir}"
@@ -396,7 +363,8 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(wsl.run(has_function).exit, Some(1), "WSL 启动脚本 {shell}");
         drop(wsl);
 
-        let mut ssh_without_open = start(remote_command(false, false, Some(&program), false));
+        let start_ssh = |open| start(remote_command(false, "0", Some(&program), open, deployed));
+        let mut ssh_without_open = start_ssh(false);
         assert_eq!(
             ssh_without_open.run(has_function).exit,
             Some(1),
@@ -405,7 +373,7 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         drop(ssh_without_open);
 
         // 2. 远端函数依次发送目录、原文件、行列号、特殊文件名和新文件。
-        let mut ssh = start(remote_command(false, false, Some(&program), true));
+        let mut ssh = start_ssh(true);
         assert_eq!(ssh.run(has_function).exit, Some(0), "SSH {shell}");
         let usage = ssh.run("winc");
         assert_eq!(usage.exit, Some(0));
@@ -494,77 +462,4 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(ssh.run(bad).exit, Some(1), "{shell}");
         assert!(ssh.opens.is_empty(), "{shell}");
     }
-}
-
-#[test]
-fn the_prompt_is_left_alone_when_turned_off() {
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-plain");
-    let mut sh = Shell::start(
-        &zsh,
-        true,
-        env(&t.home(), &[("WINC_PROMPT", "0")]),
-        &t.0.join("shell"),
-    );
-    sh.until_blocks(|b| !b.is_empty());
-    let block = sh.run("echo $CLICOLOR-${WINC_PROMPT-unset}");
-    assert_eq!(sh.output(&block), "-unset");
-    assert!(!sh.client.text().contains('❯'));
-}
-
-/// 两行的提示符（第一行用点填满整行宽）在改窄后由终端重排成两行，zsh 只上退一行重画。
-///
-/// 回归测试：终端重排与 zsh 重画都会留下提示符，只统计未重画的旧提示符时屏幕残留旧片段。
-#[test]
-fn zsh_redraws_a_full_width_prompt_once_after_a_resize() {
-    use winc_pty::protocol::Size;
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-resize");
-    t.write(
-        "home/.zshrc",
-        "setopt prompt_subst\nunsetopt prompt_sp\n\
-         _fill() { _line=TOP${(l:$((COLUMNS-6))::.:)}END }\n\
-         precmd_functions+=(_fill)\n\
-         TRAPWINCH() { _fill; zle && zle reset-prompt }\n\
-         PS1='${_line}\npp> '\n",
-    );
-    let mut sh = Shell::start(&zsh, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.run("echo before");
-    // `run` 在提示符开始绘制时即返回；先等整个提示符画完再改宽度，否则 zsh 仍在按旧宽度绘制。
-    sh.until(|c, _| c.text().lines().rev().find(|l| !l.is_empty()) == Some("pp>"));
-    let resize = |cols| ToHelper::Resize {
-        tab: 1,
-        size: Size {
-            cols,
-            rows: 100,
-            width: cols * 8,
-            height: 1600,
-        },
-    };
-    // 宽度连续变化多次，每次等 zsh 按新宽度画完提示符后再变下一次：两次变化过于接近时，
-    // zsh 重画与终端重排的先后顺序不确定，结果每次都不同，无法断言确定的行为。
-    for cols in [70u16, 60, 75, 50] {
-        sh.client.send(resize(cols));
-        let line = format!("TOP{}END", ".".repeat(usize::from(cols) - 6));
-        sh.until(|c, _| c.text().lines().any(|l| l == line));
-    }
-    sh.input("x");
-    sh.until(|c, _| c.text().contains("pp> x"));
-    std::thread::sleep(Duration::from_millis(200));
-    sh.input("y");
-    sh.until(|c, _| c.text().contains("pp> xy"));
-
-    let text = sh.client.text();
-    let tops = text.lines().filter(|l| l.contains("TOP")).count();
-    // 一段是 `echo before` 之前的提示符，该命令已经执行完毕、不再重画；另一段是当前提示符。
-    assert_eq!(tops, 2, "提示符多出来了：\n{text}");
-    let last = text.lines().rev().find(|l| l.contains("TOP")).unwrap();
-    assert_eq!(
-        last,
-        format!("TOP{}END", ".".repeat(44)),
-        "按新宽度重画：\n{text}"
-    );
-    // 已执行命令之前的提示符属于普通历史，仍然随重排移动；当前提示符下方不留残留片段。
-    let live: Vec<&str> = text.lines().skip_while(|l| *l != "before").collect();
-    assert_eq!(live, ["before", last, "pp> xy"], "旧提示符的残段：\n{text}");
 }

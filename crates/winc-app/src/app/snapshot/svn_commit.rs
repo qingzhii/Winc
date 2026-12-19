@@ -480,6 +480,8 @@ fn the_last_commit_row_offers_undo_and_view() {
     let rect = app.overlays.alert.as_ref().unwrap().parts.buttons[0];
     app.on_mouse_move(rect.x + 4.0, rect.y + 4.0);
     app.alert_mouse_down();
+    // 上游把按钮改成「松开时仍在按钮上才选中」：按下后还要抬起才触发。
+    app.alert_mouse_up();
     assert!(app.overlays.alert.is_none(), "确认后确认框应关上");
     assert!(app.svn.commit.last.is_some(), "撤销失败时这一行不应消失");
 

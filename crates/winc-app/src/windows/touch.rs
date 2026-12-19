@@ -6,6 +6,7 @@
 // 窗口子类回调与 Win32 调用；回调只在窗口线程执行，共享数据由 `Arc<Mutex<_>>` 持有。
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpui_render::Rect;
@@ -19,13 +20,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MF_BYCOMMAND,
     MF_ENABLED, MF_GRAYED, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
     SM_MENUDROPALIGNMENT, SetClassLongW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDBLCLK,
-    WM_MBUTTONDOWN, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCRBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SYSCOMMAND, WM_XBUTTONDBLCLK,
-    WM_XBUTTONDOWN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::Window;
+use winit::window::{Theme, Window};
 
 #[cfg(test)]
 mod native_tests;
@@ -52,29 +54,27 @@ impl WindowHitTest {
     /// 坐标与窗口尺寸 `width`、`height` 均为系统逻辑像素；点位于窗口外时返回 `HTCLIENT`，
     /// 即保留系统的默认结果。
     pub fn hit(&self, x: f32, y: f32, width: f32, height: f32, maximized: bool) -> u32 {
-        if !Rect::new(0.0, 0.0, width, height).contains(x, y) {
-            return HTCLIENT;
-        }
-        let edge = self.resize_border;
-        if edge > 0.0 && !maximized {
-            let (left, right) = (x < edge, x >= width - edge);
-            let (top, bottom) = (y < edge, y >= height - edge);
-            let hit = match (top, bottom, left, right) {
-                (true, _, true, _) => HTTOPLEFT,
-                (true, _, _, true) => HTTOPRIGHT,
-                (_, true, true, _) => HTBOTTOMLEFT,
-                (_, true, _, true) => HTBOTTOMRIGHT,
-                (true, ..) => HTTOP,
-                (_, true, ..) => HTBOTTOM,
-                (_, _, true, _) => HTLEFT,
-                (_, _, _, true) => HTRIGHT,
-                _ => HTCLIENT,
+        use winit::window::ResizeDirection::*;
+        let window = Rect::new(0.0, 0.0, width, height);
+        if !maximized
+            && let Some(direction) =
+                crate::layout::resize_direction(window, self.resize_border, x, y)
+        {
+            return match direction {
+                NorthWest => HTTOPLEFT,
+                NorthEast => HTTOPRIGHT,
+                SouthWest => HTBOTTOMLEFT,
+                SouthEast => HTBOTTOMRIGHT,
+                North => HTTOP,
+                South => HTBOTTOM,
+                West => HTLEFT,
+                East => HTRIGHT,
             };
-            if hit != HTCLIENT {
-                return hit;
-            }
         }
-        if y < self.caption_height && !self.client.iter().any(|r| r.contains(x, y)) {
+        if y < self.caption_height
+            && window.contains(x, y)
+            && !self.client.iter().any(|r| r.contains(x, y))
+        {
             HTCAPTION
         } else {
             HTCLIENT
@@ -153,21 +153,40 @@ fn show_window_menu(hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+/// 子类回调共享的窗口状态：命中测试区域、是否使用应用自绘标题栏，以及系统外观变化时的回调。
+struct WindowState {
+    hit: Mutex<WindowHitTest>,
+    custom_chrome: AtomicBool,
+    theme_changed: Box<dyn Fn(Theme) + Send + Sync>,
+}
+
 /// 窗口命中测试的更新句柄。
 ///
 /// 窗口子类回调持有同一份数据的独立 `Arc` 引用，并在 `WM_NCDESTROY` 中释放，
 /// 因此回调不借用应用状态，窗口与句柄的销毁顺序不受限制。
-pub struct WindowInput(Arc<Mutex<WindowHitTest>>);
+pub struct WindowInput(Arc<WindowState>);
 
 impl WindowInput {
-    /// 为 `window` 安装命中测试回调；无法取得 Win32 句柄或安装失败时返回 `None`。
+    /// 为 `window` 安装命中测试与最大化自动隐藏任务栏避让回调；无法取得 Win32 句柄或安装失败时
+    /// 返回 `None`。
+    ///
+    /// 系统设置变化后读到系统的深浅色外观时调用 `theme_changed`，参数为当前外观。回调在窗口线程上
+    /// 执行，不能阻塞。
     ///
     /// 必须在创建该窗口的事件循环线程上、窗口首次显示前调用。
-    pub fn new(window: &Window) -> Option<Self> {
+    pub fn new(
+        window: &Window,
+        custom_chrome: bool,
+        theme_changed: Box<dyn Fn(Theme) + Send + Sync>,
+    ) -> Option<Self> {
         let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
             return None;
         };
-        let state = Arc::new(Mutex::new(WindowHitTest::default()));
+        let state = Arc::new(WindowState {
+            hit: Mutex::new(WindowHitTest::default()),
+            custom_chrome: AtomicBool::new(custom_chrome),
+            theme_changed,
+        });
         let data = Arc::into_raw(state.clone());
         // SAFETY: 句柄属于当前线程创建且仍存活的 `window`；`data` 是转交给回调的一个 `Arc`
         // 引用，在 `WM_NCDESTROY` 释放之前始终有效。
@@ -194,9 +213,14 @@ impl WindowInput {
 
     /// 替换命中区域；锁已中毒时忽略本次更新。
     pub fn update(&self, hit: WindowHitTest) {
-        if let Ok(mut state) = self.0.lock() {
+        if let Ok(mut state) = self.0.hit.lock() {
             *state = hit;
         }
+    }
+
+    /// 更新窗口是否使用应用自绘标题栏（切换系统标题栏前调用，供下一次 `WM_NCCALCSIZE` 读取）。
+    pub fn set_custom_chrome(&self, custom_chrome: bool) {
+        self.0.custom_chrome.store(custom_chrome, Ordering::Relaxed);
     }
 }
 
@@ -211,7 +235,8 @@ fn promoted_from_touch() -> bool {
     info & SIGNATURE_MASK == PROMOTED
 }
 
-/// 窗口子类回调：为客户区补充顶栏命中测试，并把客户区双击还原为按下。
+/// 窗口子类回调：为客户区补充顶栏命中测试，把客户区双击还原为按下，并让拖动跨过缩放比例不同
+/// 的显示器的窗口停在系统建议的位置（见 [`super::dpi`]）。
 ///
 /// `data` 是 [`WindowInput::new`] 转出的 `Arc<Mutex<WindowHitTest>>` 引用。
 unsafe extern "system" fn window_proc(
@@ -224,10 +249,15 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let caption = wparam == HTCAPTION as usize;
     // SAFETY: `WM_NCDESTROY` 之前窗口始终持有该 `Arc` 引用，指针有效。
-    let state = unsafe { &*(data as *const Mutex<WindowHitTest>) };
+    let state = unsafe { &*(data as *const WindowState) };
     // 自绘顶栏空白处的双击位于控件所在的列时还原为按下：仍可拖动窗口，不切换最大化。持锁期间不调用
     // 可能重入回调的 Win32 函数。
-    let zooms = |x: f32, y: f32| state.lock().is_ok_and(|hit| hit.double_click_zooms(x, y));
+    let zooms = |x: f32, y: f32| {
+        state
+            .hit
+            .lock()
+            .is_ok_and(|hit| hit.double_click_zooms(x, y))
+    };
     let beside_control = message == WM_NCLBUTTONDBLCLK
         && caption
         && client_point(hwnd, lparam).is_some_and(|[x, y, ..]| !zooms(x, y));
@@ -251,12 +281,40 @@ unsafe extern "system" fn window_proc(
         // SAFETY: 参数原样来自系统传给当前回调的消息，`hwnd` 是当前回调所属的有效窗口。
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
+    match message {
+        WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+            super::dpi::set_moving(hwnd, message == WM_ENTERSIZEMOVE);
+        }
+        WM_WINDOWPOSCHANGING => super::dpi::keep_suggested_position(hwnd, lparam),
+        WM_DPICHANGED => {
+            // SAFETY: 参数原样来自系统传给当前回调的消息，`hwnd` 是当前回调所属的有效窗口。
+            let next = || unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            return super::dpi::dpi_changed(hwnd, lparam, next);
+        }
+        _ => {}
+    }
+    if message == WM_NCCALCSIZE && wparam != 0 && state.custom_chrome.load(Ordering::Relaxed) {
+        // 先交给 winit 完成常规无边框客户区计算，再按需为自动隐藏任务栏留出边缘触发区。
+        // SAFETY: 参数原样来自系统传给当前回调的消息，`hwnd` 是当前回调所属的有效窗口。
+        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        super::taskbar::inset_maximized_for_autohide_taskbar(hwnd, lparam);
+        return result;
+    }
+    if message == WM_SETTINGCHANGE {
+        // 代理只投递事件。在可能重入并销毁窗口的 DefSubclassProc 之前使用 state。
+        if let Some(theme) = super::system_theme() {
+            (state.theme_changed)(theme);
+        }
+        // SAFETY: 参数原样来自系统传给当前回调的消息。
+        return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    }
     if message == WM_NCDESTROY {
+        super::dpi::set_moving(hwnd, false);
         // SAFETY: `data` 是安装时转交给该窗口的唯一 `Arc` 引用。先移除回调，此后不再访问
         // `data`；每个窗口只收到一次 `WM_NCDESTROY`，因此引用只释放一次。
         unsafe {
             RemoveWindowSubclass(hwnd, Some(window_proc), id);
-            drop(Arc::from_raw(data as *const Mutex<WindowHitTest>));
+            drop(Arc::from_raw(data as *const WindowState));
         }
     } else if message == WM_NCHITTEST {
         // 系统已判定为标题栏、边框等非客户区时保留原结果，只对客户区补充顶栏命中测试。
@@ -269,8 +327,9 @@ unsafe extern "system" fn window_proc(
             return original;
         };
         // 持锁期间不调用可能重入回调的 Win32 函数。
-        if let Ok(hit) = state.lock() {
-            return hit.hit(x, y, width, height, maximized()) as isize;
+        let maximized = maximized();
+        if let Ok(hit) = state.hit.lock() {
+            return hit.hit(x, y, width, height, maximized) as isize;
         }
         return original;
     }

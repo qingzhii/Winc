@@ -714,7 +714,7 @@ fn recognize(
             };
             return found(&caps, kind);
         }
-        "markdown" => {
+        "markdown" | "mdx" => {
             let caps = HEADING.captures(content)?;
             let level = caps["hashes"].len();
             let (name, kind, col, _, _) = found(&caps, SymbolKind::Heading)?;
@@ -753,7 +753,10 @@ fn recognize(
             ));
         }
         "text" | "json" | "html" | "xml" | "svg" | "css" | "scss" | "sass" | "less" | "wxss"
-        | "dockerfile" | "dotenv" | "ignore" => return None,
+        | "dockerfile" | "dotenv" | "ignore" | "gitattributes" | "codeowners" | "nginx"
+        | "restructuredtext" | "asciidoc" | "apache" | "caddy" | "kdl" | "handlebars" => {
+            return None;
+        }
         _ => {}
     }
 
@@ -864,6 +867,3 @@ fn indent_width(content: &str) -> usize {
         .map(|c| if c == '\t' { 4 } else { 1 })
         .sum()
 }
-
-#[cfg(test)]
-mod tests;

@@ -68,7 +68,7 @@ impl App {
             CommitTarget::OtherDir(row) => self.toggle_other_dir(row),
             CommitTarget::OtherFold(repo) => self.toggle_other_fold(Some(repo), None),
             CommitTarget::CurrentFold => self.toggle_other_fold(None, None),
-            CommitTarget::CurrentRepository => self.focus = Focus::CommitList,
+            CommitTarget::CurrentRepository => self.set_focus(Focus::CommitList),
             CommitTarget::QuietRepositories => self.toggle_quiet_repositories(),
             CommitTarget::CurrentCheck => {
                 let entries = self.git.status.iter().flat_map(|s| &s.entries);
@@ -89,8 +89,7 @@ impl App {
             | CommitTarget::OtherDirStage(..) => self.press_other_action(target),
             CommitTarget::OtherBranch(repo) => {
                 self.press_other(CommitTarget::OtherRepository(repo));
-                self.paint_now();
-                self.open_branch_picker(GitAnchor::Branch);
+                self.paint_then(|app| app.open_branch_picker(GitAnchor::Branch));
             }
             CommitTarget::OtherGroupCheck(_)
             | CommitTarget::OtherGroupFiles(..)
@@ -181,20 +180,23 @@ impl App {
                 let Some(status) = self.git.status.as_ref() else {
                     return;
                 };
-                let on = self.git.commit.group_state(status, group) != Some(true);
-                let staging = self.git.commit.staging();
-                let held = status.entries.iter().filter(|e| group.holds(e, staging));
+                let root = self.git.root.as_deref();
+                let on = self.git.commit.group_state_in(root, status, group) != Some(true);
+                let held = status
+                    .entries
+                    .iter()
+                    .filter(|e| self.git.commit.group_holds(root, group, e));
                 let paths: Vec<PathBuf> = held.map(|e| e.path.clone()).collect();
                 self.set_commit_checked(&paths, on);
             }
             CommitTarget::GroupRevert(group) => self.ask_rollback(group),
             // ⌘ 单击目录把它下面的文件加入或移出选区，⇧ 单击选到它：只改选区，不收起展开。
             CommitTarget::Dir(row) if self.command_held() => {
-                self.focus = Focus::CommitList;
+                self.set_focus(Focus::CommitList);
                 self.toggle_commit_dir_selected(row);
             }
             CommitTarget::Dir(row) if self.pointer.modifiers.shift_key() => {
-                self.focus = Focus::CommitList;
+                self.set_focus(Focus::CommitList);
                 self.select_commit_rows(row);
             }
             // `⌥` 单击目录：递归收起或展开。
@@ -222,7 +224,7 @@ impl App {
                     return;
                 };
                 let (path, conflicted) = (entry.path.clone(), entry.conflicted());
-                self.focus = Focus::CommitList;
+                self.set_focus(Focus::CommitList);
                 let (x, y) = self.pointer.mouse;
                 let row = self.commit_file_row_at(y, i);
                 // ⌘ 单击加选或取消，⇧ 单击选到这一行：只改选区，不换预览。
@@ -248,13 +250,18 @@ impl App {
                         self.cancel_conflict_preview(&path);
                     }
                     self.open_path(&path);
-                    self.focus = Focus::Editor;
+                    self.set_focus(Focus::Editor);
                 } else {
-                    self.set_commit_cursor(&path, row);
-                    if preview {
-                        self.remember_conflict_preview(path.clone());
+                    // 勾选式且存在自定义变更列表时，按住拖动可将文件移至其他列表；
+                    // 按在多选中的某一行上时暂缓缩窄选区，松开未拖动再按单击选中。
+                    let deferred = !conflicted && self.begin_commit_drag(i, row);
+                    if !deferred {
+                        self.set_commit_cursor(&path, row);
+                        if preview {
+                            self.remember_conflict_preview(path.clone());
+                        }
+                        self.select_commit_file(path);
                     }
-                    self.select_commit_file(path);
                 }
             }
             CommitTarget::Sticky(row, level) => {
@@ -274,7 +281,7 @@ impl App {
                 };
                 if self.may_be_file(&path) {
                     self.open_path(&path);
-                    self.focus = Focus::Editor;
+                    self.set_focus(Focus::Editor);
                 } else {
                     self.flash(t!("git-commit-open-deleted"));
                 }

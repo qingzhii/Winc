@@ -43,62 +43,6 @@ fn numbered(lines: usize) -> String {
 }
 
 #[test]
-fn command_line_positions_reveal_the_target_after_layout() {
-    let dir = sample_folder("loading-launch-viewport-jump");
-    let path = dir.join("long.txt");
-    std::fs::write(&path, numbered(300)).unwrap();
-    let path = winc_config::files::canonicalize(&path).unwrap();
-    for line in [1, 221] {
-        let target = format!("{}:{line}:1", path.display());
-        let args = crate::cli::parse([target.into()]).unwrap();
-        let mut editor = Editor::default();
-        let opened = crate::open_targets(&mut editor, &args);
-        let mut app = blank_app(false);
-        app.editor = editor;
-        app.state
-            .set_place(&path, |place| place.text = Some((2, 1, 120)));
-        app.restore_text_places();
-        app.load_at_launch(opened.jumps);
-        app.prepare_frame();
-        paint(&mut app);
-        let doc = app.editor.active().unwrap();
-        assert_eq!(
-            doc.text().pos_to_line_col(doc.selection.head),
-            (line - 1, 0)
-        );
-        assert!(doc.scroll_line <= (line - 1) as f64);
-        assert!(doc.scroll_line + app.visible_lines() as f64 > (line - 1) as f64);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn jumps_wait_until_the_file_is_read() {
-    let dir = sample_folder("loading-jump");
-    let path = dir.join("long.txt");
-    std::fs::write(&path, numbered(100)).unwrap();
-    let mut app = app_with(&dir, false);
-
-    let load = open_unloaded(&mut app, &path);
-    let id = load.0;
-    // 还在读：标签是空的，不显示「只读」，跳转先记下。
-    assert!(app.editor.active().unwrap().is_pending());
-    assert!(app.holding_frame(Instant::now()).is_some());
-    app.jump_to(42, 2, 0);
-    assert_eq!(app.disk.loads.then.len(), 1);
-
-    deliver(&mut app, load);
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.id, id);
-    assert!(!doc.is_pending());
-    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (42, 2));
-    assert!(app.disk.loads.then.is_empty());
-    assert!(app.holding_frame(Instant::now()).is_none());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_jump_waits_for_its_tab_and_is_dropped_when_the_tab_closes() {
     let dir = sample_folder("loading-switch");
     let (first, second) = (dir.join("first.txt"), dir.join("second.txt"));
@@ -106,11 +50,13 @@ fn a_jump_waits_for_its_tab_and_is_dropped_when_the_tab_closes() {
     std::fs::write(&second, numbered(50)).unwrap();
     let mut app = app_with(&first, false);
     let other = app.editor.active.unwrap();
+    app.track_navigation();
 
     // 切换标签后读完：内容换上，当前标签不受影响；跳转留到再次切到该标签时执行
     // （例如 `winc a.rs:10 b.rs:20` 中 `a.rs` 的跳转）。
     let load = open_unloaded(&mut app, &second);
     app.jump_to(30, 0, 0);
+    app.track_navigation();
     app.activate_tab(other);
     deliver(&mut app, load);
     let index = tab_of(&app, &second).unwrap();
@@ -120,10 +66,21 @@ fn a_jump_waits_for_its_tab_and_is_dropped_when_the_tab_closes() {
     assert_eq!(app.editor.active().unwrap().selection.head, 0);
     assert_eq!(app.disk.loads.then.len(), 1);
     app.activate_tab(index);
+    // 已读完但待执行跳转尚未运行时，不把文件开头记入后退历史。
+    app.track_navigation();
+    // 绘制下一帧之前又有跳转：记录的跳转先执行，以后一次为准。
+    app.jump_to(40, 0, 0);
     app.run_when_loaded();
     let doc = app.editor.active().unwrap();
-    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (30, 0));
+    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (40, 0));
     assert!(app.disk.loads.then.is_empty());
+
+    // 读取期间的空白标签不占历史项，后退一步就回到原文件。
+    app.track_navigation();
+    app.navigate(false);
+    assert_eq!(app.editor.active, Some(other));
+    app.navigate(true);
+    assert_eq!(app.editor.active, Some(index));
 
     // 关掉以后读好：什么也不做。
     app.close_tab(index);

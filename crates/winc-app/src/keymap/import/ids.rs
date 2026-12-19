@@ -16,7 +16,32 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
     (
         GoToDefinition,
         &["GotoDeclaration"],
-        &["editor.action.revealDefinition"],
+        &[
+            "editor.action.revealDefinition",
+            "editor.action.goToDeclaration",
+        ],
+    ),
+    (
+        GoToImplementation,
+        &["GotoImplementation"],
+        &["editor.action.goToImplementation"],
+    ),
+    (
+        GoToSupertypes,
+        &["GotoSuperMethod"],
+        &["editor.showSupertypes"],
+    ),
+    (GoToDeclaration, &[], &["editor.action.revealDeclaration"]),
+    (
+        SwitchHeaderSource,
+        &["CIDR.Lang.SwitchHeaderSource"],
+        &["C_Cpp.SwitchHeaderSource", "clangd.switchheadersource"],
+    ),
+    (GoToRelatedFile, &["GotoRelated"], &[]),
+    (
+        GoToTypeDefinition,
+        &["GotoTypeDeclaration"],
+        &["editor.action.goToTypeDefinition"],
     ),
     (
         FindReferences,
@@ -32,6 +57,7 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["Forward"],
         &["workbench.action.navigateForward"],
     ),
+    (JumpHistory, &["RecentLocations"], &[]),
     (
         ShowCommands,
         &["GotoAction"],
@@ -264,6 +290,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["editor.action.commentLine"],
     ),
     (
+        ToggleBlockComment,
+        &["CommentByBlockComment"],
+        &["editor.action.blockComment"],
+    ),
+    (
         MarkdownBold,
         &["org.intellij.plugins.markdown.ui.actions.styling.ToggleBoldAction"],
         &[],
@@ -303,6 +334,18 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &[],
         &["cursorLineEnd", "cursorLineEndSelect"],
     ),
+    (CursorParagraphUp, &["EditorBackwardParagraph"], &[]),
+    (CursorParagraphDown, &["EditorForwardParagraph"], &[]),
+    (
+        SelectParagraphUp,
+        &["EditorBackwardParagraphWithSelection"],
+        &[],
+    ),
+    (
+        SelectParagraphDown,
+        &["EditorForwardParagraphWithSelection"],
+        &[],
+    ),
     (
         DeleteAllRight,
         &["EditorDeleteToLineEnd"],
@@ -335,7 +378,7 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
     (CopyLinesUp, &[], &["editor.action.copyLinesUpAction"]),
     (
         CopyLinesDown,
-        &["EditorDuplicate"],
+        &["EditorDuplicate", "EditorDuplicateLines"],
         &["editor.action.copyLinesDownAction"],
     ),
     (
@@ -353,6 +396,7 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["EditorUnSelectWord"],
         &["editor.action.smartSelect.shrink"],
     ),
+    (SelectLine, &[], &["expandLineSelection"]),
     (
         AddCursorAbove,
         &["EditorCloneCaretAbove"],
@@ -407,7 +451,7 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["EditorMatchBrace"],
         &["editor.action.jumpToBracket"],
     ),
-    (TransformToUppercase, &["EditorToggleCase"], &[]),
+    (TransformToggleCase, &["EditorToggleCase"], &[]),
     (
         TrimTrailingWhitespace,
         &[],
@@ -524,19 +568,17 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
     (TogglePreview, &[], &["markdown.showPreview"]),
     (ToggleReadOnly, &["ToggleReadOnlyAttribute"], &[]),
     (ShowCommit, &["CheckinProject"], &["workbench.view.scm"]),
-    (
-        GitShowChanges,
-        &["ActivateCommitToolWindow"],
-        &["workbench.view.scm"],
-    ),
+    (GitFocusChanges, &["ActivateCommitToolWindow"], &[]),
     (ChangesShowDiff, &["Compare.SameVersion", "ShowDiff"], &[]),
     (ChangesOpenSource, &["EditSource"], &[]),
+    (DiffOpenSource, &["EditSource"], &["git.openFile"]),
     (ChangesRollback, &["ChangesView.Revert"], &[]),
     (GitShowLog, &["ActivateVersionControlToolWindow"], &[]),
     (GitGoToRevision, &["Vcs.Log.GoToRef"], &[]),
     (GitRewordCommit, &["Git.Reword.Commit"], &[]),
     (GitGoToChildCommit, &["Vcs.Log.GoToChild"], &[]),
     (GitGoToParentCommit, &["Vcs.Log.GoToParent"], &[]),
+    (GitRefreshLog, &["Vcs.Log.Refresh"], &["git.refresh"]),
     (GitSwitchBranch, &["Git.Branches"], &[]),
     (GitFetch, &["Git.Fetch"], &[]),
     (GitPull, &["Vcs.UpdateProject"], &[]),
@@ -561,6 +603,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         ToggleTerminalPanel,
         &["HideActiveWindow"],
         &["workbench.action.togglePanel"],
+    ),
+    (
+        ToggleOtherTerminalPanel,
+        &[],
+        &["workbench.action.toggleAuxiliaryBar"],
     ),
     (
         RunConfiguration,
@@ -728,18 +775,192 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
     (NextDiffFile, &["NextDiffFile", "Diff.NextChange"], &[]),
     (PreviousDiffFile, &["PreviousDiffFile"], &[]),
     (ToggleDiffLayout, &["Diff.ToggleDiffAligningMode"], &[]),
+    // LSP
+    (LspRename, &["RenameElement"], &["editor.action.rename"]),
+    (LspHover, &["QuickJavaDoc"], &["editor.action.showHover"]),
+    (
+        LspComplete,
+        &["CodeCompletion"],
+        &["editor.action.triggerSuggest"],
+    ),
+    (
+        LspCodeActions,
+        &["ShowIntentionActions"],
+        &["editor.action.codeAction", "editor.action.refactor"],
+    ),
+    (
+        LspNextProblem,
+        &["GotoNextError"],
+        &[
+            "editor.action.marker.next",
+            "editor.action.marker.nextInFiles",
+        ],
+    ),
+    (
+        LspPreviousProblem,
+        &["GotoPreviousError"],
+        &[
+            "editor.action.marker.prev",
+            "editor.action.marker.prevInFiles",
+        ],
+    ),
+    // 分屏与窗格
+    (
+        SplitRight,
+        &["SplitVertically"],
+        &[
+            "workbench.action.splitEditor",
+            "workbench.action.splitEditorRight",
+        ],
+    ),
+    (
+        SplitDown,
+        &["SplitHorizontally"],
+        &[
+            "workbench.action.splitEditorOrthogonal",
+            "workbench.action.splitEditorDown",
+        ],
+    ),
+    (
+        Unsplit,
+        &["Unsplit", "UnsplitAll"],
+        &[
+            "workbench.action.editorLayoutSingle",
+            "workbench.action.joinAllGroups",
+        ],
+    ),
+    (
+        NextPane,
+        &["NextSplitter"],
+        &["workbench.action.focusRightGroup"],
+    ),
+    (
+        PreviousPane,
+        &["PrevSplitter"],
+        &["workbench.action.focusLeftGroup"],
+    ),
+    (
+        MoveToSplitRight,
+        &["MoveTabRight"],
+        &["workbench.action.moveEditorToRightGroup"],
+    ),
+    (
+        MoveToSplitDown,
+        &["MoveTabDown"],
+        &["workbench.action.moveEditorToBelowGroup"],
+    ),
+    // 常用编辑与视图
+    (
+        InsertLineBelow,
+        &["EditorStartNewLine"],
+        &["editor.action.insertLineAfter"],
+    ),
+    (
+        InsertLineAbove,
+        &["EditorStartNewLineBefore"],
+        &["editor.action.insertLineBefore"],
+    ),
+    (
+        InsertSnippet,
+        &["InsertLiveTemplate"],
+        &["editor.action.insertSnippet"],
+    ),
+    (
+        TransformToUppercase,
+        &[],
+        &["editor.action.transformToUppercase"],
+    ),
+    (
+        TransformToLowercase,
+        &[],
+        &["editor.action.transformToLowercase"],
+    ),
+    (
+        TransformToTitlecase,
+        &[],
+        &["editor.action.transformToTitlecase"],
+    ),
+    (
+        SortLinesAscending,
+        &["EditorSortLines"],
+        &["editor.action.sortLinesAscending"],
+    ),
+    (
+        SortLinesDescending,
+        &[],
+        &["editor.action.sortLinesDescending"],
+    ),
+    (QuickOpen, &["SearchEverywhere"], &[]),
+    (ChangeEndOfLine, &[], &["workbench.action.editor.changeEOL"]),
+    (ToggleMinimap, &[], &["editor.action.toggleMinimap"]),
+    (
+        ToggleStatusBar,
+        &[],
+        &["workbench.action.toggleStatusbarVisibility"],
+    ),
+    (
+        ToggleStickyScroll,
+        &[],
+        &["editor.action.toggleStickyScroll"],
+    ),
+    (
+        ToggleWhitespace,
+        &[],
+        &["editor.action.toggleRenderWhitespace"],
+    ),
+    (ShowOutline, &[], &["outline.focus"]),
+    (ShowPreviewSplit, &[], &["markdown.showPreviewToSide"]),
+    // 终端与 Git
+    (TerminalPaste, &["Terminal.Paste"], &[]),
+    (SplitTerminal, &[], &["workbench.action.terminal.split"]),
+    (
+        NextTerminalPane,
+        &[],
+        &["workbench.action.terminal.focusNextPane"],
+    ),
+    (
+        PreviousTerminalPane,
+        &[],
+        &["workbench.action.terminal.focusPreviousPane"],
+    ),
+    (
+        NewEditorTerminal,
+        &[],
+        &["workbench.action.createTerminalEditor"],
+    ),
+    (RenameTerminal, &[], &["workbench.action.terminal.rename"]),
+    (GitStageAll, &[], &["git.stageAll"]),
+    (GitUnstageAll, &[], &["git.unstageAll"]),
+    (GitStageFile, &[], &["git.stage"]),
+    (GitClone, &[], &["git.clone"]),
+    (GitInit, &[], &["git.init"]),
+    (GitSync, &[], &["git.sync"]),
+    (GitNewBranch, &[], &["git.branch"]),
+    (GitSwitchBranch, &[], &["git.checkout"]),
+    (GitFetch, &[], &["git.fetch"]),
+    (GitPull, &[], &["git.pull"]),
+    (GitPush, &[], &["git.push"]),
+    (GitStash, &[], &["git.stash"]),
 ];
 
-/// 返回 IDEA 中 action id 为 `id` 的操作对应的命令；同一个 id 对应多个命令时取第一个。
-pub(super) fn from_idea(id: &str) -> Option<Action> {
-    IDS.iter()
-        .find(|(_, idea, _)| idea.contains(&id))
-        .map(|(a, ..)| *a)
+/// 返回 IDEA 中 action id 为 `id` 的操作对应的全部命令（同一个 id 对应多个命令时一并返回）。
+pub(super) fn from_idea(id: &str) -> Vec<Action> {
+    let mut out = Vec::new();
+    for &(action, idea, _) in IDS {
+        if idea.contains(&id) && !out.contains(&action) {
+            out.push(action);
+        }
+    }
+    out
 }
 
-/// 返回 VS Code 中命令 id 为 `id` 的操作对应的命令；同一个 id 对应多个命令时取第一个。
-pub(super) fn from_vscode(id: &str) -> Option<Action> {
-    IDS.iter()
-        .find(|(_, _, code)| code.contains(&id))
-        .map(|(a, ..)| *a)
+/// 返回 VS Code 中命令 id 为 `id` 的操作对应的全部命令（同一个 id 对应多个命令时一并返回）。
+pub(super) fn from_vscode(id: &str) -> Vec<Action> {
+    let mut out = Vec::new();
+    for &(action, _, code) in IDS {
+        if code.contains(&id) && !out.contains(&action) {
+            out.push(action);
+        }
+    }
+    out
 }

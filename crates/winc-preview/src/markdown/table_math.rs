@@ -63,7 +63,7 @@ pub(super) fn mask(text: &str) -> (Option<String>, Vec<Range<usize>>) {
     };
     let mut table = false;
     let mut confirmed = Vec::new();
-    for (event, range) in Parser::new_ext(&masked, options()).into_offset_iter() {
+    for (event, range) in super::syntax::parse(&masked) {
         match event {
             Event::Start(Tag::Table(_)) => table = true,
             Event::End(TagEnd::Table) => table = false,

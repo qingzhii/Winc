@@ -237,6 +237,25 @@ fn field(output: &str, key: &str) -> Option<f64> {
         .find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
 }
 
+/// 返回启动被测程序的命令：测量模式为 `mode`（即 `WINC_BENCH` 的值），配置和状态放在
+/// `target/samples/home` 里。
+///
+/// 程序读取用户目录中的配置（见 `winc_config::config_path`）。预算按默认配置标定，开发者自己的
+/// 设置（例如显示换行符、平滑滚动）会改变测得的耗时，因此各平台读取用户目录的位置都指向这个目录，
+/// 不同机器上的结果才可比较。
+fn app(exe: &Path, mode: &str) -> Command {
+    let home = samples_dir().join("home");
+    let mut command = Command::new(exe);
+    command
+        .env("WINC_BENCH", mode)
+        .env("HOME", &home)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"));
+    command
+}
+
 /// 从外部启动一次 `exe`，返回进程启动到首帧呈现的毫秒数。
 ///
 /// # Errors
@@ -244,9 +263,8 @@ fn field(output: &str, key: &str) -> Option<f64> {
 /// 进程启动失败，或输出里没有首帧时间戳 `first_present_epoch_ms` 时返回错误描述。
 fn startup_once(exe: &Path, file: &Path) -> Result<f64, String> {
     let started = epoch_ms();
-    let output = Command::new(exe)
+    let output = app(exe, "startup")
         .arg(file)
-        .env("WINC_BENCH", "startup")
         .stderr(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
@@ -263,9 +281,8 @@ fn startup_once(exe: &Path, file: &Path) -> Result<f64, String> {
 ///
 /// 进程启动失败，或输出里缺少滚动耗时与帧率时返回错误描述。
 fn scroll_once(exe: &Path, file: &Path, mode: &str) -> Result<(f64, f64), String> {
-    let output = Command::new(exe)
+    let output = app(exe, mode)
         .arg(file)
-        .env("WINC_BENCH", mode)
         .stderr(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
@@ -281,9 +298,8 @@ fn scroll_once(exe: &Path, file: &Path, mode: &str) -> Result<(f64, f64), String
 ///
 /// 进程启动失败，或输出里缺少滚轮测量的结果时返回错误描述。
 fn wheel_once(exe: &Path, file: &Path) -> Result<String, String> {
-    let output = Command::new(exe)
+    let output = app(exe, "wheel")
         .arg(file)
-        .env("WINC_BENCH", "wheel")
         .stderr(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
@@ -298,9 +314,8 @@ fn wheel_once(exe: &Path, file: &Path) -> Result<String, String> {
 ///
 /// 进程启动失败，或输出里缺少耗时或帧数时返回错误描述。
 fn progress_once(exe: &Path, file: &Path, mode: &str) -> Result<(f64, f64), String> {
-    let output = Command::new(exe)
+    let output = app(exe, mode)
         .arg(file)
-        .env("WINC_BENCH", mode)
         .stderr(Stdio::null())
         .output()
         .map_err(|e| e.to_string())?;
@@ -310,7 +325,7 @@ fn progress_once(exe: &Path, file: &Path, mode: &str) -> Result<(f64, f64), Stri
     Ok((ms, frames))
 }
 
-/// 以测量模式 `mode`（即传给 `WINC_BENCH` 的值）打开 `path`，等 2.5 秒后采样。
+/// 以测量模式 `mode` 打开 `path`，返回三次采样中物理内存居中的一组。
 ///
 /// 返回（物理内存 MB，RSS MB）；不在 macOS 上时返回 `None`。
 ///
@@ -322,50 +337,48 @@ fn memory_once(exe: &Path, path: &Path, mode: &str) -> Result<Option<(f64, f64)>
         return Ok(None);
     }
 
-    let mut child = Command::new(exe)
+    let mut child = app(exe, mode)
         .arg(path)
-        .env("WINC_BENCH", mode)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    std::thread::sleep(Duration::from_millis(2500));
-
     let pid = child.id().to_string();
-    let footprint = Command::new("footprint")
-        .args(["-p", &pid])
-        .output()
-        .map_err(|e| e.to_string())?;
-    let rss = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let result = memory_samples(&pid);
     let _ = child.kill();
     let _ = child.wait();
-
-    let footprint = parse_footprint(&String::from_utf8_lossy(&footprint.stdout))
-        .ok_or("无法解析 footprint 输出")?;
-    let rss_kb: f64 = String::from_utf8_lossy(&rss.stdout)
-        .trim()
-        .parse()
-        .map_err(|_| "无法解析 ps 输出")?;
-    Ok(Some((footprint, rss_kb / 1024.0)))
+    result.map(Some)
 }
 
-/// 解析 `footprint` 的一行输出，把内存量换算为 MB。
-///
-/// 输入形如 `winc [123]: 64-bit    Footprint: 49 MB (16384 bytes per page)`。
-fn parse_footprint(output: &str) -> Option<f64> {
-    let rest = output.split("Footprint:").nth(1)?.trim_start();
-    let mut parts = rest.split_whitespace();
-    let value: f64 = parts.next()?.parse().ok()?;
-    match parts.next()? {
-        "KB" => Some(value / 1024.0),
-        "MB" => Some(value),
-        "GB" => Some(value * 1024.0),
-        _ => None,
+/// macOS 的备用呈现缓冲在最后一次呈现两秒后才可回收。启动 2.5 秒后开始采样，
+/// 每隔 250 毫秒再测一次，避免单次采样恰好落在回收之前。保留同一次采样的 RSS。
+fn memory_samples(pid: &str) -> Result<(f64, f64), String> {
+    std::thread::sleep(Duration::from_millis(2500));
+    let mut samples = [(0_u64, 0_u64); 3];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let footprint = Command::new("footprint")
+            .args(["-p", pid, "-f", "bytes"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let rss = Command::new("ps")
+            .args(["-o", "rss=", "-p", pid])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let bytes = String::from_utf8_lossy(&footprint.stdout)
+            .split_once("Footprint:")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+            .ok_or("无法解析 footprint 输出")?;
+        let rss_kb = String::from_utf8_lossy(&rss.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| "无法解析 ps 输出")?;
+        *sample = (bytes, rss_kb);
     }
+    samples.sort_by_key(|&(bytes, _)| bytes);
+    let (bytes, rss_kb) = samples[1];
+    Ok((bytes as f64 / 1_048_576.0, rss_kb as f64 / 1024.0))
 }
-
-#[cfg(test)]
-mod tests;

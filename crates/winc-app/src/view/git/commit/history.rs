@@ -167,12 +167,12 @@ fn draw_history_fades(app: &App, frame: &mut Frame<'_>, rows: Rect) {
         let top = Rect::new(rows.x, rows.y, rows.w, height);
         let strength = (scroll / TAB_FADE).min(1.0);
         if strength > 0.0 {
-            frame.with_opacity(strength, |frame| fade_down(frame, top, color));
+            frame.with_opacity(strength, |frame| fade_down(app, frame, top, color));
         }
         let bottom = Rect::new(rows.x, rows.bottom() - height, rows.w, height);
         let strength = (below / TAB_FADE).min(1.0);
         if strength > 0.0 {
-            frame.with_opacity(strength, |frame| fade_up(frame, bottom, color));
+            frame.with_opacity(strength, |frame| fade_up(app, frame, bottom, color));
         }
     });
 }
@@ -224,7 +224,13 @@ fn draw_commit_row(
         right -= w + TIME_GAP;
     }
     let room = (right - text_x).max(0.0);
-    let fitted = fit_badges(app, frame, &badges(p, commit), room * HISTORY_BADGE_SHARE);
+    let compact_remote = app.git.remotes.len() <= 1;
+    let fitted = fit_badges(
+        app,
+        frame,
+        &badges(p, commit, compact_remote),
+        room * HISTORY_BADGE_SHARE,
+    );
     let badges_w = badges_width(app, frame, &fitted);
     let gap = if fitted.is_empty() { 0.0 } else { BADGE_GAP };
     let subject_room = (room - badges_w - gap).max(0.0);
@@ -301,8 +307,9 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
     let lines = card_lines(frame, size, message, room);
     let stats = card_stats(app, state);
     let short = crate::app::git::log::short(&commit.oid);
+    // 提交号是标识符，用等宽字体，与日志和对话框里的提交号一致。
+    let short_w = frame.measure(Font::mono(size), short);
     let mut measure = |text: &str| frame.measure(Font::ui(size), text);
-    let short_w = measure(short);
     let header = measure(&commit.author) + measure(&byline) + 2.0 * CARD_GAP + short_w;
     let stats_w = stats.iter().map(|(text, _)| measure(text)).sum::<f32>()
         + STATS_GAP * stats.len().saturating_sub(1) as f32;
@@ -357,11 +364,11 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
             rect,
         );
         let at = rect.right() - CARD_PAD - short_w;
-        ui_text_small(
+        mono_label(
             frame,
             app,
-            at,
-            line(y, CARD_LINE),
+            size,
+            (at, line(y, CARD_LINE)),
             short,
             p.text_muted,
             rect,

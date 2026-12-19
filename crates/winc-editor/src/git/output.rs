@@ -124,6 +124,11 @@ fn begin_as<S: AsRef<OsStr>>(root: &Path, program: &str, args: &[S]) -> Arc<Mute
 /// 把命令刚输出的 `bytes` 记下：凑成整行的部分立刻写入，剩下的等后面的输出。
 pub(crate) fn feed(live: &Mutex<Live>, bytes: &[u8]) {
     let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
+    // 已达到单条命令记录上限时立刻早退，避免大仓库克隆/拉取的高频进度输出持续做 UTF-8 解码与脱敏。
+    if live.room == 0 {
+        live.pending.clear();
+        return;
+    }
     live.pending.extend_from_slice(bytes);
     // 进度信息用回车覆盖同一行：这里每次更新各占一行。
     let Some(end) = (live.pending.iter()).rposition(|b| matches!(b, b'\n' | b'\r')) else {
@@ -131,7 +136,9 @@ pub(crate) fn feed(live: &Mutex<Live>, bytes: &[u8]) {
     };
     let lines: Vec<u8> = live.pending.drain(..=end).collect();
     let text = live_text(&mut live, &lines);
-    append(&text);
+    if !text.is_empty() {
+        append(&text);
+    }
 }
 
 /// 返回 `bytes` 作为这条命令的输出要写入记录的文本：凭据已经替换，不超过它剩下的长度。

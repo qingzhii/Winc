@@ -1,6 +1,8 @@
 //! Markdown 预览的滚动：滚轮、目录与锚点的跳转、表格的横向滚动，以及与源代码一侧的同步。
 
 use super::*;
+use crate::layout::drawn_scroll_line;
+use winc_editor::Document;
 
 /// 标题列表中列出的范围：标题超过可显示的行数时只列出连续的一段，可按行滚动。
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,7 +73,92 @@ impl TocList {
     }
 }
 
+impl MarkdownPreview {
+    /// 将原文字符位置映射到预览行顶和行高。批量定位时共用行号对应表。
+    fn source_position(
+        &self,
+        doc: &winc_editor::Document,
+        pos: usize,
+        points: &mut Option<Vec<(f32, f32)>>,
+    ) -> Option<(f32, f32)> {
+        let laid = self.layout.as_ref()?;
+        let text = doc.text();
+        let pos = pos.min(text.end_pos());
+        let current = self.checked == Some(doc.revision);
+        let exact = (doc.preview_kind() == Some(PreviewKind::Markdown) && current)
+            .then(|| text.rope())
+            .flatten()
+            .and_then(|rope| laid.caret_point(rope.char_to_byte(pos)))
+            .map(|(_, y, h)| (y, h));
+        // 块的排版结果已释放、或预览由转换得到时，按原文的行在两侧的对应位置估算。
+        Some(exact.unwrap_or_else(|| {
+            let row = doc.row_of(text.line_of(pos)) as f64;
+            let (line, total) = preview_line(doc, self.lines.as_deref(), row);
+            let points = points.get_or_insert_with(|| laid.sync_points(total));
+            (laid::interpolate(points, line, false), 0.0)
+        }))
+    }
+}
+
+/// 按内容纵坐标缓存标记，滚动和改变视口高度时沿用。
+pub(super) struct FindMarks {
+    target: DocumentId,
+    revision: (u64, usize),
+    checked: Option<u64>,
+    height: f32,
+    rows: Vec<usize>,
+}
+
 impl App {
+    /// 返回预览查找结果的纵坐标，单位为逻辑像素。
+    pub(crate) fn markdown_find_marks(&mut self) -> Option<&[usize]> {
+        if self.layout.search.h <= 0.0 && !self.vim_highlights() {
+            return None;
+        }
+        let md = &self.preview.markdown;
+        let live = self.markdown_live();
+        let doc = if live {
+            self.editor.active()?
+        } else {
+            md.find_doc.as_ref()?
+        };
+        let search = &self.bars.search;
+        if !search.is_for(doc) {
+            return None;
+        }
+        let (target, revision, checked, height) =
+            (doc.id, search.matches_revision(), md.checked, md.height);
+        let cached = md.find_marks.as_ref().is_some_and(|m| {
+            m.target == target
+                && m.revision == revision
+                && m.checked == checked
+                && m.height == height
+        });
+        if !cached {
+            let mut points = None;
+            let row = |&(pos, _)| {
+                let y = if live {
+                    md.source_position(doc, pos, &mut points)?.0
+                } else {
+                    laid::offset_top(self, pos)?
+                };
+                Some(y.round() as usize)
+            };
+            // 脚注等内容在预览中的顺序与原文不同，合并标记前按纵坐标排序。
+            let mut rows: Vec<_> = search.matches().iter().filter_map(row).collect();
+            rows.sort_unstable();
+            rows.dedup();
+            self.preview.markdown.find_marks = Some(FindMarks {
+                target,
+                revision,
+                checked,
+                height,
+                rows,
+            });
+        }
+        Some(&self.preview.markdown.find_marks.as_ref()?.rows)
+    }
+
     /// 拖动标题列表的滚动条：鼠标的纵坐标为 `y`，按下处距滑块上边 `grab`（逻辑像素）。
     pub(crate) fn drag_toc_scrollbar(&mut self, y: f32, grab: f32) {
         let list = &mut self.preview.markdown.toc_list;
@@ -229,18 +316,17 @@ impl App {
         if shown_area(self).is_none_or(|a| a == self.layout.editor) {
             return;
         }
-        let max = self.max_scroll_line();
-        let y = self.preview.markdown.scroll();
-        let (Some(laid), Some(doc)) = (
-            self.preview.markdown.layout.as_ref(),
-            self.editor.active_mut(),
-        ) else {
+        let Some(map) = self.markdown_scroll_map() else {
             return;
         };
-        let line = laid.line_of_y(y, doc.text().line_count());
-        set_scroll_line(doc, text_row(doc, line).clamp(0.0, max.max(0.0)));
-        let bottom = laid.height() - self.preview.markdown.area.h;
-        self.preview.markdown.synced = Some((doc.id, doc.scroll_line, bottom));
+        let y = self.preview.markdown.scroll();
+        let row = if y > 0.0 && y == self.preview.markdown.max_scroll() {
+            map.max
+        } else {
+            map.row_at(y)
+        };
+        self.set_active_scroll(row);
+        self.preview.markdown.synced = self.markdown_sync_position();
     }
 
     /// 滚动文字，使原文第 `line` 行（小数）位于顶部。
@@ -271,34 +357,134 @@ impl App {
         self.preview.markdown.scroll_to(y);
     }
 
+    /// 当前标签只看预览时记下跳转到的位置 `pos`（字符偏移），排版完成后预览滚动到该处（见
+    /// [`App::scroll_to_pending_target`]）。
+    ///
+    /// 只看预览时预览的滚动位置与文字的滚动位置各自独立，刚打开的文档尚未排版，跳转时滚动
+    /// 文字不能使预览显示目标。不是只看预览时不记录。
+    pub(in crate::app) fn reveal_in_preview(&mut self, pos: usize) {
+        let alone = shown_area(self).is_some_and(|a| a == self.layout.editor);
+        let id = self.editor.active().map(|d| d.id).filter(|_| alone);
+        self.preview.markdown.target = id.map(|id| (id, pos));
+    }
+
+    /// 将预览滚动到待跳转的位置（见 [`App::reveal_in_preview`]），只执行一次：该处已在屏幕内
+    /// 时不滚动，否则滚动使其位于预览中间。排版结果属于其他文档时保留，待目标文档排版后执行。
+    ///
+    /// 原文与预览按字对应的 Markdown 按字定位，由 LaTeX、Mermaid 转换得到的预览按行定位，
+    /// 两者均与分栏同步滚动的映射一致。
+    ///
+    /// 排版完成之后、绘制之前调用。
+    pub(crate) fn scroll_to_pending_target(&mut self) {
+        let md = &mut self.preview.markdown;
+        let Some((_, pos)) = md.target.take_if(|(id, _)| md.doc == Some(*id)) else {
+            return;
+        };
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        let Some((y, h)) = md.source_position(doc, pos, &mut None) else {
+            return;
+        };
+        let (scroll, view) = (md.scroll(), md.area.h);
+        if y < scroll || y + h > scroll + view {
+            md.scroll_to(y + h / 2.0 - view / 2.0);
+            self.request_redraw();
+        }
+    }
+
+    /// 源代码行按绘制时的精度记录，避免像素取整触发反向同步。
+    pub(super) fn markdown_sync_position(&self) -> Option<(DocumentId, f64, f32)> {
+        let doc = self.editor.active()?;
+        let md = &self.preview.markdown;
+        let row = drawn_scroll_line(doc.scroll_line, self.fonts.line_height);
+        Some((doc.id, row, md.layout.as_ref()?.height() - md.area.h))
+    }
+
+    fn markdown_scroll_map(&self) -> Option<SplitScroll<'_>> {
+        let doc = self.editor.active()?;
+        let md = &self.preview.markdown;
+        let lines = md.lines.as_deref();
+        let max = self.max_scroll_line();
+        let screen = f64::from(self.scroll_track().h / self.fonts.line_height).min(max);
+        let (end, total) = preview_line(doc, lines, max);
+        let points = md.layout.as_ref()?.sync_points(total);
+        // 将预览多出的距离按比例分摊到源代码的最后一屏，使两侧同时到底。
+        let rest = (md.max_scroll() - laid::interpolate(&points, end, false)).max(0.0);
+        Some(SplitScroll {
+            doc,
+            lines,
+            points,
+            max,
+            screen,
+            rest,
+        })
+    }
+
     /// 分栏时源代码滚动或预览重排后，将预览滚动到对应位置。
     ///
     /// 绘制预览之前调用。
     pub(crate) fn sync_markdown_scroll(&mut self) {
-        let (Some(laid), Some(doc)) = (self.preview.markdown.layout.as_ref(), self.editor.active())
-        else {
+        let Some(now @ (_, row, _)) = self.markdown_sync_position() else {
             return;
         };
-        // 内容或预览区域的高度变化后同样重新对齐。
-        let bottom = laid.height() - self.preview.markdown.area.h;
-        let now = (doc.id, doc.scroll_line, bottom);
         if self.preview.markdown.synced == Some(now) {
             return;
         }
-        let lines = self.preview.markdown.lines.as_deref();
-        let (line, total) = preview_line(doc, lines, doc.scroll_line);
-        // 文字滚到底时预览可能还没有到底（预览中折行更多）：余下的距离在文字的最后一屏中
-        // 按比例补上，两侧同时到底。
-        let max = self.max_scroll_line();
-        let screen = f64::from(self.scroll_track().h / self.fonts.line_height).min(max);
-        let (end, _) = preview_line(doc, lines, max);
-        let rest = (bottom - laid.y_of_line(end, total)).max(0.0);
-        let share = match screen > 0.0 {
-            true => ((doc.scroll_line - (max - screen)) / screen).clamp(0.0, 1.0),
-            false => 0.0,
+        let Some(map) = self.markdown_scroll_map() else {
+            return;
         };
-        let y = laid.y_of_line(line, total) + rest * share as f32;
+        let y = if map.max > 0.0 && row >= drawn_scroll_line(map.max, self.fonts.line_height) {
+            self.preview.markdown.max_scroll()
+        } else {
+            map.y_at(row)
+        };
         self.preview.markdown.scroll_to(y);
         self.preview.markdown.synced = Some(now);
+    }
+}
+
+/// 分栏滚动的双向映射，两侧共用同一组块位置和末屏补偿。
+struct SplitScroll<'a> {
+    doc: &'a Document,
+    lines: Option<&'a LineMap>,
+    points: Vec<(f32, f32)>,
+    max: f64,
+    screen: f64,
+    rest: f32,
+}
+
+impl SplitScroll<'_> {
+    fn y_at(&self, row: f64) -> f32 {
+        let (line, _) = preview_line(self.doc, self.lines, row);
+        let share = if self.screen > 0.0 {
+            ((row - (self.max - self.screen)) / self.screen).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        laid::interpolate(&self.points, line, false) + self.rest * share as f32
+    }
+
+    fn row_at(&self, y: f32) -> f64 {
+        let line = laid::interpolate(&self.points, y, true);
+        let line = self
+            .lines
+            .map_or(line, |map| map.source_of(f64::from(line)) as f32);
+        let row = text_row(self.doc, line).clamp(0.0, self.max);
+        let start = self.max - self.screen;
+        if self.rest == 0.0 || row <= start {
+            return row;
+        }
+        // 末屏内不同块的高度和折行数不同，按正向映射二分查找对应的显示行。
+        let (mut lo, mut hi) = (start, row);
+        for _ in 0..f32::MANTISSA_DIGITS {
+            let mid = (lo + hi) / 2.0;
+            if self.y_at(mid) < y {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
     }
 }

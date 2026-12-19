@@ -49,6 +49,8 @@ pub(crate) struct QuestionView {
     pub inputs: Vec<QuestionInput>,
     /// 主按钮的文字。
     pub confirm: &'static str,
+    /// 记住答复的勾选框文字；请求不提供记住时不显示。
+    pub remember: &'static str,
 }
 
 /// 无法识别的提示在有输入框时保留的行数（行）：较长的提示折行后通常不超过 3 行。
@@ -73,6 +75,7 @@ impl QuestionView {
                 placeholder: t!("git-go-to-placeholder"),
             }],
             confirm: t!("git-go-to-button"),
+            remember: "",
         }
     }
 
@@ -92,6 +95,7 @@ impl QuestionView {
                 placeholder: t!("git-go-to-placeholder"),
             }],
             confirm: t!("git-compare-button"),
+            remember: "",
         }
     }
 
@@ -107,21 +111,7 @@ impl QuestionView {
                 placeholder: t!("workspace-group-rename-placeholder"),
             }],
             confirm: t!("workspace-group-rename-button"),
-        }
-    }
-
-    /// 返回「按路径筛选」对话框的内容：一个输入框。
-    pub(super) fn log_path() -> Self {
-        Self {
-            title: t!("git-log-path-title").to_owned(),
-            message: None,
-            message_lines: 0,
-            values: Vec::new(),
-            inputs: vec![QuestionInput {
-                label: t!("git-log-path-label"),
-                placeholder: t!("git-log-path-placeholder"),
-            }],
-            confirm: t!("git-log-path-button"),
+            remember: "",
         }
     }
 
@@ -134,6 +124,7 @@ impl QuestionView {
             values: Vec::new(),
             inputs: Vec::new(),
             confirm: t!("svn-property-save-button"),
+            remember: "",
         }
     }
 
@@ -195,6 +186,7 @@ impl QuestionView {
             values: rows,
             inputs: Vec::new(),
             confirm: t!("svn-incoming-update-button"),
+            remember: "",
         }
     }
 
@@ -210,6 +202,7 @@ impl QuestionView {
                 placeholder: t!("git-repository-add-placeholder"),
             }],
             confirm: t!("git-repository-add-button"),
+            remember: "",
         }
     }
 
@@ -229,6 +222,7 @@ impl QuestionView {
                 }],
                 inputs: vec![url],
                 confirm: t!("git-remote-save-button"),
+                remember: "",
             },
             None => QuestionView {
                 title: t!("git-remote-add-title").to_owned(),
@@ -237,6 +231,7 @@ impl QuestionView {
                 values: Vec::new(),
                 inputs: vec![input(t!("git-remote-name"), "origin"), url],
                 confirm: t!("git-remote-add-button"),
+                remember: "",
             },
         }
     }
@@ -261,6 +256,7 @@ impl QuestionView {
                 ),
             ],
             confirm: t!("workspace-remote-dialog-connect"),
+            remember: "",
         }
     }
 
@@ -303,6 +299,7 @@ impl QuestionView {
             values: Vec::new(),
             inputs: Vec::new(),
             confirm: t!("git-question-sign-in-button"),
+            remember: t!("git-question-remember"),
         };
         match prompt {
             Prompt::Username { server } => QuestionView {
@@ -334,6 +331,7 @@ impl QuestionView {
                 )],
                 inputs: vec![input(t!("git-question-passphrase"))],
                 confirm: t!("git-question-unlock-button"),
+                remember: t!("git-question-remember-passphrase"),
                 ..base
             },
             Prompt::HostKey {
@@ -631,7 +629,7 @@ impl App {
         };
         self.editor.show_output(t!("git-output-title"), &shown);
         self.git.output_shown = written;
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.relayout();
         self.ensure_caret_visible();
         self.request_redraw();

@@ -251,6 +251,12 @@ impl LineChanges {
     pub(super) fn forget(&mut self) {
         self.bases.clear();
         self.pending.clear();
+        self.recompute_marks();
+    }
+
+    /// 保留已读基准，作废缓存的改动标记和卡片（差异计算选项变化时）。
+    pub(in crate::app) fn recompute_marks(&mut self) {
+        self.pending.clear();
         self.marks.clear();
         self.computing.clear();
         self.popup = None;
@@ -301,13 +307,6 @@ impl LineChanges {
         self.oid.as_deref().map(|oid| &oid[..oid.len().min(7)])
     }
 
-    /// 测试用：返回文件 `path` 在 `HEAD` 中的内容（基准）；尚未读取或不显示标记时返回 `None`。
-    /// Git 的界面测试只在 Unix 上运行。
-    #[cfg(all(test, unix))]
-    pub(crate) fn base(&self, path: &std::path::Path) -> Option<&str> {
-        self.bases.get(path)?.as_deref()
-    }
-
     /// 返回文档 `doc` 已计算的改动所依据的基准内容；没有改动或基准已作废时返回 `None`。
     fn base_of(&self, doc: &Document) -> Option<Arc<str>> {
         match self.marks.get(&doc.id)?.base {
@@ -354,23 +353,22 @@ impl App {
         else {
             return BaseState::None;
         };
-        // 文件必须位于当前 Git 仓库或 SVN 工作副本之中（嵌套时 Git 优先，分派见 `fetch_base`）；
-        // 两种来源共用同一份基准缓存，SVN 修订版本变化时由 `revision_is` 作废。
-        let owned = self
-            .git
-            .root
-            .as_deref()
-            .is_some_and(|root| path.starts_with(root))
+        // 文件必须位于已知 Git 仓库（不一定是当前仓库，见 `repo_of`）或 SVN 工作副本之中（嵌套时
+        // Git 优先，分派见 `fetch_base`）；两种来源共用同一份基准缓存，SVN 修订版本变化时由
+        // `revision_is` 作废。
+        let repo = self.repo_of(&path);
+        let owned = repo.is_some()
             || self
                 .svn
                 .root
                 .as_deref()
                 .is_some_and(|root| path.starts_with(root));
         if owned {
+            let (root, resolved) = repo.unwrap_or_else(|| (path.clone(), path.clone()));
             match self.git.changes.bases.get(&path) {
                 None => {
                     if self.git.changes.pending.insert(path.clone()) {
-                        self.fetch_base(path, doc.encoding);
+                        self.fetch_base(root, path, resolved, doc.encoding);
                     }
                     return BaseState::Pending;
                 }
@@ -431,8 +429,9 @@ impl App {
         };
         self.git.changes.computing.insert(id, revision);
         let sender = self.git.changes.computed.0.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::GitBase, move || {
-            let hunks = compare(&base, &rope);
+            let hunks = compare(&base, &rope, indent_heuristic);
             let _ = sender.send(Computed {
                 id,
                 revision,
@@ -529,7 +528,7 @@ impl App {
         let Some(rope) = doc.text().rope().filter(|_| doc.holds_file_text()) else {
             return;
         };
-        let hunks = compare(&base, rope);
+        let hunks = compare(&base, rope, self.editor.diff_indent_heuristic);
         let marks = Marks {
             revision,
             epoch,
@@ -539,39 +538,37 @@ impl App {
         self.git.changes.marks.insert(id, marks);
     }
 
-    fn fetch_base(&mut self, path: PathBuf, encoding: winc_editor::Encoding) {
-        // 文件在 SVN 工作副本中而不在 Git 仓库中时，基准取 `BASE` 修订版本的内容。
+    fn fetch_base(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        resolved: PathBuf,
+        encoding: winc_editor::Encoding,
+    ) {
+        // 文件在 SVN 工作副本中而不在任何已知 Git 仓库中时，基准取 `BASE` 修订版本的内容。
         let svn_root = self
             .svn
             .root
             .clone()
-            .filter(|root| path.starts_with(root))
-            .filter(|_| {
-                self.git
-                    .root
-                    .as_deref()
-                    .is_none_or(|git_root| !path.starts_with(git_root))
-            });
+            .filter(|svn_root| path.starts_with(svn_root))
+            .filter(|_| self.repo_of(&path).is_none());
         let sender = self.git.changes.results.0.clone();
         let epoch = self.git.changes.epoch;
-        if let Some(root) = svn_root {
+        if let Some(svn_root) = svn_root {
             self.spawn_svn(UserEvent::GitBase, move |tool| {
                 let text = tool
                     .ok()
-                    .and_then(|svn| svn.base_content(&root, &path, &Cancel::default()).ok())
+                    .and_then(|svn| svn.base_content(&svn_root, &path, &Cancel::default()).ok())
                     .filter(|bytes| bytes.len() as u64 <= LARGE_FILE && !looks_binary(bytes))
                     .map(|bytes| Arc::from(decode_known(&bytes, encoding)));
                 let _ = sender.send(Fetched { path, epoch, text });
             });
             return;
         }
-        let Some(root) = self.git.root.clone() else {
-            return;
-        };
         self.spawn_git(UserEvent::GitBase, move |tool| {
             let text = tool
                 .ok()
-                .and_then(|git| git.head_content(&root, &path, &Cancel::default()).ok())
+                .and_then(|git| git.head_content(&root, &resolved, &Cancel::default()).ok())
                 .flatten()
                 .filter(|bytes| bytes.len() as u64 <= LARGE_FILE && !looks_binary(bytes))
                 .map(|bytes| Arc::from(decode_known(&bytes, encoding)));
@@ -767,7 +764,7 @@ impl App {
         let pos = doc.text().line_start(line);
         let visible = self.visible_lines() as f64;
         self.git.changes.popup = None;
-        self.focus = crate::app::Focus::Editor;
+        self.set_focus(crate::app::Focus::Editor);
         if let Some(doc) = self.editor.active_mut() {
             let rows = ruler_rows(doc, &h);
             let (top, bottom) = (rows.start as f64, rows.end.max(rows.start + 1) as f64);
@@ -988,8 +985,8 @@ fn current_lines(doc: &winc_editor::Document, hunk: &LineHunk) -> String {
         .unwrap_or_default()
 }
 
-fn compare(base: &str, rope: &Rope) -> Vec<LineHunk> {
-    diff::line_hunks(base, &rope.to_string())
+fn compare(base: &str, rope: &Rope, indent_heuristic: bool) -> Vec<LineHunk> {
+    diff::line_hunks_with(base, &rope.to_string(), indent_heuristic)
 }
 
 /// 将 `doc` 的第 `lines` 行（含换行符）替换为 `inserted`，作为一步可撤销的编辑；光标不变。

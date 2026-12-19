@@ -54,6 +54,8 @@ pub enum Request {
     Hover(Position),
     /// 查找位置处符号的定义。
     Definition(Position),
+    /// 查找指定位置处符号的实现、声明或类型定义。
+    Navigate(crate::NavigationKind, Position),
     /// 查找位置处符号的引用。
     References {
         /// 查询位置。
@@ -81,6 +83,8 @@ pub enum Response {
     Hover(Option<Hover>),
     /// 定义位置。
     Definition(Vec<Location>),
+    /// 实现、声明或类型定义的位置。
+    Navigation(Vec<Location>),
     /// 引用位置。
     References(Vec<Location>),
     /// 补全候选，服务器没有候选时为空。
@@ -132,6 +136,8 @@ pub enum Event {
     SemanticRefresh,
     /// 服务器要求重新请求全部文档的内联提示（`workspace/inlayHint/refresh`）。
     InlayRefresh,
+    /// 服务器要求重新请求全部文档的诊断（`workspace/diagnostic/refresh`）。
+    DiagnosticRefresh,
     /// Vue 语言服务器请求客户端代为执行 tsserver 命令，须以 [`Client::tsserver_response`] 回复。
     TsserverRequest(crate::TsserverRequest),
     /// 服务器请求应用文本修改。
@@ -140,6 +146,13 @@ pub enum Event {
         id: crate::ServerRequestId,
         /// 已解码的工作区编辑。
         edit: crate::WorkspaceEdit,
+    },
+    /// 服务器请求显示文档或网址，须以 [`Client::reply_show_document`] 回复。
+    ShowDocument {
+        /// 必须在回应中使用的协议标识。
+        id: crate::ServerRequestId,
+        /// 已解码的请求参数。
+        request: crate::ShowDocument,
     },
     /// 连接已结束。
     Stopped {
@@ -159,6 +172,12 @@ pub struct Client {
 }
 
 impl Client {
+    /// 返回停止原因与退出码。准备命令失败时保留原始错误，不指定类别。
+    pub fn termination(&self) -> (Option<Failure>, Option<i32>) {
+        let state = lock(&self.shared.state);
+        (state.failure, state.code)
+    }
+
     /// 在后台准备并启动服务器，按 `setup` 初始化。每组待取事件只调用一次唤醒回调。
     ///
     /// `launch` 在后台调用，可在其中解析登录环境与查找程序；给出本机命令时以项目根目录为工作
@@ -172,7 +191,8 @@ impl Client {
         launch: impl FnOnce() -> io::Result<Launch> + Send + 'static,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let (client, recv) = Self::channel(wake);
+        let timeout = setup.initialize_timeout.unwrap_or(INITIALIZE_TIMEOUT);
+        let (client, recv) = Self::channel(wake, timeout);
         *lock(&client.shared.settings) = setup.settings.take();
         let shared = Arc::clone(&client.shared);
         let send = client.send.clone();
@@ -186,14 +206,17 @@ impl Client {
     }
 
     /// 建立操作通道和共用状态，此时尚未启动后台线程。
-    fn channel(wake: impl Fn() + Send + Sync + 'static) -> (Self, mpsc::Receiver<Input>) {
+    fn channel(
+        wake: impl Fn() + Send + Sync + 'static,
+        initialize_timeout: Duration,
+    ) -> (Self, mpsc::Receiver<Input>) {
         let (send, recv) = mpsc::channel();
         let shared = Arc::new(Shared {
             inbox: Mutex::default(),
             waking: AtomicBool::new(false),
             wake: Box::new(wake),
             state: Mutex::new(State {
-                deadline: Some(Instant::now() + INITIALIZE_TIMEOUT),
+                deadline: Some(Instant::now() + initialize_timeout),
                 ..State::default()
             }),
             notify: Condvar::new(),
@@ -328,6 +351,11 @@ impl Client {
         let _ = self.send.send(Input::EditReply(id, result));
     }
 
+    /// 向服务器报告是否已显示请求的文档。
+    pub fn reply_show_document(&self, id: crate::ServerRequestId, success: bool) {
+        let _ = self.send.send(Input::Reply(show_reply(&id, success)));
+    }
+
     /// 以 `request` 的序号回复 Vue 服务器的 tsserver 请求；`body` 为应答体的 JSON 原文，执行失败时
     /// 为 `None`。Vue 服务器等待回复才继续处理当前请求，因此失败时同样回复。
     pub fn tsserver_response(&self, request: &crate::TsserverRequest, body: Option<&str>) {
@@ -378,6 +406,8 @@ enum ResponseKind {
     Hover,
     /// 定义位置。
     Definition,
+    /// 实现、声明或类型定义的位置。
+    Navigation,
     /// 引用位置。
     References,
     /// 补全列表。
@@ -394,6 +424,7 @@ impl Request {
         match self {
             Self::Hover(_) => ResponseKind::Hover,
             Self::Definition(_) => ResponseKind::Definition,
+            Self::Navigate(..) => ResponseKind::Navigation,
             Self::References { .. } => ResponseKind::References,
             Self::Completion { .. } => ResponseKind::Completion,
             Self::Resolve(_) => ResponseKind::Resolved,
@@ -428,9 +459,30 @@ impl Pending {
     }
 }
 
+/// 服务器停止的原因，原始错误另随停止事件返回。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// 操作系统无法启动进程。
+    Launch,
+    /// 初始化或关闭握手超时。
+    Timeout,
+    /// 服务器拒绝初始化。
+    Rejected,
+    /// 初始化应答没有有效的能力声明。
+    Capabilities,
+    /// 协议帧或关闭应答无效。
+    Protocol,
+    /// 进程退出或关闭输出。
+    Exited,
+    /// 读写或进程监控失败。
+    Transport,
+}
+
 /// 客户端与工作线程共同维护的连接状态。
 #[derive(Default)]
 struct State {
+    failure: Option<Failure>,
+    code: Option<i32>,
     /// 正在运行的子进程号。
     pid: Option<u32>,
     /// 尚未响应、取消或超时的普通请求，按协议标识索引。
@@ -577,9 +629,9 @@ enum Input {
     /// 开始关闭握手。
     Shutdown,
     /// 初始化响应解出的服务器能力或错误说明。
-    Initialized(Result<Capabilities, String>),
+    Initialized(Result<Capabilities, (Failure, String)>),
     /// 关闭响应的确认或错误说明。
-    ShutdownReply(Result<(), String>),
+    ShutdownReply(Result<(), (Failure, String)>),
     /// 要发给服务器的请求响应或通知，已编码为 JSON。
     Reply(String),
     /// 待编码的工作区编辑应答。
@@ -590,6 +642,14 @@ enum Input {
     Configure,
     /// 读取结束或收集线程发现连接无法继续。
     Closed(io::Result<()>),
+}
+
+/// 编码显示文档请求的应答 `ShowDocumentResult`。
+fn show_reply(id: &crate::ServerRequestId, success: bool) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{{"success":{success}}}}}"#,
+        id.0
+    )
 }
 
 /// 取得互斥锁。锁中毒时仍取出受保护的状态，以便继续清理。

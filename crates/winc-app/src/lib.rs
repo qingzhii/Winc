@@ -3,7 +3,7 @@
 //! 入口是 [`run`]，由可执行文件 `winc` 调用。`app` 模块放 `App` 的状态与各项功能，`view` 绘制并把
 //! 几何交给 `layout`，`keymap`、`theme`、`icons` 给出快捷键、配色和尺寸，`field` 是单行输入框，
 //! `macos` 放直接调用 `AppKit` 的能力。Windows 上是图形界面程序：从命令行启动时接上该命令行的
-//! 控制台，`--help` 和错误信息输出到该控制台（`windows::attach_console`）。
+//! 控制台，`--help`、`winc plugin` 子命令和错误信息输出到该控制台（`windows::attach_console`）。
 
 // 测试直接在本机的临时目录中准备和检查文件。
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
@@ -19,6 +19,8 @@ mod credentials;
 mod elevated;
 mod field;
 mod frame_log;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod gnome;
 mod icons;
 mod instance;
 mod keymap;
@@ -97,8 +99,23 @@ pub fn run() {
     });
     #[cfg(windows)]
     windows::attach_console();
-    // `--help` 和无法识别的选项不需要窗口，先处理参数；用法与错误信息按系统语言输出。
-    winc_i18n::set_locale(winc_i18n::Locale::system());
+    // `--help` 和无法识别的选项不需要窗口，先处理参数。用法与错误信息写到终端，按终端的语言
+    // 环境变量选择语言。
+    winc_i18n::set_locale(winc_i18n::Locale::terminal());
+    // `winc plugin` 子命令同样不需要窗口，结果输出后以子命令的退出码结束进程。
+    if let Some(command) = cli::plugin::parse(std::env::args_os().skip(1)) {
+        let code = match command {
+            Ok(command) => {
+                let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+                app::plugins::run_command(&command, &mut out, &mut err)
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
     let args = match cli::parse(std::env::args_os().skip(1)) {
         Ok(args) if args.help => {
             println!("{}", cli::usage());
@@ -123,12 +140,34 @@ pub fn run() {
         winc_config::files::import_into_portable();
     }
 
-    // 配置必须在加载字体之前读出，第一帧即使用用户指定的字体和字号。读入配置时的问题按系统语言
-    // 描述（语言已在处理参数之前设定），界面语言随后按配置设定。
-    let (config, mut problems) = Config::load();
-    set_locale(config.language.unwrap_or_default().resolve());
-    problems.extend(keymap::install_from(&config));
+    // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
+    winc_config::set_settings_sections(winc_lsp::settings_section);
+
+    // 首次读取使用系统语言，确定界面语言后按需重新生成提示。
+    let system = winc_i18n::Locale::system();
+    winc_i18n::set_locale(system);
+    let config_path = winc_config::config_path();
+    let (config, mut problems, source) = config_path
+        .as_deref()
+        .map(Config::load_with_source)
+        .unwrap_or_default();
+    // 在初始化 NSApplication 之前把界面语言同步到 AppleLanguages，使系统面板、菜单与 Sparkle 一致；
+    // 须在确定界面语言之前，跟随系统时系统语言不再含上次写入的值。
+    #[cfg(target_os = "macos")]
+    macos::sync_apple_languages(config.language.unwrap_or_default());
+    let locale = config.language.unwrap_or_default().resolve();
+    set_locale(locale);
+    winc_core::movement::set_word_separators(config.word_separators.as_deref());
+    let shortcuts = keymap::install_from(&config);
+    if let Some(path) = &config_path {
+        if locale != system && !problems.is_empty() && !source.is_empty() {
+            problems = Config::parse_at(path, &source, false).1;
+        }
+        keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
+    }
+    drop(source);
     app::install_extension_languages(&config);
+    app::remote::hosts::install(&config);
     for problem in &problems {
         eprintln!("winc: {problem}");
     }
@@ -140,6 +179,7 @@ pub fn run() {
     // 在创建窗口之前读入文件，使第一帧即可显示内容。
     let mut editor = Editor::default();
     editor.tab_width = config.tab_width.unwrap_or(editor.tab_width);
+    editor.set_indent_defaults(config.insert_spaces, config.tab_width);
 
     // 最近打开的目录和上次的现场。测量时不读也不写：测量对象只能是命令行给出的样本文件，
     // 且样本目录不能进入用户的最近列表。
@@ -158,8 +198,9 @@ pub fn run() {
         .map(|dir| dir.join("backups"));
 
     // 已经有 winc 在运行：交给它打开并切到前台，本进程不再启动。临时打开（`--wait`、`-`）要等标签关
-    // 闭或读标准输入，总是自己打开；测量时、指定了 `--new-instance` 时也不交出去。读不了的目标现在
-    // 就报告：之后可能交给其他进程，错误不再回到这个终端。
+    // 闭或读标准输入，自己打开；只有内置终端中的 `--wait` 交出去，在该应用里打开并等它的标签关闭。
+    // 测量时、指定了 `--new-instance` 时也不交出去。读不了的目标现在就报告：之后可能交给其他进程，
+    // 错误不再回到这个终端。
     let mut args = args;
     if let Err(message) = cli::check_inputs(&args) {
         eprintln!("winc: {message}");
@@ -169,13 +210,33 @@ pub fn run() {
     if failed && args.targets.is_empty() {
         std::process::exit(1);
     }
-    if !args.one_off() && !args.new_instance && !bench.silent() && hand_over(&args, &tokens) {
+    let owner = std::env::var_os(app::terminal::TERMINAL_ENV).filter(|_| {
+        args.wait
+            && !args.stdin
+            && args.diffs.is_empty()
+            && !args.targets.is_empty()
+            && !(args.targets.iter()).any(|t| winc_backend::fs::is_dir(&t.path))
+    });
+    let shares = (!args.one_off() || owner.is_some()) && !args.new_instance && !bench.silent();
+    let handoff = shares.then(|| hand_over(&args, &tokens, owner.as_deref().map(Path::new)));
+    if handoff == Some(instance::Handoff::Accepted) {
         std::process::exit(i32::from(failed));
     }
     // 从终端启动时窗口进程转到后台，命令立即返回。
     if !bench.silent() && shell_command::detach(&args, &tokens) {
         std::process::exit(i32::from(failed));
     }
+    // 没有连上任何 winc：几乎同时启动的几个进程中只有一个成为整个应用，其余的等它开始等待后把
+    // 目标交给它（见 `instance::claim`）。
+    let app_lock = match handoff {
+        Some(instance::Handoff::Unreachable) if owner.is_none() => {
+            match instance::claim(|| hand_over(&args, &tokens, None)) {
+                instance::Claim::Forwarded => std::process::exit(i32::from(failed)),
+                instance::Claim::Own(lock) => lock,
+            }
+        }
+        _ => None,
+    };
 
     // 现场不再记着的终端输出在后台删掉；设置中关闭了保存时全部删掉。
     if let Some(dir) = state_path
@@ -183,7 +244,10 @@ pub fn run() {
         .and_then(winc_config::terminal_outputs_dir)
     {
         let keep = (state.terminal_outputs())
-            .filter(|_| config.terminal_restore_output != Some(false))
+            .filter(|_| {
+                config.terminal_restore_session != Some(false)
+                    && config.terminal_restore_output != Some(false)
+            })
             .map(str::to_owned)
             .collect();
         app::terminal::output::prune_in_background(dir, keep);
@@ -214,7 +278,8 @@ pub fn run() {
     // 没有命令行目标时恢复上次的现场；没有现场则显示开始页。上次打开的是项目时，窗口建好后按
     // 项目文件打开（见 `App::open_folder_now`）。只给出文件、文件在上次退出时开着的某个目录里
     // 时同样恢复，恢复的是那个目录（见 `launch_home`），文件开在其中；不在其中时恢复上次没有
-    // 打开目录的窗口中的标签（见 `standalone_at_launch`）。
+    // 打开目录的窗口中的标签（见 `standalone_at_launch`）。只给出一个有现场的目录时恢复该目录
+    // 的现场。
     let home = launch_home(&state, &args);
     let standalone = (home.is_none())
         .then(|| standalone_at_launch(&state, &config, &args, &editor, &opened))
@@ -228,7 +293,10 @@ pub fn run() {
     let session = (restore && last_project.is_none())
         .then(|| state.session_for(last?))
         .flatten()
-        .filter(|session| open_session_folder(&mut editor, session));
+        .filter(|session| {
+            editor.root() == Some(session.folder.as_path())
+                || open_session_folder(&mut editor, session)
+        });
     if session.is_none()
         && last_project.is_none()
         && let Some(home) = &home
@@ -287,6 +355,21 @@ pub fn run() {
         });
     }
 
+    // Linux 上经门户读取桌面的窗口按钮排布（GNOME 的 `button-layout`），同样在建窗口之前开始。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let proxy = event_loop.create_proxy();
+        gnome::watch(move |controls| {
+            let _ = proxy.send_event(Envelope {
+                to: winc::Recipient::Active,
+                event: app::UserEvent::WindowControlsChanged(controls),
+            });
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    macos::keep_key_equivalents();
+
     // 拖到程序坞图标上、由系统转交给 winc 打开的文件和目录。winc 因此被启动时，系统在启动
     // 完成之前就交来这些路径，因此必须在事件循环开始运行之前注册回调；这些事件在窗口建好以后
     // 才处理。测量时不注册，样本文件只能由命令行指定。
@@ -312,8 +395,6 @@ pub fn run() {
         eprintln!("winc: {problem}");
     }
 
-    // 设置页的改动写回该路径；无法计算路径（没有 HOME）时只修改内存中的配置。
-    let config_path = winc_config::config_path();
     // 临时打开（`--wait`、`-`）和测量时只有这一个窗口：不记现场、不备份，新窗口没有可记录的状态。
     let template = (!args.one_off() && !silent).then(|| winc::Template {
         config_path: config_path.clone(),
@@ -325,7 +406,7 @@ pub fn run() {
     winc.watch_themes(themes_dir);
     let (key, proxy) = winc.reserve();
     // 字体在建窗口之前加载，界面状态一开始就按真实的字体度量排版。
-    let fonts = match cpui_render::FontSystem::new(&app::font_set(&config)) {
+    let fonts = match app::new_font_system(&app::font_set(&config)) {
         Ok(fonts) => fonts,
         Err(e) => {
             eprintln!("winc: 无法初始化渲染：{e}");
@@ -338,12 +419,17 @@ pub fn run() {
     app.watch_git_output();
     winc_editor::proxy::configure(&app.config);
     app.store.config_path = config_path;
-    app.git.commit.set_flat(!state.commit_tree);
+    app.config_notice(&problems);
+    app.git
+        .commit
+        .set_flat(!app.config.git_commit_tree.unwrap_or(state.commit_tree));
     let sort = crate::app::CommitSort::from_key(&state.commit_sort);
     app.git.commit.set_sort(sort);
     app.editor.diff_unified = app.config.diff_inline == Some(true);
     (app.editor).set_align_columns(app.config.align_columns != Some(false));
+    (app.editor).set_render_controls(app.render_control_characters());
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
+    app.editor.diff_indent_heuristic = app.config.diff_indent_heuristic != Some(false);
     app.state = state;
     app.vim_restore_history();
     if restored_folder {
@@ -384,7 +470,7 @@ pub fn run() {
             None if args.targets.is_empty() => {
                 let reconnecting = !restored_standalone && app.restore_remote_folder();
                 if !reconnecting && args.diffs.is_empty() {
-                    app.start_with_new_file();
+                    app.show_startup_view();
                 }
             }
             None => {}
@@ -397,9 +483,7 @@ pub fn run() {
     winc.restore_windows(&others);
     // 指定了 `--new-instance` 的进程不接收之后启动的 winc 交来的目录和文件，这些仍交给原来
     // 运行着的 winc。
-    if !args.new_instance {
-        winc.listen_for_launches();
-    }
+    winc.listen_for_launches(!args.new_instance, app_lock);
     if let Err(e) = event_loop.run_app(&mut winc) {
         eprintln!("winc: {e}");
         std::process::exit(1);
@@ -517,9 +601,13 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
     }
 }
 
-/// 是否已将要打开的目录和文件交给正在运行的 winc，由该进程切到打开该目录的窗口、新建窗口或
-/// 切到前台。
-fn hand_over(args: &cli::Args, tokens: &instance::LaunchTokens) -> bool {
+/// 把要打开的目录和文件交给正在运行的 winc（`owner` 为内置终端所属进程的地址，没有时交给整个
+/// 应用），由该进程切到打开该目录的窗口、新建窗口或切到前台，返回转交的结果。
+fn hand_over(
+    args: &cli::Args,
+    tokens: &instance::LaunchTokens,
+    owner: Option<&Path>,
+) -> instance::Handoff {
     let targets = args.targets.iter().map(|t| cli::Target {
         path: instance::absolute(&t.path),
         ..t.clone()
@@ -542,13 +630,18 @@ fn hand_over(args: &cli::Args, tokens: &instance::LaunchTokens) -> bool {
             ..Default::default()
         });
     }
-    instance::forward_to_app(&instance::Launch {
+    let launch = instance::Launch {
         targets: targets.collect(),
         folders: Vec::new(),
         diffs: diffs.collect(),
         merges: merges.collect(),
         token,
-    })
+        wait: args.wait,
+    };
+    match owner {
+        Some(address) => instance::forward_to(address, &launch),
+        None => instance::forward_to_app(&launch),
+    }
 }
 
 /// 事件循环是否使用 Wayland。
@@ -564,22 +657,41 @@ fn is_wayland<T>(_event_loop: &EventLoop<T>) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCALE: std::cell::Cell<Option<winc_i18n::Locale>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 返回当前的界面语言。
+pub(crate) fn current_locale() -> winc_i18n::Locale {
+    #[cfg(test)]
+    if let Some(locale) = TEST_LOCALE.get() {
+        return locale;
+    }
+    winc_i18n::locale()
+}
+
 /// 设置界面语言，返回汉字字形所用的语言（[`cjk_language`]）是否随之变化。
 ///
 /// 返回值为 `true` 时已有的渲染器需要重新加载字体。
 pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
     let before = cjk_language();
+    #[cfg(not(test))]
     winc_i18n::set_locale(locale);
+    #[cfg(test)]
+    TEST_LOCALE.set(Some(locale));
     cjk_language() != before
 }
 
 /// 返回汉字字形所用的语言，按界面语言决定。
 ///
-/// 界面为中文时使用简体中文字形，界面文字与字形一致；界面为英文时界面上没有汉字，文件中的
+/// 界面为中文时字形与界面文字的文字系统一致（简体或繁体）；界面为英文时界面上没有汉字，文件中的
 /// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
 pub(crate) fn cjk_language() -> Option<&'static str> {
-    match winc_i18n::locale() {
+    match current_locale() {
         winc_i18n::Locale::ZhCn => Some("zh-cn"),
+        winc_i18n::Locale::ZhHant => Some("zh-hant"),
         winc_i18n::Locale::EnUs => None,
     }
 }
@@ -624,17 +736,32 @@ pub(crate) fn standalone_at_launch<'a>(
     Some(standalone)
 }
 
+/// 只给出一个本机目录且有它上次的现场时，返回该目录，启动时恢复其现场。
+///
 /// 只给出本机的文件时，上次退出时开着、包含第一个文件的目录或项目文件（`State::last` 和
 /// `State::others` 中的一项，连同加入其中的附加目录）；有几个时取最里面的。没有时返回 `None`。
 ///
 /// 启动时打开它而不是单独打开文件，与已在运行时把文件交给开着所在目录的窗口一致。
 pub(crate) fn launch_home(state: &State, args: &cli::Args) -> Option<PathBuf> {
     use app::workspace::project::{is_project, project_folders};
+    if args.one_off() || args.add {
+        return None;
+    }
+    if let [target] = args.targets.as_slice()
+        && !winc_backend::is_remote(&target.path)
+        && winc_backend::fs::is_dir(&target.path)
+    {
+        if !args.diffs.is_empty() || !args.merges.is_empty() {
+            return None;
+        }
+        let folder = winc_editor::given_path(&target.path);
+        return state.session_for(&folder).map(|_| folder);
+    }
     let file = |path: &Path| {
         !winc_backend::is_remote(path) && !winc_backend::fs::is_dir(path) && !is_project(path)
     };
     let first = args.targets.first()?;
-    if args.one_off() || args.add || !args.targets.iter().all(|t| file(&t.path)) {
+    if !args.targets.iter().all(|t| file(&t.path)) {
         return None;
     }
     let real = winc::real_path(&first.path);

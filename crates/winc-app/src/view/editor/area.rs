@@ -1,11 +1,15 @@
-//! 文本区：当前行、选区、各行的内容（见 `line`、`gutter`）和合并冲突的标题。
+//! 文本区：当前行、选区、各行的内容（见 `line`、`gutter`）、行内诊断（见 `inline_diagnostics`）
+//! 和合并冲突的标题。
 //!
 //! 折叠或展开动画进行中按展开后的位置与高度绘制。
 
 mod gutter;
+mod inline_diagnostics;
 mod line;
+mod place;
 
 pub(in crate::view) use gutter::{blame_ages, draw_blame_cell};
+pub(super) use line::{collect_bracket_colors, supports_bracket_colorization};
 
 use cpui_render::Color;
 use winc_config::BracketGuides;
@@ -56,19 +60,42 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
     let rows = (layout.text.h / app.fonts.line_height).ceil() as usize
         + 1
         + motion_ref.map_or(0, |m| m.rows.len());
-    let segments = doc
+    let mut segments = doc
         .folds()
         .segments(first_row, rows, doc.text().line_count());
+    // 颜色色块改变所在行的宽度：有变化时按新的断行重新确定可见的行，新进入视口的行再扫描一次。折叠
+    // 动画中的折叠状态是临时换入的，不在其上重新断行，动画结束后再扫描。
+    let swatches = app.config.color_decorators != Some(false);
+    let passes = if motion_ref.is_none() { 2 } else { 0 };
+    for _ in 0..passes {
+        if !doc.update_swatches(&segments, swatches) {
+            break;
+        }
+        segments = (doc.folds()).segments(first_row, rows, doc.text().line_count());
+    }
     // CSV 按列对齐时需要每一列的起始位置。
     let tab_width = doc.tab_width(app.editor.tab_width);
     let columns = doc.columns(tab_width);
     let origin_x = layout.text.x + pad - doc.scroll_x;
     let span = (origin_x, layout.text.right(), app.metrics.cell);
-    let read_cap = line_read_cap(doc, columns.is_some(), span, (layout.text.x, tab_width));
-    // 括号对解析只在需要绘制引导线时构建，每帧最多分析 `BRACKET_BUDGET` 行；大文件不解析，
-    // 也不绘制引导线。
+    let read_cap = line_read_cap(
+        doc,
+        columns.is_some(),
+        &segments,
+        span,
+        (layout.text.x, tab_width),
+    );
+    // 括号对解析在开启彩虹括号（非纯文本/Markdown/CSV）或括号对引导线时构建，每帧最多分析
+    // `BRACKET_BUDGET` 行；大文件及超过 `BRACKET_MAX_BYTES` 的文件不构建全文括号树。
     let vertical_guides = app.config.bracket_pair_guides.unwrap_or_default();
-    if vertical_guides == BracketGuides::Off || doc.is_large() {
+    let colorize_brackets = app.config.bracket_pair_colorization != Some(false)
+        && line::supports_bracket_colorization(doc);
+    let need_brackets = colorize_brackets || vertical_guides != BracketGuides::Off;
+    let within_bracket_limit = doc
+        .text()
+        .rope()
+        .is_some_and(|r| r.len_bytes() <= BRACKET_MAX_BYTES);
+    if !need_brackets || !within_bracket_limit {
         doc.clear_brackets();
     } else {
         app.caches.highlight_pending |= doc.update_brackets(tab_width, BRACKET_BUDGET);
@@ -137,7 +164,9 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             && !app.markdown_focused()
             && app.bars.search.document() == Some(doc.id);
 
-        let selection = doc.selection;
+        // 组字只改变这一帧的显示。提交时仍由编辑命令替换原选区，取消时无需恢复文档。
+        let replacing = app.preedit_selection(doc);
+        let selection = replacing.map_or(doc.selection, |sel| Selection::point(sel.from()));
         // Vim 的可视模式下光标画在选区的光标一端所含的字符上。
         let vim_caret = app.vim_caret();
         let caret = vim_caret.map_or(selection.head, |(pos, _)| pos);
@@ -222,6 +251,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             active_pairs: &active_pairs,
             foldable: &foldable,
             selection,
+            replacing,
             extra: &extra,
             caret_line,
             caret_col,
@@ -256,6 +286,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         screen.draw_conflict_tints(frame, &conflicts);
         screen.draw_merge_tints(frame);
         screen.draw_open_hunk(frame);
+        screen.draw_diagnostic_tints(frame);
         screen.draw_current_lines(frame);
         screen.draw_selections(frame);
         screen.draw_rulers(frame);
@@ -267,7 +298,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             Rect::new(layout.editor.x, top, layout.editor.w, h.max(0.0))
         });
         // 专注模式：光标所在段落以外的行画得淡一些。
-        let at = doc.selection.head;
+        let at = selection.head;
         let focus = (app.focus == Focus::Editor)
             .then(|| text.rope())
             .flatten()
@@ -396,6 +427,7 @@ struct Screen<'a> {
     foldable: &'a [usize],
     /// 主选区，以及位于可见范围内的其余选区和光标（行，列）。
     selection: Selection,
+    replacing: Option<Selection>,
     extra: &'a [Selection],
     caret_line: usize,
     caret_col: usize,
@@ -413,11 +445,11 @@ struct Screen<'a> {
     /// 与 `HEAD` 比较得到的改动，以及改动卡片打开的一处。
     hunks: &'a [LineHunk],
     open: Option<usize>,
-    /// 逐行追溯、追溯栏的宽度、最旧和最新的提交时间、当前时间（Unix 秒），以及鼠标所指的
-    /// 提交（`commits` 中的位置）。
+    /// 逐行追溯、追溯栏的宽度、最旧和最新的提交时间，以及鼠标所指的提交（`commits` 中的位置）。
     blame: Option<&'a Blame>,
     blame_w: f32,
     ages: Option<(i64, i64)>,
+    /// 当前的 Unix 秒：追溯栏写「多久之前」时用。
     now: i64,
     blame_hover: Option<u32>,
     /// 当前行追溯：光标所在的行和要写在行尾的说明。
@@ -457,6 +489,7 @@ struct HorizontalGuide {
 /// 逐行绘制时复用的缓冲区，以及从各行收集的结果。
 struct Scratch {
     chars: Vec<char>,
+    composing: Vec<char>,
     /// 按列对齐时各字符的单元格位置和所属的列。
     cells: Vec<usize>,
     fields: Vec<usize>,
@@ -484,6 +517,8 @@ struct Scratch {
     inlay_hits: Vec<crate::app::hits::InlayHit>,
     /// 逐行复用：本行标为未使用的诊断覆盖的列（相对 `Row::chars`），升序且互不重叠。
     faded: Vec<Range<usize>>,
+    /// 逐行复用：本行彩虹括号的列（相对 `Row::chars`）与颜色，按列升序。
+    bracket_colors: Vec<(usize, Color)>,
     /// 当前文档可用的快速修复按钮。
     lsp_actions: Option<Rect>,
     /// 主光标的位置；输入法候选框跟随该位置。
@@ -508,6 +543,7 @@ impl Scratch {
     fn new() -> Self {
         Self {
             chars: Vec::with_capacity(256),
+            composing: Vec::new(),
             cells: Vec::new(),
             fields: Vec::new(),
             tokens: Vec::with_capacity(32),
@@ -523,6 +559,7 @@ impl Scratch {
             lsp_hits: Vec::new(),
             inlay_hits: Vec::new(),
             faded: Vec::new(),
+            bracket_colors: Vec::new(),
             lsp_actions: None,
             ime_cursor: None,
             caret: CaretDraw::default(),
@@ -558,7 +595,6 @@ struct Row<'r> {
     /// 行号、书签、折叠箭头在行号栏中的顶边和基线（见 `Screen::draw_line`）。
     gutter_y: f32,
     gutter_baseline: f32,
-    slice: RopeSlice<'r>,
     /// 整行的开头部分，用于计算缩进。
     head: RopeSlice<'r>,
     /// 绘制的字符（过长的行只取开头部分），以及是否已截断。
@@ -572,11 +608,13 @@ struct Row<'r> {
     aligned: Option<(&'r [usize], &'r [usize], char)>,
     /// 各字符之前内联提示的虚拟宽度；按窗口读取的长行和截断的行没有提示。
     gaps: text::Gaps<'r>,
+    /// 组字前同列的内联提示宽度，以及已计入 `gaps` 的组字排版。
+    preedit: Option<(usize, PreeditLayout)>,
     /// 本行是否已折叠。
     collapsed: bool,
-    /// 第 `i` 项是 `chars` 的前 `i` 个字符末尾所在的单元格（含 `base` 和内联提示，不含第 `i` 列
-    /// 之前的提示）；首次使用时计算（见 `Screen::place`），一行中的标记无论多少只计算一次。
-    prefix: std::cell::OnceCell<Vec<usize>>,
+    /// 各段首次查询时建立位置表，单段行无需分配段索引。
+    prefix: std::cell::OnceCell<text::RowX>,
+    following: Vec<std::cell::OnceCell<text::RowX>>,
 }
 
 impl Row<'_> {
@@ -742,11 +780,11 @@ impl Screen<'_> {
         }
     }
 
-    /// 绘制长行参考线（`editor.rulers`）：第 N 列之后的竖线，位于文字的下层，颜色同光标所在
-    /// 代码块的缩进参考线。
+    /// 绘制长行参考线（`editor.rulers`，没有设置时取语言的编辑器默认值）：第 N 列之后的竖线，
+    /// 位于文字的下层，颜色同光标所在代码块的缩进参考线。
     fn draw_rulers(&self, frame: &mut Frame<'_>) {
         let color = self.app.palette.indent_guide_active;
-        for &column in &self.app.config.editor_rulers {
+        for &column in crate::app::rulers(&self.app.config, self.doc) {
             let x = (self.origin_x + column as f32 * self.cell).round();
             let line = Rect::new(x, self.text_rect.y, 1.0, self.text_rect.h);
             frame.rect_clipped(line, 0.0, color, self.text_rect);

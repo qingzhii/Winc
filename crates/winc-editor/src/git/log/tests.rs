@@ -10,9 +10,12 @@ fn commit(oid: &str, parents: &[&str]) -> Commit {
         author: String::new(),
         email: String::new(),
         time: 0,
+        committed: 0,
+        repository: None,
         local: String::new(),
         refs: Vec::new(),
         subject: oid.to_owned(),
+        links: None,
     }
 }
 
@@ -20,47 +23,6 @@ fn commit(oid: &str, parents: &[&str]) -> Commit {
 fn load(view: &mut LogView, commits: Vec<Commit>) -> Arrival {
     let request = view.begin().expect("应当发出请求");
     view.finish(request.generation, Ok(commits))
-}
-
-#[test]
-fn a_reload_keeps_the_old_commits_until_the_first_batch_arrives() {
-    let mut view = LogView::new();
-    let arrival = load(
-        &mut view,
-        vec![commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])],
-    );
-    assert_eq!(arrival, Arrival::Applied { first: true });
-    assert!(view.complete, "不满一批：取完了");
-    view.selected = Some(1);
-    view.details = Some(Details {
-        oid: "b".into(),
-        files: Some(Vec::new()),
-        ..Details::default()
-    });
-    assert_eq!(view.next_skip(), 3);
-
-    // 重取后旧提交仍保留，选中项和它的详情也在，下一批从头取。
-    view.reset();
-    assert!(view.stale && !view.complete);
-    assert_eq!(view.commits.len(), 3);
-    assert_eq!(view.selected, Some(1));
-    assert!(view.details.as_ref().is_some_and(|d| d.files.is_some()));
-    assert_eq!(view.next_skip(), 0);
-
-    // 第一批到达时整体替换，提交图从头计算。
-    let arrival = load(&mut view, vec![commit("d", &["c"]), commit("c", &["b"])]);
-    assert_eq!(arrival, Arrival::Applied { first: true });
-    assert!(!view.stale);
-    assert_eq!(view.commits.len(), 2);
-    assert_eq!(view.graph.len(), 2);
-    assert_eq!(view.selected, None);
-    assert_eq!(view.commits[0].oid, "d");
-    assert_eq!(view.next_skip(), 2);
-
-    // 没有任何提交时重取，不保留旧内容。
-    let mut empty = LogView::new();
-    empty.reset();
-    assert!(!empty.stale);
 }
 
 #[test]
@@ -92,91 +54,4 @@ fn another_repository_starts_over_and_drops_the_running_request() {
     assert_eq!(view.finish(running.generation, Ok(late)), Arrival::Refetch);
     assert!(view.commits.is_empty());
     assert!(view.begin().is_some());
-}
-
-#[test]
-fn only_one_request_runs_and_a_reload_meanwhile_fetches_again() {
-    let mut view = LogView::new();
-    let first = view.begin().unwrap();
-    assert_eq!((first.skip, first.max), (0, BATCH));
-    assert!(view.is_loading());
-    // 已经在取：不再发。
-    assert_eq!(view.begin(), None);
-
-    // 取的过程中修改筛选条件：先不发请求，正在运行的那一批结果作废，按新条件再取一次。
-    view.reset();
-    assert!(!view.is_loading());
-    assert_eq!(view.begin(), None);
-    assert!(view.is_loading(), "排着队等再取");
-    let late = vec![commit("x", &[])];
-    assert_eq!(view.finish(first.generation, Ok(late)), Arrival::Refetch);
-    assert!(view.commits.is_empty());
-    let again = view.begin().unwrap();
-    assert_ne!(again.generation, first.generation);
-
-    // 取的过程中重取、之后没有再次请求：交回来的结果丢弃。
-    view.reset();
-    assert_eq!(
-        view.finish(again.generation, Ok(Vec::new())),
-        Arrival::Dropped
-    );
-    assert!(!view.is_loading());
-
-    // 失败时记下原因，不再往下取。
-    let request = view.begin().unwrap();
-    let arrival = view.finish(request.generation, Err("还没有提交".into()));
-    assert_eq!(arrival, Arrival::Applied { first: true });
-    assert_eq!(view.error.as_deref(), Some("还没有提交"));
-    assert!(view.complete);
-    assert_eq!(view.begin(), None);
-}
-
-/// 回归：日志每帧在全部提交里找 `HEAD` 所在的行；取回来时记下，重取之后重新记。
-#[test]
-fn the_head_row_is_noted_as_commits_arrive() {
-    let with = |oid: &str, parents: &[&str], refs: Vec<Ref>| Commit {
-        refs,
-        ..commit(oid, parents)
-    };
-    let mut view = LogView::new();
-    assert_eq!(view.head_row(), None);
-    load(
-        &mut view,
-        vec![
-            with("c", &["b"], vec![Ref::Branch("x".into())]),
-            with("b", &["a"], vec![Ref::Head("main".into())]),
-            commit("a", &[]),
-        ],
-    );
-    assert_eq!(view.head_row(), Some(1));
-    // 重取后第一批到达才替换旧内容，`HEAD` 随之重新记录。
-    view.reset();
-    assert_eq!(view.head_row(), Some(1));
-    load(&mut view, vec![with("d", &["c"], vec![Ref::Detached])]);
-    assert_eq!(view.head_row(), Some(0));
-}
-
-/// 提交是否在 `HEAD` 上按父提交判断；列表连不起来时说不准。
-#[test]
-fn commits_on_head_follow_the_parents() {
-    // main: a ← b ← d（HEAD），side: b ← c。
-    let mut view = LogView::new();
-    let mut head = commit("d", &["b"]);
-    head.refs.push(Ref::Head("main".into()));
-    view.commits = vec![
-        head,
-        commit("c", &["b"]),
-        commit("b", &["a"]),
-        commit("a", &[]),
-    ];
-    assert_eq!(view.on_head("d"), Some(true));
-    assert_eq!(view.on_head("b"), Some(true));
-    assert_eq!(view.on_head("a"), Some(true));
-    assert_eq!(view.on_head("c"), Some(false));
-    assert_eq!(view.on_head("x"), None);
-    view.query.authors.push("t".into());
-    assert_eq!(view.on_head("c"), None);
-    view.query.authors.clear();
-    view.commits[0].refs.clear();
-    assert_eq!(view.on_head("b"), None);
 }

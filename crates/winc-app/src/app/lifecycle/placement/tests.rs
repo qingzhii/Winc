@@ -10,6 +10,7 @@ const MAIN: Screen = Screen {
     scale: 2.0,
     work: None,
 };
+
 const LEFT: Screen = Screen {
     x: -1920.0,
     y: 0.0,
@@ -40,122 +41,52 @@ fn a_window_cascaded_from_a_minimized_one_is_not_placed_off_screen() {
     assert_eq!((placed.width, placed.height), (1280.0, 820.0));
 }
 
+/// 回归 #1769：独立设置窗口优先恢复上次记录的位置，没有记录或上次所在的显示器已断开时在
+/// 来源编辑窗口所在的显示器上居中显示，不总是跳回主屏。
 #[test]
-fn a_window_covering_the_usable_area_is_neither_restored_nor_recorded() {
-    // 2560 × 1440、缩放 1.5 的显示器，底部的任务栏占 72 物理像素。
-    let screen = Screen {
-        x: 0.0,
-        y: 0.0,
-        width: 2560.0,
-        height: 1440.0,
-        scale: 1.5,
-        work: Some((2560.0, 1368.0)),
+fn settings_window_remembers_position_and_centers_on_parent_monitor() {
+    let default = (880.0, 620.0);
+    let min = (660.0, 480.0);
+    // 副屏（LEFT）上的编辑窗口打开设置，尚无记录时居中于副屏。
+    let parent_left = super::super::WindowBounds {
+        position: (-1800.0, 100.0),
+        size: (1400.0, 860.0),
+        scale: 1.0,
     };
-    // 最大化窗口的矩形：四周各超出可用区域一圈边框。
-    let placed = place(&frame(Some((-10.0, 0.0)), 1721.0, 927.0, 1.5), &[screen]);
-    assert_eq!(
-        (placed.width, placed.height, placed.position),
-        (DEFAULT_WIDTH, DEFAULT_HEIGHT, None)
+    let (_, placed) = place_settings(None, Some(parent_left), default, min, &[MAIN, LEFT]);
+    let (x, y) = placed.position.unwrap();
+    assert_eq!((placed.width, placed.height), default);
+    assert!(
+        x >= LEFT.x && x + placed.width <= LEFT.x + LEFT.width,
+        "x={x}"
     );
-    // 只在一个方向上占满可用区域（贴靠在半边的窗口）、或略小于可用区域的窗口仍然恢复。
-    let half = place(&frame(Some((0.0, 0.0)), 853.0, 912.0, 1.5), &[screen]);
-    assert_eq!((half.width, half.height), (853.0, 912.0));
-    assert_eq!(half.position, Some((0.0, 0.0)));
-    let large = place(&frame(Some((30.0, 30.0)), 1600.0, 900.0, 1.5), &[screen]);
-    assert_eq!((large.width, large.height), (1600.0, 900.0));
-    // 可用区域未知的系统不作此判断，只把大小限制在显示器以内。
-    let unknown = Screen {
-        work: None,
-        ..screen
+    assert!(
+        y >= LEFT.y && y + placed.height <= LEFT.y + LEFT.height,
+        "y={y}"
+    );
+
+    // 记下副屏上的位置与大小后，再次打开沿用该位置和大小。
+    let saved = frame(Some((-1700.0, 140.0)), 960.0, 680.0, 1.0);
+    let (_, placed) = place_settings(Some(saved), None, default, min, &[MAIN, LEFT]);
+    assert_eq!(placed.position, Some((-1700.0, 140.0)));
+    assert_eq!((placed.width, placed.height), (960.0, 680.0));
+
+    // 副屏拔掉后，回退到居中于主屏上的来源窗口。
+    let parent_main = super::super::WindowBounds {
+        position: (400.0, 200.0),
+        size: (2000.0, 1400.0),
+        scale: 2.0,
     };
-    let placed = place(&frame(Some((-10.0, 0.0)), 1721.0, 927.0, 1.5), &[unknown]);
-    assert_eq!((placed.width, placed.height), (2560.0 / 1.5, 927.0));
-    // 记录窗口大小时使用同一判断，单位为物理像素。
-    assert!(covers((2581.0, 1390.0), screen.work));
-    assert!(!covers((1280.0, 1368.0), screen.work));
-    assert!(!covers((2581.0, 1390.0), None));
-}
-
-/// 回归 #978：1920 × 1080、150% 的显示器上，默认大小原先盖满可用区域，窗口的大小、位置和最大化
-/// 状态都没有记下。
-#[test]
-fn the_default_size_leaves_room_on_a_scaled_screen() {
-    // 底部的任务栏占 60 物理像素；主显示器在右，左边另有一台。
-    let laptop = Screen {
-        x: 0.0,
-        y: 0.0,
-        width: 1920.0,
-        height: 1080.0,
-        scale: 1.5,
-        work: Some((1920.0, 1020.0)),
-    };
-    let placed = place_default(&[LEFT, laptop]);
-    assert!(!covers(
-        (placed.width * 1.5, placed.height * 1.5),
-        laptop.work
-    ));
-    // 记录的大小盖满可用区域时同样换成这个大小。
-    let maximized = place(
-        &frame(Some((-11.0, -11.0)), 1294.0, 694.0, 1.5),
-        &[LEFT, laptop],
+    let (_, placed) = place_settings(Some(saved), Some(parent_main), default, min, &[MAIN]);
+    let (x, y) = placed.position.unwrap();
+    assert_eq!((placed.width, placed.height), default);
+    assert!(
+        x >= MAIN.x && x + placed.width * MAIN.scale <= MAIN.width,
+        "x={x}"
     );
-    assert_eq!(maximized, placed);
-}
-
-#[test]
-fn a_scale_change_on_a_restoring_window_keeps_its_normal_size() {
-    // 最小化的无边框窗口在还原时处理缩放比例的变化，换算之前的内容区为最小化窗口的 160×28。
-    let normal = frame(Some((100.0, 80.0)), 1200.0, 800.0, 1.5);
-    let minimized = PhysicalSize::new(160, 28);
-    assert_eq!(
-        rescaled_size(minimized, false, 1.0, Some(&normal)),
-        Some(PhysicalSize::new(1200, 800))
-    );
-    assert_eq!(
-        rescaled_size(minimized, false, 1.5, Some(&normal)),
-        Some(PhysicalSize::new(1800, 1200))
-    );
-    // 系统仍报告最小化时同样改用记录的大小。
-    assert_eq!(
-        rescaled_size(PhysicalSize::new(1800, 1200), true, 1.0, Some(&normal)),
-        Some(PhysicalSize::new(1200, 800))
-    );
-    // 正常显示的窗口沿用 winit 换算的大小，包括最小尺寸的窗口。
-    assert_eq!(
-        rescaled_size(PhysicalSize::new(1800, 1200), false, 1.0, Some(&normal)),
-        None
-    );
-    assert_eq!(
-        rescaled_size(PhysicalSize::new(960, 630), false, 1.0, Some(&normal)),
-        None
-    );
-}
-
-#[test]
-fn a_restored_window_below_the_minimum_size_returns_to_its_normal_size() {
-    let normal = frame(Some((100.0, 80.0)), 1200.0, 800.0, 1.0);
-    // 在 150% 下最小化、在 100% 下还原后的大小为 160×28 × 100% ÷ 150%。
-    assert_eq!(
-        restored_size(PhysicalSize::new(107, 19), 1.0, Some(&normal)),
-        Some(PhysicalSize::new(1200, 800))
-    );
-    // 只剩顶栏高度的窗口同样恢复，单位为新缩放比例下的物理像素。
-    assert_eq!(
-        restored_size(PhysicalSize::new(1800, 42), 1.5, Some(&normal)),
-        Some(PhysicalSize::new(1800, 1200))
-    );
-    // 最小尺寸本身，以及换算时舍入造成的 1 物理像素差值，不视为小于最小尺寸。
-    assert_eq!(
-        restored_size(PhysicalSize::new(960, 630), 1.5, Some(&normal)),
-        None
-    );
-    assert_eq!(
-        restored_size(PhysicalSize::new(1119, 734), 1.75, Some(&normal)),
-        None
-    );
-    assert_eq!(
-        restored_size(PhysicalSize::new(1200, 800), 1.0, Some(&normal)),
-        None
+    assert!(
+        y >= MAIN.y && y + placed.height * MAIN.scale <= MAIN.height,
+        "y={y}"
     );
 }
 

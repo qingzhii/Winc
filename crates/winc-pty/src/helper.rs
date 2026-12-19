@@ -36,6 +36,12 @@ const READ_CHUNK: usize = 64 << 10;
 ///
 /// 取自调参：刷屏的终端每轮最多占 16 次读（见 [`READ_CHUNK`]）。
 const READ_BUDGET: usize = 1 << 20;
+/// 每轮循环里没有帧额度的终端最多读的字节数（字节）。
+///
+/// 没有额度的终端（后台标签，或者帧还在途中）的输出不会马上显示，每轮只处理很少的量，几个终端
+/// 同时刷屏时一轮很快结束，前台终端的输出和主程序的消息不必等它们。
+#[cfg(unix)]
+const BACKGROUND_BUDGET: usize = 8 << 10;
 /// 待写进伪终端的字节上限（字节），16 MiB。
 ///
 /// shell 不读输入时，再来的输入（粘贴、按键、对查询的回答）一律丢弃，内存占用不会持续增长。
@@ -248,7 +254,7 @@ impl Helper {
         let mut ended = Vec::new();
         for (&id, tab) in &mut self.tabs {
             if !tab.eof {
-                read_output(tab, &mut self.buf);
+                read_output(tab, &mut self.buf, READ_BUDGET);
                 if tab.eof {
                     ended.push(id);
                 }
@@ -313,12 +319,18 @@ impl Helper {
         }
         for (fd, id) in fds[2..].iter().zip(ids) {
             if let Some(tab) = self.tabs.get_mut(&id) {
-                let readable = fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
-                if readable || !tab.unfed.is_empty() {
-                    read_output(tab, &mut self.buf);
-                }
+                // 输入先于输出：写给 shell 的字节不排在这个终端的输出之后。
                 if fd.revents & libc::POLLOUT != 0 {
                     write_input(tab);
+                }
+                let readable = fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
+                if readable || !tab.unfed.is_empty() {
+                    let budget = if tab.credit {
+                        READ_BUDGET
+                    } else {
+                        BACKGROUND_BUDGET
+                    };
+                    read_output(tab, &mut self.buf, budget);
                 }
             }
         }
@@ -446,20 +458,13 @@ impl Helper {
                 id: request,
                 start,
                 end,
-            } => {
-                if let Some(tab) = self.tabs.get(&id) {
-                    let (start, lines) = tab.term.history(start, end);
-                    for (start, lines, more) in history_chunks(start, lines) {
-                        self.send(&FromHelper::History {
-                            tab: id,
-                            id: request,
-                            start,
-                            lines,
-                            more,
-                        });
-                    }
-                }
-            }
+            } => self.send_lines(id, request, |term| term.history(start, end)),
+            ToHelper::Output {
+                tab: id,
+                id: request,
+                start,
+                end,
+            } => self.send_lines(id, request, |term| term.lines_between(start, end)),
             ToHelper::Clear { tab } => {
                 if let Some(tab) = self.tabs.get_mut(&tab) {
                     tab.term.clear();
@@ -594,6 +599,7 @@ impl Helper {
             cwd,
             env: &env,
             size,
+            inherit_cursor: !replay.is_empty() || !banner.is_empty(),
         };
         match Pty::spawn(&command) {
             Ok(pty) => {
@@ -604,7 +610,11 @@ impl Helper {
                 );
                 term.resize(size);
                 term.set_theme(self.theme);
-                term.feed(replay);
+                #[cfg(windows)]
+                let repaints = pty.repaints_on_resize();
+                #[cfg(not(windows))]
+                let repaints = false;
+                restore_output(&mut term, replay, repaints);
                 term.feed(banner);
                 if let Some(nonce) = nonce {
                     term.set_nonce(nonce);
@@ -651,7 +661,7 @@ impl Helper {
             let Some(pty) = &tab.pty else { continue };
             if let Some(code) = pty.try_wait() {
                 // 先把剩下的输出读完再报退出。
-                read_output(tab, buf);
+                read_output(tab, buf, READ_BUDGET);
                 if tab.banner {
                     tab.term.feed(format!("\x1b]133;D;{code}\x07").as_bytes());
                 }
@@ -719,6 +729,28 @@ impl Helper {
                 }
                 tab.stopping = None;
             }
+        }
+    }
+
+    /// 回答取行的请求 `request`：`read` 从标签 `id` 的终端读出第一行的行号和各行。
+    fn send_lines(
+        &mut self,
+        id: u16,
+        request: u32,
+        read: impl FnOnce(&Terminal) -> (u64, Vec<Line>),
+    ) {
+        let Some(tab) = self.tabs.get(&id) else {
+            return;
+        };
+        let (start, lines) = read(&tab.term);
+        for (start, lines, more) in history_chunks(start, lines) {
+            self.send(&FromHelper::History {
+                tab: id,
+                id: request,
+                start,
+                lines,
+                more,
+            });
         }
     }
 
@@ -947,12 +979,12 @@ fn pollfd(fd: i32, events: libc::c_short) -> libc::pollfd {
 /// 约五百屏的写入，再小则核对的次数增多。
 const FEED_PIECE: usize = 4 << 10;
 
-/// 把 `bytes` 一段一段交给终端仿真 `term`，这一轮的工作量 `total` 达到 [`READ_BUDGET`] 时
+/// 把 `bytes` 一段一段交给终端仿真 `term`，这一轮的工作量 `total` 达到 `budget` 时
 /// 停下，返回交出去的字节数。工作量是字节数加上重复序列写入的格数。
-fn feed(term: &mut Terminal, bytes: &[u8], total: &mut usize) -> usize {
+fn feed(term: &mut Terminal, bytes: &[u8], total: &mut usize, budget: usize) -> usize {
     let mut fed = 0;
     for piece in bytes.chunks(FEED_PIECE) {
-        if *total >= READ_BUDGET {
+        if *total >= budget {
             break;
         }
         term.feed(piece);
@@ -962,33 +994,35 @@ fn feed(term: &mut Terminal, bytes: &[u8], total: &mut usize) -> usize {
     fed
 }
 
-/// 把伪终端里现有的输出交给终端仿真，读到结尾时标记 [`Tab::eof`]。
-fn read_output(tab: &mut Tab, buf: &mut [u8]) {
-    if feed_output(tab, buf) {
+/// 把伪终端里现有的输出交给终端仿真，一轮的工作量最多 `budget`，读到结尾时标记 [`Tab::eof`]。
+fn read_output(tab: &mut Tab, buf: &mut [u8], budget: usize) {
+    if feed_output(tab, buf, budget) {
         // 没人读了，没写进去的输入也不用再写；不再放进 poll，避免反复报告挂断。
         tab.eof = true;
         tab.input.clear();
     }
 }
 
-/// 把伪终端里现有的输出交给终端仿真，一轮的工作量最多 [`READ_BUDGET`]；读到了还没处理的
+/// 把伪终端里现有的输出交给终端仿真，一轮的工作量最多 `budget`，读到了还没处理的
 /// 留在 [`Tab::unfed`]，下一轮先处理。返回是否读到了结尾。
-fn feed_output(tab: &mut Tab, buf: &mut [u8]) -> bool {
+fn feed_output(tab: &mut Tab, buf: &mut [u8], budget: usize) -> bool {
     let mut total = 0;
     if !tab.unfed.is_empty() {
         let pending = std::mem::take(&mut tab.unfed);
-        let fed = feed(&mut tab.term, &pending, &mut total);
+        let fed = feed(&mut tab.term, &pending, &mut total, budget);
         if fed < pending.len() {
             tab.unfed = pending[fed..].to_vec();
             return false;
         }
     }
     let Some(pty) = &tab.pty else { return false };
-    while total < READ_BUDGET {
-        match pty.read(buf) {
+    while total < budget {
+        // 一次读取不超过剩余的工作量，读到的输出基本都能在这一轮处理完，不必留到 `unfed`。
+        let want = (budget - total).clamp(FEED_PIECE, buf.len());
+        match pty.read(&mut buf[..want]) {
             Ok(0) => return true,
             Ok(n) => {
-                let fed = feed(&mut tab.term, &buf[..n], &mut total);
+                let fed = feed(&mut tab.term, &buf[..n], &mut total, budget);
                 tab.unfed.extend_from_slice(&buf[fed..n]);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -996,6 +1030,19 @@ fn feed_output(tab: &mut Tab, buf: &mut [u8]) -> bool {
         }
     }
     false
+}
+
+/// 把上次的输出 `replay` 写回新终端 `term`。
+///
+/// `repaints` 为真（Windows 系统的 ConPTY）时，伪终端按绝对位置从视口第一行起画提示符，因此把
+/// 写回的内容移入回滚缓冲，让屏幕和光标回到起点，否则提示符和之后的输入会盖在上次的输出上。
+/// Windows 发布版 ConPTY 通过 `PSEUDOCONSOLE_INHERIT_CURSOR` 查询并继承当前光标位置，Unix
+/// 伪终端天然从光标处继续输出，二者都保留写回内容在视口中。
+fn restore_output(term: &mut Terminal, replay: &[u8], repaints: bool) {
+    term.feed(replay);
+    if repaints && !replay.is_empty() {
+        term.feed(b"\x1b[2J\x1b[H");
+    }
 }
 
 /// 改尺寸：终端仿真和伪终端一起改。
@@ -1009,7 +1056,7 @@ fn resize(tab: &mut Tab, size: Size, buf: &mut [u8]) {
     #[cfg(not(windows))]
     let repaints = false;
     if repaints {
-        feed_output(tab, buf);
+        feed_output(tab, buf, READ_BUDGET);
         tab.term.resize_keeping_history(size);
     } else {
         tab.term.resize(size);
@@ -1116,6 +1163,8 @@ fn environment(env: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     ];
     // 集成脚本（以及 Windows 原生 shell 的环境加载）读取的设置。
     const SCRIPT_VARS: &[&[u8]] = &[b"WINC_PROMPT", b"WINC_PYTHON", b"WINC_PYTHON_ENV"];
+    // 开出终端的应用的地址，终端中的 `winc --wait` 据此交给它打开。
+    const OWNER: &[u8] = b"WINC_TERMINAL";
     const REPLACED: &[&[u8]] = &[
         b"TERM",
         b"COLORTERM",
@@ -1124,12 +1173,12 @@ fn environment(env: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     ];
     let mut env: Vec<_> = env
         .into_iter()
-        // winc 自己用的变量不给 shell；`SCRIPT_VARS` 留给集成脚本，脚本读完即删除。
+        // winc 自己用的变量不给 shell；`OWNER` 和 `SCRIPT_VARS` 除外，后者由集成脚本读完即删除。
         .filter(|(key, _)| {
             !REPLACED.contains(&&key[..])
                 && !SESSION.contains(&&key[..])
                 && !SESSION_PREFIXES.iter().any(|p| key.starts_with(p))
-                && (!key.starts_with(b"WINC_") || SCRIPT_VARS.contains(&&key[..]))
+                && (!key.starts_with(b"WINC_") || SCRIPT_VARS.contains(&&key[..]) || key == OWNER)
         })
         .collect();
     // 只声明编码的区域名：macOS 上是 `UTF-8`，其他系统上是 `C.UTF-8`。

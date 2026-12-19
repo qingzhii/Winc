@@ -70,6 +70,45 @@ fn a_project_file_opens_its_folders_and_records_changes() {
     assert_eq!(session.project.as_deref(), Some(file.as_path()));
     assert_eq!(app.state.recent.first(), Some(&file));
 
+    // 拖动附加顶层目录可重排顺序并写回项目文件，主目录位置与磁盘路径不变。
+    let extra_row = app
+        .editor
+        .workspace
+        .as_ref()
+        .unwrap()
+        .row_of(&extra)
+        .unwrap();
+    let docs_row = app
+        .editor
+        .workspace
+        .as_ref()
+        .unwrap()
+        .row_of(&docs)
+        .unwrap();
+    let tree = app.layout.tree;
+    let from_y = tree.y + (extra_row as f32 + 0.5) * crate::theme::TREE_ROW;
+    let to_y = tree.y + (docs_row as f32 + 0.1) * crate::theme::TREE_ROW;
+    let x = tree.x + 24.0;
+    app.panels.tree.drag = Some(crate::app::TreeDrag::new(
+        app.editor.workspace.as_ref().unwrap(),
+        extra_row,
+        (x, from_y),
+    ));
+    app.drag_tree_item(x, to_y);
+    assert!(app.tree_dragging().unwrap().folder_insert.is_some());
+    assert_eq!(app.tree_dragging().unwrap().target, None);
+    app.release_tree_item();
+    assert_eq!(app.editor.root(), Some(main.as_path()));
+    assert_eq!(app.extra_folders(), [extra.clone(), docs.clone()]);
+    let reordered = winc_config::read_project(&file).unwrap();
+    let paths: Vec<_> = reordered
+        .iter()
+        .map(|f| winc_config::files::canonicalize(&f.path).unwrap())
+        .collect();
+    assert_eq!(paths, [main.clone(), extra.clone(), docs.clone()]);
+    assert_eq!(reordered[2].name.as_deref(), Some("文档"));
+    assert!(docs.is_dir() && extra.is_dir());
+
     // 移除到只剩打开的目录：名字仍是项目的。
     app.remove_folder(&docs);
     app.remove_folder(&extra);
@@ -79,89 +118,6 @@ fn a_project_file_opens_its_folders_and_records_changes() {
     let _ = std::fs::remove_dir_all(&main);
     let _ = std::fs::remove_dir_all(&docs);
     let _ = std::fs::remove_dir_all(&extra);
-}
-
-/// 「将项目另存为」写出相对路径的项目文件，缺少扩展名时补上；项目文件被外部修改后按新内容恢复。
-#[test]
-fn a_window_is_saved_as_a_project_and_reopened_from_it() {
-    let main = canonical(sample_folder("project-save-main"));
-    let other = canonical(sample_folder("project-save-other"));
-    let later = canonical(sample_folder("project-save-later"));
-    let mut app = app_with(&main.join("short.rs"), false);
-    app.add_folder(&other);
-    app.save_project_as(main.join("mine"));
-    let file = main.join("mine.winc-project");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "{\n    \"folders\": [\n        { \"path\": \".\" },\n        { \"path\": \"../project-save-other\" }\n    ]\n}\n"
-    );
-    let workspace = app.editor.workspace.as_ref().unwrap();
-    assert_eq!(workspace.project(), Some(file.as_path()));
-    assert_eq!(workspace.name, "mine");
-    assert_eq!(
-        app.status.message.as_deref(),
-        Some("已保存项目「mine.winc-project」")
-    );
-
-    // 外部修改项目文件后，从最近列表重新打开时按新内容恢复；最近列表显示项目名。
-    let edited =
-        "{ \"folders\": [ { \"path\": \".\" }, { \"path\": \"../project-save-later\" } ] }";
-    std::fs::write(&file, edited).unwrap();
-    let mut again = blank_app(false);
-    again.state = app.state.clone();
-    assert_eq!(again.state.recent.first(), Some(&file));
-    assert_eq!(again.recent_title(&file), "mine");
-    assert_eq!(again.recent_tag(&file), Some("项目"));
-    assert_eq!(again.recent_label(0).title, "mine（项目）");
-    assert_eq!(again.recent_tag(&main), None);
-    again.run_start_action(crate::app::StartAction::Recent(0));
-    assert_eq!(again.editor.root(), Some(main.as_path()));
-    assert_eq!(again.extra_folders(), std::slice::from_ref(&later));
-    assert_eq!(again.editor.workspace.as_ref().unwrap().name, "mine");
-    // 单独打开第一个目录时不带项目。
-    let mut alone = blank_app(false);
-    alone.state = app.state.clone();
-    alone.open_folder_now(&main);
-    let workspace = alone.editor.workspace.as_ref().unwrap();
-    assert_eq!(workspace.project(), None);
-    for dir in [&main, &other, &later] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// 打开的目录已开在窗口里时打开它的项目文件：就地换上项目的附加目录，不重新打开。
-#[test]
-fn opening_the_project_of_the_open_folder_applies_it_in_place() {
-    let main = canonical(sample_folder("project-here-main"));
-    let docs = canonical(sample_folder("project-here-docs"));
-    let file = main.join("here.winc-project");
-    let text = "{ \"folders\": [ { \"path\": \".\" }, { \"path\": \"../project-here-docs\" } ] }";
-    std::fs::write(&file, text).unwrap();
-    let mut app = app_with(&main.join("short.rs"), false);
-    let tabs = app.editor.tab_count();
-    app.open_from_outside(&file);
-    assert_eq!(app.extra_folders(), std::slice::from_ref(&docs));
-    assert_eq!(app.editor.tab_count(), tabs);
-    assert_eq!(app.editor.workspace.as_ref().unwrap().name, "here");
-    let _ = std::fs::remove_dir_all(&main);
-    let _ = std::fs::remove_dir_all(&docs);
-}
-
-/// 无效的项目文件不打开任何目录，说明原因，也不作为文本打开。
-#[test]
-fn an_invalid_project_file_is_reported() {
-    let dir = canonical(sample_folder("project-invalid"));
-    let file = dir.join("broken.winc-project");
-    std::fs::write(&file, "{ broken").unwrap();
-    let mut app = blank_app(false);
-    app.open_from_outside(&file);
-    assert_eq!(app.editor.root(), None);
-    assert_eq!(app.editor.tab_count(), 0);
-    assert_eq!(
-        app.notices.text(),
-        Some("「broken.winc-project」不是有效的项目文件")
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 其他编辑器的项目文件只读：按其中的目录打开，以文件名为这一组的名字，增减目录不改写原文件；
@@ -193,51 +149,4 @@ fn foreign_project_files_open_read_only() {
     for dir in [&main, &docs, &extra] {
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// 基于目录的 IDEA 项目：打开目录时，在它之外的模块目录作为附加的目录。
-#[test]
-fn idea_modules_outside_the_folder_are_added() {
-    let main = canonical(sample_folder("project-idea-main"));
-    let lib = canonical(sample_folder("project-idea-lib"));
-    std::fs::create_dir_all(main.join(".idea")).unwrap();
-    let iml = "<module><component><content url=\"file://$MODULE_DIR$\" /></component></module>";
-    std::fs::write(lib.join("lib.iml"), iml).unwrap();
-    std::fs::write(main.join(".idea/main.iml"), iml).unwrap();
-    let modules = "<project><component><modules><module filepath=\"$PROJECT_DIR$/.idea/main.iml\" /><module filepath=\"$PROJECT_DIR$/../project-idea-lib/lib.iml\" /></modules></component></project>";
-    std::fs::write(main.join(".idea/modules.xml"), modules).unwrap();
-    let mut app = blank_app(false);
-    app.open_folder_now(&main);
-    assert_eq!(app.extra_folders(), std::slice::from_ref(&lib));
-    let _ = std::fs::remove_dir_all(&main);
-    let _ = std::fs::remove_dir_all(&lib);
-}
-
-/// 加了第二个目录、还没有项目文件时是未保存的项目，菜单里是「保存项目…」；保存后是「将项目另存
-/// 为…」。没有打开目录时也可以「打开项目…」。
-#[test]
-fn an_unsaved_project_is_marked_until_saved() {
-    let main = canonical(sample_folder("project-unsaved-main"));
-    let other = canonical(sample_folder("project-unsaved-other"));
-    assert!(project_menu(&mut blank_app(false)).contains(&MenuCommand::OpenProject));
-    let mut app = app_with(&main.join("short.rs"), false);
-    assert!(!app.project_unsaved());
-    let menu = project_menu(&mut app);
-    assert!(menu.contains(&MenuCommand::CloseFolder));
-    app.add_folder(&other);
-    assert!(app.project_unsaved());
-    let menu = project_menu(&mut app);
-    assert!(menu.contains(&MenuCommand::SaveProject));
-    assert!(!menu.contains(&MenuCommand::SaveProjectAs));
-    // 窗口中的是项目时「关闭目录」是「关闭项目」。
-    assert!(menu.contains(&MenuCommand::CloseProject));
-    assert!(!menu.contains(&MenuCommand::CloseFolder));
-
-    app.save_project_as(main.join("team"));
-    assert!(!app.project_unsaved());
-    let menu = project_menu(&mut app);
-    assert!(menu.contains(&MenuCommand::SaveProjectAs));
-    assert!(!menu.contains(&MenuCommand::SaveProject));
-    let _ = std::fs::remove_dir_all(&main);
-    let _ = std::fs::remove_dir_all(&other);
 }

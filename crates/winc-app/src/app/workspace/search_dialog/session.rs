@@ -1,5 +1,5 @@
-//! 结果标签在现场中的保存和恢复：「搜索」标签记查询和选项，书签标签记列出的文件；用法和定义的
-//! 标签不记。
+//! 结果标签在现场中的保存和恢复：「搜索」标签记查询和选项，书签标签记排在最前的文件。用法和
+//! 定义的标签不记。
 
 use std::path::PathBuf;
 
@@ -12,12 +12,12 @@ impl App {
     pub(crate) fn saved_result_kind(&self, tab: ResultTab) -> Option<AuxKind> {
         match tab {
             None => Some(AuxKind::Search),
-            Some(PlacesKind::Bookmarks) => self.pinned_bookmarks_file().map(|_| AuxKind::Bookmarks),
+            Some(PlacesKind::Bookmarks) => Some(AuxKind::Bookmarks),
             Some(_) => None,
         }
     }
 
-    /// 书签标签列出的是哪个文件的书签；没有书签标签或文件已关闭时为 `None`。
+    /// 书签标签中哪个文件的书签排在最前。没有书签标签、排在最前的文档已关闭或未命名时为 `None`。
     pub(crate) fn pinned_bookmarks_file(&self) -> Option<PathBuf> {
         let d = &self.search_dialog;
         let listed = match d.pinned {
@@ -26,8 +26,8 @@ impl App {
                 .find(|(kind, _)| *kind == PlacesKind::Bookmarks)
                 .and_then(|(_, list)| list.bookmarks.as_ref()),
         };
-        let (id, ..) = listed?;
-        self.editor.document(*id)?.path.clone()
+        let id = listed?.first?;
+        self.editor.document(id)?.path.clone()
     }
 
     /// 「搜索」标签的查询和选项；没有这个标签时为 `None`。
@@ -37,7 +37,7 @@ impl App {
             query: d.query.text().to_owned(),
             mask: d.mask.text().to_owned(),
             mask_on: d.mask_on,
-            in_dir: d.in_dir,
+            in_dir: d.scope == SearchScope::Directory,
             dir: d.dir.clone(),
             case_sensitive: d.case_sensitive,
             whole_word: d.whole_word,
@@ -47,10 +47,11 @@ impl App {
 
     /// 换成现场 `session` 中的结果标签（没有记录时全部关掉），各标签回到原来的一侧，都不显示。
     ///
-    /// 「搜索」标签第一次显示时才重新搜索；书签标签的文件已打开时恢复，显示时按文档的书签列出。
+    /// 「搜索」标签第一次显示时才重新搜索。书签标签显示时按工作区的书签列出，记下的文件已打开时
+    /// 它的书签排在最前。
     pub(in crate::app) fn restore_result_tabs(&mut self, session: Option<&AuxSession>) {
         self.list_results();
-        let bookmarks = session
+        let first = session
             .and_then(|s| s.bookmarks.as_deref())
             .and_then(|file| {
                 let mut docs = self.editor.documents.iter();
@@ -68,7 +69,13 @@ impl App {
         if let Some(s) = &session.search {
             d.query.set_text(&s.query);
             d.mask.set_text(&s.mask);
-            (d.mask_on, d.in_dir, d.dir) = (s.mask_on, s.in_dir, s.dir.clone());
+            d.mask_on = s.mask_on;
+            d.scope = if s.in_dir {
+                SearchScope::Directory
+            } else {
+                SearchScope::Project
+            };
+            d.dir = s.dir.clone();
             (d.case_sensitive, d.whole_word, d.regex) = (s.case_sensitive, s.whole_word, s.regex);
             d.engine.clear();
             d.rerun = true;
@@ -76,19 +83,20 @@ impl App {
         for &(kind, right) in &session.tabs {
             let tab = match kind {
                 AuxKind::Search if session.search.is_some() => None,
-                AuxKind::Bookmarks => match &bookmarks {
-                    // 版本号不会对上：显示时按文档的书签重新列出。
-                    Some(id) => {
-                        let list = Listed {
-                            places: Some(Places::bookmarks()),
-                            bookmarks: Some((*id, u64::MAX, Vec::new())),
-                            ..Listed::default()
-                        };
-                        d.pins.push((PlacesKind::Bookmarks, list));
-                        Some(PlacesKind::Bookmarks)
-                    }
-                    None => continue,
-                },
+                AuxKind::Bookmarks => {
+                    // 没有摘要：显示时按工作区的书签重新列出。
+                    let bookmarks = PinnedBookmarks {
+                        first,
+                        digest: None,
+                    };
+                    let list = Listed {
+                        places: Some(Places::bookmarks()),
+                        bookmarks: Some(bookmarks),
+                        ..Listed::default()
+                    };
+                    d.pins.push((PlacesKind::Bookmarks, list));
+                    Some(PlacesKind::Bookmarks)
+                }
                 _ => continue,
             };
             d.docked |= tab.is_none();

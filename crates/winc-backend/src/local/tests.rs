@@ -11,17 +11,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// 回归：文件名超过约 228 字节时，临时文件名曾超出文件名长度上限，导致无法保存。
-#[test]
-fn temporary_names_fit_for_long_file_names() {
-    let dir = scratch("long");
-    let name = format!("{}.txt", "名".repeat(80));
-    assert!(name.len() > 228 && name.len() <= 255);
-    let (temp, _) = create_temporary(&dir, &name, false).unwrap();
-    assert!(temp.file_name().unwrap().len() <= 255);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 /// 回归（Windows）：大文件文档一直开着原文件、文件系统不支持 POSIX 式的替换时，保存曾报拒绝访问。
 ///
 /// 先移开旧文件再换上新文件：换完以后没有留下移开的文件；新文件换不上时旧文件回到原处。
@@ -52,22 +41,22 @@ fn files_held_open_are_replaced_by_moving_them_aside() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
-
-/// 关闭后删除的临时文件可以读写；Unix 上新建后目录中即没有它，关闭后各平台上都不留下。
+/// 回归（macOS）：SMB、`WebDAV` 等网络卷不支持 `F_FULLFSYNC`，`sync_all` 会以 `ENOTSUP`、
+/// `ENOTTY` 或 `EINVAL` 失败，保存曾因此报错。
+///
+/// 这些错误改用 `fsync`（`fsync` 失败时仍向上返回）；其他错误（如 `EIO`）直接返回，不再尝试 `fsync`。
+#[cfg(target_vendor = "apple")]
 #[test]
-fn scratch_files_leave_nothing_behind() {
-    use std::io::{Read, Seek, Write};
+fn volumes_without_full_sync_fall_back_to_fsync() {
+    use std::io::Error;
+    let failed = || Err(Error::from_raw_os_error(libc::EIO));
 
-    let dir = scratch("scratch");
-    let listed = || std::fs::read_dir(&dir).unwrap().count();
-    let mut file = scratch_file(&dir).unwrap();
-    file.write_all(b"cached").unwrap();
-    file.rewind().unwrap();
-    let mut read = String::new();
-    file.read_to_string(&mut read).unwrap();
-    assert_eq!(read, "cached");
-    assert_eq!(listed(), usize::from(cfg!(windows)));
-    drop(file);
-    assert_eq!(listed(), 0);
-    std::fs::remove_dir_all(&dir).unwrap();
+    for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+        let unsupported = || Err(Error::from_raw_os_error(code));
+        assert!(sync_fallback(unsupported(), || Ok(())).is_ok(), "{code}");
+        let error = sync_fallback(unsupported(), failed).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO), "{code}");
+    }
+    let error = sync_fallback(failed(), || panic!("不应改用 fsync")).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
 }

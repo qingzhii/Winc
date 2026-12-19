@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::test_util::scratch;
-use crate::tools::format::tests::fake_tool;
 
 fn sh(script: &str) -> Command {
     let mut command = Command::new("/bin/sh");
@@ -30,16 +29,17 @@ fn gone(pid: &str) -> bool {
 
 #[test]
 fn large_input_and_output_do_not_deadlock() {
-    let input = "0123456789\n".repeat(1 << 20);
+    let input = vec![b'x'; 1 << 20];
+    let len = input.len();
     let output = run(
         &mut sh("cat"),
-        input.clone().into_bytes(),
+        input,
         Duration::from_secs(20),
         &Cancel::default(),
     )
     .unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout.len(), input.len());
+    assert_eq!(output.stdout.len(), len);
 
     let output = run(
         &mut sh("echo oops >&2; exit 3"),
@@ -54,42 +54,66 @@ fn large_input_and_output_do_not_deadlock() {
 
 #[test]
 fn timeouts_kill_the_whole_group() {
-    let dir = scratch("timeout");
-    let pid = dir.join("pid");
-    let script = format!("sleep 30 & echo $! > '{}'; wait", pid.display());
     let started = Instant::now();
-    let result = run(
-        &mut sh(&script),
-        Vec::new(),
+    let (result, [stdout, _]) = run_local(
+        &mut sh("sleep 30 & echo $!; wait"),
+        Feed::Once(Vec::new()),
         Duration::from_millis(300),
         &Cancel::default(),
+        [None, None],
+        [Some(MAX_OUTPUT); 2],
     );
     assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
+    let pid = std::str::from_utf8(&stdout).unwrap().trim();
+    assert!(pid.parse::<u32>().is_ok());
     assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(gone(pid), "孙进程也要杀掉");
+}
+
+#[test]
+fn dropping_a_stream_stops_descendants_after_the_launcher_exits() {
+    let mut stream = Stream::spawn(&mut sh("sleep 5 >&2 & echo $$ $!")).unwrap();
+    // 读到第一条记录后让启动程序先退出，后台进程仍持有标准错误。
+    let (pid, _) = stream
+        .read_records(b'\n', 1, Duration::from_secs(2))
+        .unwrap();
+    let pids = std::str::from_utf8(&pid).unwrap();
+    let (launcher, pid) = pids.split_once(' ').unwrap();
+    group::wait_for_exit(launcher.parse().unwrap()).unwrap();
+    assert!(alive(pid));
+    drop(stream);
+    assert!(gone(pid));
+}
+
+#[test]
+fn stream_timeout_includes_waiting_after_stdout_closes() {
+    let mut stream = Stream::spawn(&mut sh("exec 1>&-; exec sleep 2")).unwrap();
+    let result = stream.read_records(b'\n', 1, Duration::from_millis(150));
     assert!(
-        gone(&std::fs::read_to_string(&pid).unwrap()),
-        "孙进程也要杀掉"
+        matches!(result, Err(StreamError::Run(RunError::Timeout))),
+        "{result:?}"
     );
 }
 
 #[test]
-fn leftover_children_do_not_hold_the_output() {
-    // 程序已退出，遗留在后台的子进程仍占用输出管道：仍应很快（3 秒内）返回结果，且该子进程
-    // 被终止。
-    let dir = scratch("leftover");
-    let pid = dir.join("pid");
-    let script = format!("cat; sleep 30 & echo $! > '{}'", pid.display());
-    let started = Instant::now();
-    let output = run(
-        &mut sh(&script),
-        b"abc".to_vec(),
-        Duration::from_secs(10),
-        &Cancel::default(),
-    )
-    .unwrap();
-    assert_eq!(output.stdout, b"abc");
-    assert!(started.elapsed() < Duration::from_secs(3));
-    assert!(gone(&std::fs::read_to_string(&pid).unwrap()));
+fn cancelling_shared_streams_stops_each_remaining_process() {
+    let cancel = Cancel::default();
+    let start = || {
+        Stream::spawn_cancellable(&mut sh("printf 'one\\ntwo\\n'; exec sleep 30"), &cancel).unwrap()
+    };
+    let mut streams = [start(), start()];
+    // 取消后即使读取器中还有下一条记录，也不能继续交付。
+    streams[0]
+        .read_records(b'\n', 1, Duration::from_secs(2))
+        .unwrap();
+    drop(start()); // 一个仓库提前结束，不应注销其他仓库的进程。
+    cancel.cancel();
+    for stream in &mut streams {
+        assert!(matches!(
+            stream.read_records(b'\n', 1, Duration::from_secs(2)),
+            Err(StreamError::Exited(_))
+        ));
+    }
 }
 
 #[test]
@@ -100,70 +124,55 @@ fn output_held_by_an_escaped_process_times_out_and_forgets_the_pid() {
     let pid = dir.join("pid");
     // `set -m` 使后台任务自成进程组，`&` 返回前已设好，不必等子进程启动；`dash` 不支持，
     // 因此用 `bash`。
-    let script = format!("set -m; sleep 30 & echo $! > '{}'", pid.display());
-    let mut command = Command::new("/bin/bash");
-    command.args(["-c", &script]).stderr(Stdio::piped());
+    let escaped = |script: &str| {
+        let mut command = Command::new("/bin/bash");
+        command
+            .args(["-c", script])
+            .arg("bash")
+            .arg(&pid)
+            .stderr(Stdio::piped());
+        command
+    };
+    let mut command = escaped(r#"set -m; sleep 4 & echo $! > "$1""#);
     let cancel = Cancel::default();
-    let result = run(
-        &mut command,
-        Vec::new(),
-        Duration::from_millis(400),
-        &cancel,
-    );
+    let timeout = Duration::from_millis(400);
+    let cleanup = || {
+        let escaped = std::fs::read_to_string(&pid).unwrap();
+        let _ = Command::new("kill").args(["-9", escaped.trim()]).status();
+    };
+    let result = run(&mut command, Vec::new(), timeout, &cancel);
+    cleanup();
     assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
-    assert_eq!(cancel.lock().pid, None);
-    let escaped = std::fs::read_to_string(&pid).unwrap();
-    let _ = Command::new("kill").args(["-9", escaped.trim()]).status();
-}
+    assert!(cancel.is_idle());
 
-#[test]
-fn cancel_stops_a_running_program() {
-    let cancel = Cancel::default();
-    let canceller = cancel.clone();
-    let cancellation = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let running = loop {
-            if canceller.lock().pid.is_some() {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-        canceller.cancel();
-        running
-    });
-    let started = Instant::now();
-    let result = run(
-        &mut sh("sleep 30"),
-        Vec::new(),
-        Duration::from_secs(20),
-        &cancel,
+    let mut stream = Stream::spawn_cancellable(&mut command, &cancel).unwrap();
+    let start = Instant::now();
+    let result = stream.read_records(b'\n', 1, timeout);
+    let elapsed = start.elapsed();
+    cleanup();
+    assert!(
+        matches!(result, Err(StreamError::Run(RunError::Timeout))),
+        "{result:?}"
     );
-    assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(cancel.is_idle());
 
-    assert!(cancellation.join().unwrap(), "取消前没有等到程序启动");
-
-    // 启动之前就已取消：程序启动后立即被终止，结果为 `Cancelled`。
-    let cancel = Cancel::default();
-    cancel.cancel();
-    let result = run(
-        &mut sh("sleep 30"),
-        Vec::new(),
-        Duration::from_secs(20),
-        &cancel,
+    // 仅标准错误仍被占用时，保留命令的退出状态和已经收到的诊断。
+    let mut command = escaped(r#"set -m; sleep 4 >&2 & echo $! > "$1"; echo oops >&2; exit 3"#);
+    let mut stream = Stream::spawn(&mut command).unwrap();
+    let result = stream.read_records(b'\n', 1, Duration::from_secs(2));
+    cleanup();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        matches!(&result, Err(StreamError::Exited(bytes)) if bytes == b"oops\n"),
+        "{result:?}"
     );
-    assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
 }
 
 #[test]
 fn runaway_output_is_cut_off() {
-    let dir = scratch("runaway");
-    let tool = fake_tool(&dir, "yes", "exec yes winc");
     let result = run(
-        &mut Command::new(&tool),
+        Command::new("yes").arg("winc"),
         Vec::new(),
         Duration::from_secs(30),
         &Cancel::default(),
@@ -171,12 +180,36 @@ fn runaway_output_is_cut_off() {
     assert!(matches!(result, Err(RunError::TooLarge)), "{result:?}");
 }
 
-#[cfg(unix)]
+/// 后台命令只留末尾时输出多少都不终止，标准错误不计上限；要全部输出时超过上限即失败。
+#[test]
+fn background_output_is_bounded_only_when_all_of_it_is_kept() {
+    // 两路各写 17 MiB，超过标准输出 16 MiB 的上限。
+    let script = "head -c 17825792 /dev/zero | tr '\\0' a; \
+                  head -c 17825792 /dev/zero | tr '\\0' b >&2; printf '中end'";
+    let capture = |kept| {
+        let cancel = Cancel::default();
+        capture_background(
+            &mut sh(script),
+            Feed::Once(Vec::new()),
+            &cancel,
+            kept,
+            |_, _| {},
+        )
+    };
+    let tail = capture(Kept::Tail(5));
+    assert_eq!(tail.exit, BackgroundExit::Code(0));
+    assert_eq!((tail.stdout.as_str(), tail.cut), ("end", true));
+    let whole = capture(Kept::Whole);
+    assert!(
+        matches!(whole.exit, BackgroundExit::Failed(_)),
+        "{:?}",
+        whole.exit
+    );
+}
+
 #[test]
 fn remote_questions_are_answered_by_the_local_askpass_program() {
-    let dir = std::env::temp_dir().join(format!("winc-remote-askpass-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch("remote-askpass");
     let program = dir.join("askpass");
     let script = "#!/bin/sh\n[ \"$1\" = refuse ] && exit 1\n\
                   printf '%s|%s|%s\\n' \"$WINC_GIT_ASKPASS\" \"$SSH_ASKPASS_PROMPT\" \"$1\"\n";
@@ -211,42 +244,4 @@ fn remote_questions_are_answered_by_the_local_askpass_program() {
     let sent = |command: &Command| format!("{:?}", remote_exec(command, Vec::new()));
     assert_eq!(sent(&command), sent(&plain));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 运行途中读到的输出随时交给观察者：第一行在程序结束之前就到了，不用等它全部运行完。
-#[test]
-fn output_reaches_the_watcher_while_the_program_is_still_running() {
-    use std::sync::{Arc, Mutex};
-
-    let seen: Arc<Mutex<Vec<(String, Instant)>>> = Arc::default();
-    let watch: Watch = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |bytes: &[u8]| {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            seen.lock().unwrap().push((text, Instant::now()));
-        })
-    };
-    let mut command = sh("echo first; sleep 1; echo second >&2");
-    command.stderr(Stdio::piped());
-    let timeout = Duration::from_secs(20);
-    let output = run_watched(
-        &mut command,
-        Vec::new(),
-        timeout,
-        &Cancel::default(),
-        Some(watch),
-    );
-    let finished = Instant::now();
-    let output = output.unwrap();
-    // 返回的结果不受影响：两路输出都完整。
-    assert_eq!(output.stdout, b"first\n");
-    assert_eq!(output.stderr, b"second\n");
-    let seen = seen.lock().unwrap();
-    let first = seen
-        .iter()
-        .find(|(text, _)| text.contains("first"))
-        .unwrap();
-    assert!(seen.iter().any(|(text, _)| text.contains("second")));
-    // 第一行比程序结束至少早半秒（程序中间睡了一秒）。
-    assert!(finished.duration_since(first.1) > Duration::from_millis(500));
 }

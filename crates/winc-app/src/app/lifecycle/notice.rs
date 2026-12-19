@@ -16,11 +16,35 @@ pub(in crate::app) mod stack;
 use stack::Posted;
 pub use stack::{Logged, Notice, NoticeKey, Notices};
 
+/// 提示条上的可用操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoticeButton {
+    /// 首个操作。
+    Primary,
+    /// 第二个操作。
+    Secondary,
+    /// 移动服务器选项。
+    MoveOptions,
+}
+
 /// 点击提示条按钮后执行的操作。
 #[derive(Debug, Clone, PartialEq)]
 pub enum NoticeAction {
+    /// 打开配置文件并定位到问题所在的行列。
+    OpenConfig(PathBuf, usize, usize, Option<String>),
+    /// 查看服务器日志或重新启动该服务器。
+    LspFailure {
+        key: crate::app::lsp::ServerKey,
+        wake: u64,
+    },
     /// 启用提示中列出的服务器。
     EnableLsp(crate::app::lsp::ServerKey),
+    /// 在目标主机的终端中安装内置语言服务器。
+    InstallLsp {
+        install: Box<crate::app::lsp::Install>,
+        label: String,
+        enable_terminal: bool,
+    },
     /// 「查看输出」：在只读标签中打开格式化工具的完整输出。
     ShowOutput(String),
     /// 「安装方法」：在只读标签中打开各个格式化工具的安装说明。
@@ -37,6 +61,8 @@ pub enum NoticeAction {
     TrustGitRepository(PathBuf),
     /// 「重新连接」：重新连接远端主机并回到其上的目录。
     Reconnect(PathBuf),
+    /// 查看连接失败时收到的诊断。
+    ConnectionError(String),
     /// 「取消」：取消正在进行的到远端主机的连接。
     CancelConnect,
     /// 「取消」：取消文件树里正在进行的复制。
@@ -53,6 +79,31 @@ pub enum NoticeAction {
     VimKey(char),
     /// 「打开设置」：在设置中定位到该设置项。
     ShowSetting(Setting),
+    /// 「新建终端」：用于只对新终端生效的设置。
+    NewTerminal,
+    /// 「安装方法」：在浏览器中打开插件为需要的程序给出的 `https://` 页面。
+    OpenUrl(String),
+    /// 「允许」：允许当前项目开启用户已关闭的插件，参数为记录决定的键。
+    AllowProjectPlugin(std::path::PathBuf),
+    /// 「允许」：授予开发中的插件新声明的权限。
+    GrantPluginPermissions(
+        Box<(
+            crate::app::plugins::PluginApproval,
+            Vec<winc_config::plugin::Permission>,
+        )>,
+    ),
+    /// 「查看输出」：在只读标签中打开该插件后台命令的输出记录，参数为插件标识。
+    PluginLog(String),
+    /// 「查看跳过项」：在只读标签中打开导入快捷键时跳过的项列表。
+    ShowSkippedKeymap(String),
+    /// 「打开设置」：打开插件设置页并定位到该设置，参数为插件标识和设置的键。
+    ShowPluginSetting(Box<(String, String)>),
+    /// 「安装」：运行插件为需要的程序给出的安装命令，参数为命令的完整标识和 `https://` 页面。
+    /// 有页面时第二个按钮在浏览器中打开它。
+    InstallRequired {
+        command: String,
+        url: Option<String>,
+    },
 }
 
 /// 提示的种类，决定提示条左侧的图标和颜色。
@@ -75,20 +126,42 @@ impl NoticeAction {
         matches!(self, NoticeAction::CancelConnect | NoticeAction::CancelCopy)
     }
 
-    /// 按钮上显示的文字。
-    pub fn label(&self) -> &'static str {
+    /// 第二个按钮的文字，没有此按钮时返回空值。
+    pub(crate) fn secondary_label(&self) -> Option<&'static str> {
         match self {
+            Self::LspFailure { .. } => Some(t!("lsp-retry")),
+            Self::OpenConfig(..) => Some(t!("config-details")),
+            Self::InstallRequired { url: Some(_), .. } => Some(t!("workspace-notice-install")),
+            _ => None,
+        }
+    }
+
+    /// 按钮上显示的文字。
+    pub fn label(&self) -> &str {
+        match self {
+            NoticeAction::LspFailure { .. } => t!("lsp-show-log"),
+            NoticeAction::OpenConfig(..) => t!("config-open"),
             NoticeAction::EnableLsp(_) => t!("lsp-enable"),
-            NoticeAction::ShowOutput(_) | NoticeAction::GitOutput | NoticeAction::SvnOutput => {
+            NoticeAction::InstallLsp { label, .. } => label,
+            NoticeAction::ShowOutput(_)
+            | NoticeAction::GitOutput
+            | NoticeAction::SvnOutput
+            | NoticeAction::PluginLog(_) => {
                 t!("workspace-notice-show-output")
             }
-            NoticeAction::Install { .. } => t!("workspace-notice-install"),
+            NoticeAction::ShowSkippedKeymap(_) => t!("settings-keys-view-skipped"),
+            NoticeAction::InstallRequired { .. } => t!("settings-plugin-required-install"),
+            NoticeAction::Install { .. } | NoticeAction::OpenUrl(_) => {
+                t!("workspace-notice-install")
+            }
             NoticeAction::FormatSettings
             | NoticeAction::VimKey(_)
-            | NoticeAction::ShowSetting(_) => {
+            | NoticeAction::ShowSetting(_)
+            | NoticeAction::ShowPluginSetting(_) => {
                 t!("workspace-notice-open-settings")
             }
             NoticeAction::Reconnect(_) => t!("workspace-notice-reconnect"),
+            NoticeAction::ConnectionError(_) => t!("common-dialog-error-details"),
             NoticeAction::CancelConnect | NoticeAction::CancelCopy => {
                 t!("workspace-notice-cancel")
             }
@@ -97,6 +170,10 @@ impl NoticeAction {
             NoticeAction::SaveAsAdmin(_) => t!("workspace-save-admin"),
             NoticeAction::OpenProject(_) => t!("workspace-notice-open-project"),
             NoticeAction::TrustGitRepository(_) => t!("workspace-notice-trust-repository"),
+            NoticeAction::NewTerminal => t!("cmd-new-terminal"),
+            NoticeAction::GrantPluginPermissions(_) | NoticeAction::AllowProjectPlugin(_) => {
+                t!("settings-plugin-allow")
+            }
         }
     }
 }
@@ -242,6 +319,29 @@ impl App {
         });
     }
 
+    /// 显示提示，`detail` 是消息下方的次要文字，`action` 是提示条上的按钮。有按钮时显示时间为
+    /// [`NOTICE_ACTION_DURATION`]，否则为 [`NOTICE_DURATION`]。
+    pub(in crate::app) fn notify_optional(
+        &mut self,
+        kind: NoticeKind,
+        message: impl Into<String>,
+        detail: Option<String>,
+        action: Option<NoticeAction>,
+    ) {
+        let life = match action {
+            Some(_) => NOTICE_ACTION_DURATION,
+            None => NOTICE_DURATION,
+        };
+        self.post_notice(Posted {
+            key: None,
+            kind,
+            text: message.into(),
+            detail,
+            action,
+            life: Some(life),
+        });
+    }
+
     /// 显示来源为 `key`、带一个按钮的常驻提示：用于正在进行、不知道何时结束的事情。
     ///
     /// 该来源已有提示时原地替换文字和按钮；结束时由来源用 [`App::dismiss_notice`] 收起。
@@ -265,6 +365,14 @@ impl App {
     pub(in crate::app) fn dismiss_notice(&mut self, key: NoticeKey) {
         let clock = self.clock(POPUP_OUT);
         if self.notices.dismiss(key, clock) {
+            self.request_redraw();
+        }
+    }
+
+    /// 收起按钮为 `action` 的提示：按钮要做的事已经由别处做了，提示不再需要。
+    pub(in crate::app) fn dismiss_notices_with(&mut self, action: &NoticeAction) {
+        let clock = self.clock(POPUP_OUT);
+        if self.notices.dismiss_action(action, clock) {
             self.request_redraw();
         }
     }
@@ -298,7 +406,7 @@ impl App {
     pub(in crate::app) fn notice_tick(&mut self, now: Instant) -> Option<Instant> {
         if matches!(
             self.pointer.hover,
-            Hover::Notice(_) | Hover::NoticeButton(_) | Hover::NoticeClose(_)
+            Hover::Notice(_) | Hover::NoticeButton(..) | Hover::NoticeClose(_)
         ) {
             self.notices.hold(now);
         }
@@ -316,18 +424,71 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn secondary_notice_action(&mut self, id: u64) {
+        let Some(card) = self.notices.cards().iter().find(|c| c.id == id && c.live()) else {
+            return;
+        };
+        match &card.action {
+            Some(NoticeAction::LspFailure { key, wake }) => {
+                let (key, wake) = (key.clone(), *wake);
+                self.close_notice(id);
+                self.lsp_failure_action(&key, wake, true);
+            }
+            Some(NoticeAction::OpenConfig(..)) => self.show_config_problems(),
+            Some(NoticeAction::InstallRequired { url: Some(url), .. }) => {
+                let url = url.clone();
+                self.perform_notice_action(NoticeAction::OpenUrl(url));
+            }
+            _ => {}
+        }
+        self.request_redraw();
+    }
+
+    /// 在编辑器的只读标签页中打开输出文本；在独立设置窗口中触发时转发到编辑窗口。
+    pub(crate) fn show_output_tab(&mut self, title: &str, text: &str) {
+        if self.is_settings_window() {
+            self.hand_to_editor(crate::winc::EditorRequest::Output(
+                title.to_owned(),
+                text.to_owned(),
+            ));
+            return;
+        }
+        self.close_settings();
+        self.editor.show_output(title, text);
+        self.set_focus(Focus::Editor);
+        self.relayout();
+        self.ensure_caret_visible();
+    }
+
     /// 执行提示上的按钮 `action` 对应的操作。
-    fn perform_notice_action(&mut self, action: NoticeAction) {
+    pub(in crate::app) fn perform_notice_action(&mut self, action: NoticeAction) {
         match action {
+            NoticeAction::LspFailure { key, wake } => self.lsp_failure_action(&key, wake, false),
+            NoticeAction::OpenConfig(target, line, column, _) => {
+                self.open_config_problem(&target, line, column, None);
+            }
             NoticeAction::EnableLsp(key) => self.enable_lsp(key),
+            NoticeAction::InstallLsp {
+                install,
+                enable_terminal,
+                ..
+            } => self.install_offered_lsp(*install, enable_terminal),
             NoticeAction::ShowOutput(text) => {
-                self.editor
-                    .show_output(t!("workspace-format-output-title"), &text);
-                self.focus = Focus::Editor;
-                self.relayout();
-                self.ensure_caret_visible();
+                self.show_output_tab(t!("workspace-format-output-title"), &text);
+            }
+            NoticeAction::ShowSkippedKeymap(text) => {
+                self.show_output_tab(t!("settings-keys-skipped-title"), &text);
             }
             NoticeAction::Install { tools, dir } => self.show_install_guide(&tools, &dir),
+            NoticeAction::OpenUrl(url) => {
+                if let Err(e) = crate::system::open_url(&url) {
+                    let error = e.to_string();
+                    self.notify(
+                        NoticeKind::Error,
+                        t!("settings-link-open-failed", error = error),
+                    );
+                }
+            }
             NoticeAction::FormatSettings => {
                 self.open_settings();
                 self.settings_show_page(SettingsPage::Format);
@@ -338,6 +499,7 @@ impl App {
             NoticeAction::Reconnect(folder) => {
                 self.reopen_remote(&folder);
             }
+            NoticeAction::ConnectionError(error) => self.show_connection_error(error),
             NoticeAction::CancelConnect => self.cancel_remote(),
             NoticeAction::CancelCopy => self.cancel_copies(),
             NoticeAction::Reveal(path) => self.reveal_in_file_manager(&path),
@@ -348,6 +510,18 @@ impl App {
             NoticeAction::OpenProject(file) => self.open_project_file(&file),
             NoticeAction::VimKey(c) => self.show_setting(Setting::VimKey(c)),
             NoticeAction::ShowSetting(setting) => self.show_setting(setting),
+            NoticeAction::NewTerminal => self.new_terminal_tab(),
+            NoticeAction::AllowProjectPlugin(key) => self.allow_project_plugin(key),
+            NoticeAction::GrantPluginPermissions(grant) => {
+                let (approval, added) = *grant;
+                self.grant_plugin_permissions(approval, added);
+            }
+            NoticeAction::PluginLog(plugin) => self.show_plugin_log(&plugin),
+            NoticeAction::ShowPluginSetting(setting) => {
+                let (plugin, key) = *setting;
+                self.show_plugin_setting(&plugin, &key);
+            }
+            NoticeAction::InstallRequired { command, .. } => self.run_install_command(&command),
         }
         self.request_redraw();
     }
@@ -377,6 +551,10 @@ pub(crate) struct NoticeHit {
     pub(crate) card: Rect,
     /// 按钮的矩形；没有按钮时为 `None`。
     pub(crate) button: Option<Rect>,
+    /// 第二个按钮的点击区域。
+    pub(crate) secondary: Option<Rect>,
+    /// 移动服务器选项按钮的点击区域。
+    pub(crate) fix: Option<Rect>,
     /// 关闭按钮的矩形；正在进行的事情的提示没有关闭按钮，为 `None`。
     pub(crate) close: Option<Rect>,
 }

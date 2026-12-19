@@ -13,6 +13,12 @@ format-tool-auto-reason = 自动 · 根据 { $reason }
 format-tool-auto-installed = 自动 · 已安装
 format-tool-auto-with-reason = { $name }（{ $reason }）
 format-tool-unset = 未设置
+format-tool-off = 已停用
+format-tool-off-project = 项目设置已停用
+format-tool-off-detail = 此语言不运行{ $task ->
+        [fix] 修复
+       *[other] 格式化
+    }工具，选择一个工具即可重新启用
 format-tool-fix-unset = 项目未配置修复工具，请选择要使用的工具
 format-tool-no-auto = 不自动选择工具，请选择要使用的工具
 format-tool-no-preset = 无预设的工具，请选择「自定义命令…」
@@ -20,12 +26,14 @@ format-tool-searching = 正在查找可用的工具…
 format-tool-status-unknown = 安装状态未知
 format-tool-not-installed = 未安装
 format-tool-not-installed-names = 未安装 { $names }
+format-tool-list-comma = { "、" }
 format-tool-list-separator = { " 或 " }
 format-tool-reads-disk = 该命令读取磁盘上的文件，不包含未保存的修改
 format-tool-not-found = 未找到「{ $tool }」
 format-install-link = 安装方法…
 format-tool-custom-command = 自定义命令…
 format-tool-remove = 移除
+format-tool-disable = 停用
 
 ## 运行前的确认。
 
@@ -115,12 +123,16 @@ format-no-auto-tool = { $language } 无可自动使用的{ $task ->
         [fix] 修复
        *[other] 格式化
     }工具，请在设置中指定命令
+format-tool-turned-off = 已在设置中停用 { $language } 的{ $task ->
+        [fix] 修复
+       *[other] 格式化
+    }
 format-command-empty = 命令为空
 format-command-unclosed-single-quote = 命令中的单引号未闭合
 format-command-unclosed-double-quote = 命令中的双引号未闭合
 format-no-formatter-installed = 未安装 { $language } 格式化工具（{ $names }）
 format-no-range = 「{ $tool }」不支持格式化所选内容
-format-range-reads-file = 「{ $tool }」直接读取磁盘上的文件，不支持格式化所选内容
+format-range-reads-file = 「{ $tool }」处理整个文件，不支持格式化所选内容
 format-preset-tool-not-found = 项目使用 { $preset }（{ $reason }），但未找到「{ $tool }」
 format-no-permission = 「{ $tool }」无执行权限
 format-spawn-failed = 「{ $tool }」启动失败（{ $error }）
@@ -132,12 +144,18 @@ format-transcript-note = （工作目录：文件所在目录，{ $status }）
 format-tool-error = 「{ $tool }」运行失败（退出码 { $code }）
 format-tool-exited = 「{ $tool }」意外退出
 format-no-output = 「{ $tool }」未返回任何输出
+format-tool-edited-file = 「{ $tool }」直接修改了磁盘上的文件，请把命令中的 { "{file}" } 改为 { "{temp-file}" }
+format-temp-file-local-only = 「{ $tool }」的命令使用 { "{temp-file}" }，仅支持本机的文件
+format-temp-file-failed = 无法使用临时文件：{ $error }
 format-output-not-utf8 = 「{ $tool }」的输出不是 UTF-8 文本
 format-eslint-unreadable = 无法读取「{ $tool }」的结果
 format-eslint-parse-error = 无法解析
 format-eslint-fatal = { $message }（{ $line }:{ $column }）
 format-error-position = （{ $line }:{ $column }）
 format-file-too-large = 文件过大
+format-json-syntax-error = JSON 语法错误（第 { $line } 行，第 { $column } 列）
+format-json-depth-limit = JSON 嵌套层数过深
+format-json-builtin = 内置 JSON
 
 ## 安装说明。
 

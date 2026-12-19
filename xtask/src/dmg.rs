@@ -70,9 +70,17 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     // 主程序不链接 Sparkle，运行时从 `Contents/Frameworks` 加载；没有更新配置时也带着。
     sparkle::embed(&contents)?;
     let updates = sparkle::UpdateConfig::load();
+    // 图标必须在签名之前放进去：签名会封存 Resources 里的全部文件。
+    let icon = contents.join("Resources").join(format!("{ICON_NAME}.icns"));
+    app_icon(&bundle, &icon)?;
+    let has_icon_catalog = app_icon_assets(&bundle, &contents.join("Resources/Assets.car"))?;
+    let project = contents
+        .join("Resources")
+        .join(format!("{PROJECT_ICON}.icns"));
+    project_icon(&bundle, &project)?;
     std::fs::write(
         contents.join("Info.plist"),
-        info_plist(version, &updates, arch),
+        info_plist(version, &updates, arch, has_icon_catalog),
     )
     .map_err(io)?;
     std::fs::write(contents.join("PkgInfo"), "APPL????").map_err(io)?;
@@ -94,13 +102,6 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     for name in ["LICENSE", "NOTICE"] {
         std::fs::copy(root().join(name), contents.join("Resources").join(name)).map_err(io)?;
     }
-    // 图标必须在签名之前放进去：签名会封存 Resources 里的全部文件。
-    let icon = contents.join("Resources").join(format!("{ICON_NAME}.icns"));
-    app_icon(&bundle, &icon)?;
-    let project = contents
-        .join("Resources")
-        .join(format!("{PROJECT_ICON}.icns"));
-    project_icon(&bundle, &project)?;
 
     // 可执行文件先单独签，应用的签名才包含它们（否则校验报未签名的子组件）。框架保留发布包
     // 自带的签名。
@@ -525,6 +526,9 @@ fn dmg_background(work: &Path, output: &Path) -> Result<(), String> {
 /// 应用图标的源文件，相对 workspace 根目录。
 const ICON_SOURCE: &str = "crates/winc-app/assets/icon.svg";
 
+/// macOS 26 及以上版本的分层应用图标（Icon Composer 打包格式），相对 workspace 根目录。
+const ICON_COMPOSER_SOURCE: &str = "crates/winc-app/assets/winc.icon";
+
 /// 项目文件文档图标的源文件，相对 workspace 根目录：大图，以及边长不超过 40 像素时用的小图
 /// （分界与 Windows 的文档图标相同）。
 const PROJECT_ICON_SOURCES: [&str; 2] = [
@@ -579,6 +583,70 @@ fn app_icon(work: &Path, output: &Path) -> Result<(), String> {
     write_icns(work, ICON_NAME, output, |pixels| {
         macos_icon(&picture, pixels)
     })
+}
+
+/// 用 Xcode 的 `actool` 将 [`ICON_COMPOSER_SOURCE`] 编译成 `Assets.car` 写到 `output`，供 macOS
+/// 26 及以上版本按默认、深色、透明和着色外观绘制 Liquid Glass 图标；旧版 macOS 仍回退到
+/// [`app_icon`] 生成的 `.icns`。
+///
+/// 机器上未安装支持 `.icon` 的 `actool`（例如只装了命令行工具或旧版 Xcode）时跳过并返回
+/// `Ok(false)`，不阻塞本地打包。
+///
+/// # Errors
+///
+/// 创建临时目录或复制生成的 `Assets.car` 失败时返回原因。
+fn app_icon_assets(work: &Path, output: &Path) -> Result<bool, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let source = root().join(ICON_COMPOSER_SOURCE);
+    if !source.is_dir() {
+        return Ok(false);
+    }
+    let stage = work.join("actool-out");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(io)?;
+    let partial = stage.join("partial.plist");
+    let status = Command::new("xcrun")
+        .arg("actool")
+        .arg(&source)
+        .arg("--compile")
+        .arg(&stage)
+        .args([
+            "--platform",
+            "macosx",
+            "--minimum-deployment-target",
+            "11.0",
+            "--app-icon",
+            ICON_NAME,
+        ])
+        .arg("--output-partial-info-plist")
+        .arg(&partial)
+        .args(["--output-format", "human-readable-text", "--errors"])
+        .output();
+    let result = match status {
+        Ok(out) if out.status.success() && stage.join("Assets.car").is_file() => {
+            std::fs::copy(stage.join("Assets.car"), output).map_err(io)?;
+            Ok(true)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            println!(
+                "跳过 macOS Liquid Glass 图标编译（需要支持 .icon 的 Xcode actool）：{detail}"
+            );
+            Ok(false)
+        }
+        Err(err) => {
+            println!("跳过 macOS Liquid Glass 图标编译（未找到 xcrun/actool）：{err}");
+            Ok(false)
+        }
+    };
+    let _ = std::fs::remove_dir_all(&stage);
+    result
 }
 
 /// 把 [`PROJECT_ICON_SOURCES`] 渲染成项目文件的文档图标，写到 `output`；其余同 [`app_icon`]。
@@ -672,7 +740,11 @@ const SERVICE_TITLE: &str = "Open in Winc";
 
 /// 写入各语言的服务名（`<语言>.lproj/ServicesMenu.strings`），系统按用户的首选语言显示。
 fn write_services_menu(resources: &Path) -> Result<(), String> {
-    for (language, title) in [("en", SERVICE_TITLE), ("zh-Hans", "在 Winc 中打开")] {
+    for (language, title) in [
+        ("en", SERVICE_TITLE),
+        ("zh-Hans", "在 Winc 中打开"),
+        ("zh-Hant", "在 Winc 中開啟"),
+    ] {
         let dir = resources.join(format!("{language}.lproj"));
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}：{e}", dir.display()))?;
         let file = dir.join("ServicesMenu.strings");
@@ -684,15 +756,27 @@ fn write_services_menu(resources: &Path) -> Result<(), String> {
 
 /// 按扩展名声明的文本类型，同 Windows 安装包登记的文本类型（测试核对两处一致）。
 const TEXT_EXTENSIONS: &[&str] = &[
+    "ada",
+    "adb",
+    "adoc",
+    "ads",
+    "asciidoc",
     "asd",
     "ash",
+    "asl",
+    "asm",
     "astro",
     "atom",
+    "awk",
     "axaml",
+    "bas",
     "bash",
+    "bazel",
     "bb",
+    "bib",
     "bzl",
     "c",
+    "caddyfile",
     "cc",
     "cfg",
     "cj",
@@ -704,6 +788,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "cls",
     "cmake",
     "code-workspace",
+    "comp",
     "conf",
     "cpp",
     "cppm",
@@ -714,30 +799,53 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "csx",
     "cts",
     "cu",
+    "cue",
     "cuh",
     "cxx",
+    "d",
     "dart",
     "desktop",
+    "di",
     "diff",
     "dockerfile",
+    "dpk",
+    "dpr",
     "dts",
     "dtsi",
     "dtx",
     "edn",
+    "el",
+    "elm",
     "env",
     "erl",
     "escript",
     "ets",
     "ex",
     "exs",
+    "f",
+    "f03",
+    "f08",
+    "f18",
+    "f77",
+    "f90",
+    "f95",
     "fish",
+    "for",
+    "frag",
     "fs",
     "fsi",
     "fsproj",
     "fsx",
+    "fx",
+    "fxh",
+    "g4",
+    "gawk",
     "gd",
     "gemspec",
     "geojson",
+    "geom",
+    "gleam",
+    "glsl",
     "go",
     "godot",
     "gql",
@@ -746,8 +854,13 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "graphqls",
     "groovy",
     "h",
+    "haml",
+    "handlebars",
+    "hbs",
     "hcl",
     "hh",
+    "hlsl",
+    "hlsli",
     "hpp",
     "hrl",
     "hs",
@@ -763,24 +876,33 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "ipp",
     "ipr",
     "ixx",
+    "j2",
     "jai",
     "java",
     "jbuilder",
+    "jinja",
+    "jinja2",
     "jl",
+    "jq",
     "js",
     "json",
     "json5",
     "jsonc",
     "jsonl",
     "jsx",
+    "just",
+    "kdl",
     "kml",
     "ksh",
     "kt",
     "kts",
+    "lean",
     "less",
     "liquid",
     "lisp",
+    "ll",
     "log",
+    "lpr",
     "lsp",
     "ltx",
     "lua",
@@ -788,8 +910,11 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "m",
     "mak",
     "markdown",
+    "mbt",
+    "mbti",
     "md",
     "mdown",
+    "mdx",
     "mermaid",
     "mjs",
     "mk",
@@ -802,13 +927,21 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "mm",
     "mmd",
     "mts",
+    "mustache",
+    "nasm",
     "ndjson",
+    "nginx",
+    "nim",
+    "nimble",
+    "nims",
     "nix",
     "njk",
     "nomad",
     "nu",
     "nunjucks",
     "nuspec",
+    "odin",
+    "pas",
     "patch",
     "php",
     "php3",
@@ -818,10 +951,14 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "phps",
     "phtml",
     "pl",
+    "plg",
     "plist",
     "pm",
     "pod",
     "podspec",
+    "pp",
+    "prisma",
+    "prolog",
     "properties",
     "props",
     "proto",
@@ -829,25 +966,37 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "psd1",
     "psgi",
     "psm1",
+    "pxd",
     "py",
     "pyi",
+    "pyx",
     "r",
     "rake",
     "rb",
     "rbi",
     "rest",
     "resx",
+    "rkt",
     "rockspec",
     "rprofile",
+    "rq",
     "rs",
     "rss",
+    "rst",
+    "s",
     "sass",
+    "sbt",
     "sc",
     "scala",
+    "scm",
     "scss",
     "service",
     "sh",
+    "sld",
+    "sol",
+    "sparql",
     "sql",
+    "ss",
     "star",
     "storyboard",
     "sty",
@@ -860,10 +1009,16 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "t",
     "tab",
     "targets",
+    "tcl",
+    "tesc",
+    "tese",
     "tex",
+    "textile",
     "tf",
     "tftest",
     "tfvars",
+    "thrift",
+    "tk",
     "toml",
     "tpp",
     "tres",
@@ -874,11 +1029,21 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "txt",
     "typ",
     "v",
+    "vala",
+    "vapi",
+    "vb",
     "vbproj",
     "vcxproj",
+    "vert",
     "vh",
+    "vhd",
+    "vhdl",
+    "vim",
     "vue",
+    "wast",
+    "wat",
     "webmanifest",
+    "wgsl",
     "winc-project",
     "wsdl",
     "wxml",
@@ -924,8 +1089,28 @@ fn exported_types() -> String {
 /// 文本按系统类型和扩展名各声明一次（系统不认识的扩展名没有类型），另有 Winc 能预览的
 /// PDF、EPUB。任意文件（`public.data`）只为能拖到程序坞的图标上。按扩展名的一项等级是
 /// `Default`，Winc 的项目文件是 `Owner`，其余是 `Alternate`。
+///
+/// 文本的系统类型除 `public.text` 外还列出常见的文本子类型，以及不遵从 `public.text` 的属性
+/// 列表和日志，使访达的「全部更改」和 `duti` 能把 Winc 设为这些类型的默认打开方式。
 fn document_types() -> String {
-    let text = ["public.plain-text", "public.text"];
+    let text = [
+        "public.plain-text",
+        "public.text",
+        "public.utf8-plain-text",
+        "public.utf16-plain-text",
+        "public.source-code",
+        "public.script",
+        "public.shell-script",
+        "public.xml",
+        "public.json",
+        "public.yaml",
+        "public.html",
+        "public.css",
+        "public.delimited-values-text",
+        "net.daringfireball.markdown",
+        "com.apple.property-list",
+        "public.log",
+    ];
     let documents = ["com.adobe.pdf", "org.idpf.epub-container"];
     let types = "LSItemContentTypes";
     [
@@ -1010,7 +1195,17 @@ fn document_type<'a>(
 /// `NSServices` 声明一项服务「在 Winc 中打开」（见 [`SERVICE_TITLE`]），只针对文本文件
 /// （`public.text`）和文件夹，由应用委托处理，声明了 `NSRequiredContext`，安装后即启用；不安装
 /// 扩展，也不修改任何文件类型的默认打开方式。
-fn info_plist(version: &str, updates: &sparkle::UpdateConfig, arch: &str) -> String {
+fn info_plist(
+    version: &str,
+    updates: &sparkle::UpdateConfig,
+    arch: &str,
+    has_icon_catalog: bool,
+) -> String {
+    let icon_name = if has_icon_catalog {
+        format!("\n\t<key>CFBundleIconName</key>\n\t<string>{ICON_NAME}</string>")
+    } else {
+        String::new()
+    };
     let updates = updates.plist_entries(arch);
     let types = document_types();
     let exported = exported_types();
@@ -1055,14 +1250,22 @@ fn info_plist(version: &str, updates: &sparkle::UpdateConfig, arch: &str) -> Str
 			</array>
 		</dict>
 	</array>
+	<key>CFBundleAllowMixedLocalizations</key>
+	<false/>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>zh_CN</string>
+	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+		<string>zh-Hant</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>{APP_NAME}</string>
 	<key>CFBundleExecutable</key>
 	<string>winc</string>
 	<key>CFBundleIconFile</key>
-	<string>{ICON_NAME}</string>
+	<string>{ICON_NAME}</string>{icon_name}
 	<key>CFBundleIdentifier</key>
 	<string>{BUNDLE_ID}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -1090,6 +1293,3 @@ fn info_plist(version: &str, updates: &sparkle::UpdateConfig, arch: &str) -> Str
 "#
     )
 }
-
-#[cfg(test)]
-mod tests;

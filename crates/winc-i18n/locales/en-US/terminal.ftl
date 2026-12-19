@@ -7,6 +7,7 @@ terminal-restore-panel = Restore panel
 terminal-move-to-editor = Move terminal to editor area
 terminal-move-to-panel = Move terminal to panel
 terminal-tab-default-name = Terminal
+terminal-tab-remote = { $name } ({ $host })
 terminal-new = New Terminal
 terminal-module-disabled = The terminal module isn’t enabled
 
@@ -36,6 +37,7 @@ terminal-command-finished = { $name } finished ({ $duration })
 terminal-command-copied = Command copied
 terminal-output-restored = Output from the previous session
 terminal-no-failed-commands = No failed commands
+terminal-run-failed-diagnostic = Command failed: { $command }
 terminal-no-error-location = No file locations found in the last failed command’s output
 terminal-error-position = Error { $index }/{ $total }: { common-key-enter } Open
 terminal-folded-lines-unit = { $count ->
@@ -129,12 +131,9 @@ terminal-python-none = No matching interpreters
 terminal-python-auto = Automatic
 terminal-python-auto-detail = The project’s virtual environment, uv or Poetry; otherwise the system interpreter
 terminal-python-chosen = Python interpreter: { $name }
-terminal-python-remote = Selecting a Python interpreter isn’t supported for remote folders
-terminal-run-config-problem = Run configurations (.winc/run.json): { $problem }
-terminal-run-config-problem-in = Run configurations in “{ $folder }” (.winc/run.json): { $problem }
+terminal-run-plugin-dropped = “{ $name }” didn’t start because its plugin changed.
 terminal-run-create-failed = Couldn’t create run configurations: { $error }
 terminal-run-add = Add Run Configuration
-terminal-run-remote = Folders on a remote host have no run configurations
 terminal-run-stopped = Stopped
 terminal-run-finished = Completed
 terminal-run-failed = “{ $name }” failed (exit code { $code })
@@ -144,3 +143,4 @@ terminal-split-group = { $count ->
     [one] { $count } terminal
    *[other] { $count } terminals
 }
+terminal-git-editor-new-only = Open terminals keep their previous git editor

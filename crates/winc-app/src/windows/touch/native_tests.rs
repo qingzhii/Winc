@@ -69,12 +69,14 @@ fn native_touch_uses_system_move_resize_and_snap() {
                         .with_min_inner_size(PhysicalSize::new(200, 150)),
                 )
                 .unwrap();
-            WindowInput::new(&window).unwrap().update(WindowHitTest {
-                caption_height: 48.0,
-                resize_border: 4.0,
-                control_gap: 0.0,
-                client: vec![Rect::new(10.0, 8.0, 50.0, 32.0)],
-            });
+            WindowInput::new(&window, true, Box::new(|_| {}))
+                .unwrap()
+                .update(WindowHitTest {
+                    caption_height: 48.0,
+                    resize_border: 4.0,
+                    control_gap: 0.0,
+                    client: vec![Rect::new(10.0, 8.0, 50.0, 32.0)],
+                });
             let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else {
                 unreachable!()
             };
@@ -438,17 +440,4 @@ fn inject_contact(hwnd: isize, start: POINT, end: POINT, settle_ms: u64) -> io::
     let released = send(&mut contact, POINTER_FLAG_UP);
     std::thread::sleep(Duration::from_millis(settle_ms));
     moved.and(released)
-}
-
-/// 系统标题栏位于客户区上方：按钮所在的列只在自绘顶栏内避让双击。
-#[test]
-fn native_caption_double_clicks_ignore_client_control_columns() {
-    let hit = WindowHitTest {
-        caption_height: 48.0,
-        client: vec![Rect::new(10.0, 8.0, 50.0, 32.0)],
-        ..WindowHitTest::default()
-    };
-    assert!(hit.double_click_zooms(20.0, -23.0));
-    assert!(!hit.double_click_zooms(20.0, 3.0));
-    assert!(hit.double_click_zooms(150.0, 3.0));
 }

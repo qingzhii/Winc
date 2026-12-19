@@ -7,7 +7,8 @@ use std::ops::Range;
 use memchr::memchr2_iter;
 use pulldown_cmark::{CowStr, Event, Parser, Tag, TagEnd};
 
-use super::{delims, is_cjk, options};
+use super::syntax::parse;
+use super::{delims, is_cjk};
 
 /// 先替换公式定界符、保护单独成行的公式，再处理强调，所有事件范围仍按原文的字节偏移计算。
 pub(super) struct Input<'a> {
@@ -44,36 +45,34 @@ impl<'a> Input<'a> {
     /// 返回带原文字节范围的解析事件，恢复直接借用原文的文字事件，换回公式中保护起来的字符。
     pub(super) fn events(&self) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
         let text = self.emphasis.as_deref().unwrap_or(&self.latex);
-        Parser::new_ext(text, options())
-            .into_offset_iter()
-            .map(move |(mut event, range)| {
-                if self.emphasis.is_some()
-                    && let Event::Text(CowStr::Borrowed(value)) = &mut event
-                    && std::ptr::eq(*value, &text[range.clone()])
-                {
-                    *value = &self.latex[range.clone()];
-                }
-                if let Event::InlineMath(value) = &mut event
-                    && self
-                        .formulas
-                        .binary_search_by_key(&range.start, |r| r.start)
-                        .is_ok_and(|i| self.formulas[i] == range)
-                {
-                    *value = super::table_math::content(&self.latex[range.clone()]).into();
-                }
-                let k = self.protected.partition_point(|&at| at < range.start);
-                let swapped = self.protected.get(k).is_some_and(|&at| at < range.end);
-                if swapped
-                    && let Event::Text(value)
-                    | Event::Code(value)
-                    | Event::InlineMath(value)
-                    | Event::DisplayMath(value) = &mut event
-                    && let Some(restored) = delims::unprotect(value)
-                {
-                    *value = CowStr::from(restored);
-                }
-                (event, range)
-            })
+        parse(text).map(move |(mut event, range)| {
+            if self.emphasis.is_some()
+                && let Event::Text(CowStr::Borrowed(value)) = &mut event
+                && std::ptr::eq(*value, &text[range.clone()])
+            {
+                *value = &self.latex[range.clone()];
+            }
+            if let Event::InlineMath(value) = &mut event
+                && self
+                    .formulas
+                    .binary_search_by_key(&range.start, |r| r.start)
+                    .is_ok_and(|i| self.formulas[i] == range)
+            {
+                *value = super::table_math::content(&self.latex[range.clone()]).into();
+            }
+            let k = self.protected.partition_point(|&at| at < range.start);
+            let swapped = self.protected.get(k).is_some_and(|&at| at < range.end);
+            if swapped
+                && let Event::Text(value)
+                | Event::Code(value)
+                | Event::InlineMath(value)
+                | Event::DisplayMath(value) = &mut event
+                && let Some(restored) = delims::unprotect(value)
+            {
+                *value = CowStr::from(restored);
+            }
+            (event, range)
+        })
     }
 }
 
@@ -122,7 +121,7 @@ fn mask(text: &str) -> Option<String> {
     let mut depth = 0;
     let mut masked = None;
     let mut literal = false;
-    for item in Parser::new_ext(text, options()).into_offset_iter() {
+    for item in parse(text) {
         let (event, range) = &item;
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_)) => {
@@ -163,8 +162,7 @@ fn mask(text: &str) -> Option<String> {
     let mut masked = masked?;
     // 逐块比较受保护事件的顺序、内容和字节范围。
     let mut restore = Vec::new();
-    let mut proposed = Parser::new_ext(&masked, options())
-        .into_offset_iter()
+    let mut proposed = parse(&masked)
         .filter(|item| guarded_event(item, text))
         .peekable();
     let mut start = 0;

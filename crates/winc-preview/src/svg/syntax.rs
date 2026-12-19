@@ -552,7 +552,7 @@ pub(super) fn paint(text: &str) -> Option<PaintSpec> {
 ///
 /// 支持 `#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`、`rgb()`、`rgba()`、`hsl()`、`hsla()`、
 /// `transparent` 和颜色名（见 [`NAMED`]）。`light-dark()` 取浅色的一项，`var()` 取回退值。
-pub(super) fn color(text: &str) -> Option<[u8; 4]> {
+pub(crate) fn color(text: &str) -> Option<[u8; 4]> {
     let text = text.trim();
     for (function, item) in [("light-dark(", 0), ("var(", 1)] {
         let lower = text.get(..function.len()).map(str::to_ascii_lowercase);
@@ -855,7 +855,7 @@ pub(super) const NAMED: &[(&str, u32)] = &[
 /// 解码 data URL 中的 base64 文本，忽略其中的空白；遇到 `=` 即结束，遇到非法字符返回 `None`。
 ///
 /// 同时接受标准字母表（`+`、`/`）和 URL 安全字母表（`-`、`_`）。
-pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for b in text.bytes() {
@@ -880,7 +880,7 @@ pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// 解码百分号转义（如 `%20`），非法的转义原样保留。
-pub(super) fn percent_decode(text: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

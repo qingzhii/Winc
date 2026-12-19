@@ -5,6 +5,15 @@ use super::*;
 /// 克隆的时长上限（秒）：大型仓库经普通网络下载可能需要数十分钟，超时只用于结束失去响应的进程。
 const CLONE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// 读取插件仓库远端 `HEAD` 的时长上限（20 秒）：只交换引用列表，超时视为网络或服务失去响应。
+const PLUGIN_HEAD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 读取插件仓库远端目录树的时长上限（60 秒）：只下载一个提交及其目录树，不下载文件内容。
+const PLUGIN_TREES_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 插件仓库一个提交的提交号，以及各插件目录的仓库相对路径与树对象号。
+pub type PluginTrees = (String, Vec<(String, String)>);
+
 /// 删除标签的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagTarget {
@@ -74,7 +83,9 @@ impl CloneProgress {
         let before = self.percent;
         for &byte in bytes {
             if byte != b'\r' && byte != b'\n' {
-                self.partial.push(byte);
+                if self.partial.len() < 4096 {
+                    self.partial.push(byte);
+                }
                 continue;
             }
             let part = String::from_utf8_lossy(&self.partial).into_owned();
@@ -121,18 +132,106 @@ fn phase_percent(part: &str) -> Option<(&str, u32)> {
     Some((digits.trim_end(), percent))
 }
 
-/// 解析 `git remote -v` 的输出，每个远程只取获取地址。
-fn parse_remotes(text: &str) -> Vec<Remote> {
-    text.lines()
-        .filter_map(|line| {
-            let (name, rest) = line.split_once('\t')?;
-            let url = rest.strip_suffix(" (fetch)")?;
-            Some(Remote {
+/// 同时保留全部远程名和有获取地址的条目。只配了推送地址的远程仍可用于发布。
+fn parse_remotes(text: &str) -> (Vec<String>, Vec<Remote>) {
+    let mut names = Vec::new();
+    let mut remotes = Vec::new();
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        if names.last().is_none_or(|last| last != name) {
+            names.push(name.to_owned());
+        }
+        if let Some(url) = rest.strip_suffix(" (fetch)") {
+            remotes.push(Remote {
                 name: name.to_owned(),
                 url: url.to_owned(),
-            })
+            });
+        }
+    }
+    (names, remotes)
+}
+
+/// 返回克隆插件仓库使用的命令行参数。
+///
+/// 只允许 `https` 协议，浅克隆默认分支，不拉取标签与子模块。
+fn plugin_clone_args<'a>(url: &'a str, dir: &'a str) -> Vec<&'a str> {
+    plugin_clone_args_with(url, dir, false)
+}
+
+fn plugin_clone_args_with<'a>(url: &'a str, dir: &'a str, allow_file: bool) -> Vec<&'a str> {
+    let mut args = vec![
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    if allow_file {
+        args.extend(["-c", "protocol.file.allow=always"]);
+    }
+    args.extend([
+        "clone",
+        "--progress",
+        "--depth=1",
+        "--single-branch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        dir,
+    ]);
+    args
+}
+
+/// 返回只读取插件仓库目录树使用的命令行参数：浅克隆为裸仓库，不下载文件内容，协议限制与
+/// [`plugin_clone_args`] 相同。
+fn plugin_tree_args<'a>(url: &'a str, dir: &'a str, allow_file: bool) -> Vec<&'a str> {
+    let mut args = plugin_clone_args_with(url, dir, allow_file);
+    let end = args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(args.len());
+    args.splice(end..end, ["--bare", "--filter=blob:none"]);
+    args
+}
+
+/// 从 `git ls-tree -z` 的输出中取出各子目录的名称与树对象号。
+fn parse_trees(stdout: &[u8]) -> Vec<(String, String)> {
+    stdout
+        .split(|&byte| byte == 0)
+        .filter_map(|record| {
+            let (info, name) = std::str::from_utf8(record).ok()?.split_once('\t')?;
+            let mut fields = info.split(' ');
+            let (kind, object) = (fields.nth(1)?, fields.next()?);
+            (kind == "tree" && is_commit_hash(object)).then(|| (name.to_owned(), object.to_owned()))
         })
         .collect()
+}
+
+/// 返回读取插件仓库远端 `HEAD` 使用的命令行参数，协议限制与 [`plugin_clone_args`] 相同。
+fn plugin_head_args(url: &str) -> [&str; 8] {
+    [
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "ls-remote",
+        "--",
+        url,
+        "HEAD",
+    ]
+}
+
+/// 从 `git ls-remote <url> HEAD` 的输出中取出 `HEAD` 的完整提交号。
+fn parse_remote_head(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (commit, name) = line.split_once('\t')?;
+        (name.trim() == "HEAD" && matches!(commit.len(), 40 | 64) && is_commit_hash(commit))
+            .then(|| commit.to_owned())
+    })
 }
 
 impl Git {
@@ -184,6 +283,229 @@ impl Git {
         cancel: &Cancel,
         progress: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<String, String> {
+        let args = [
+            "-c",
+            "protocol.ext.allow=never",
+            // 克隆大仓库时顺带生成 commit-graph，后续 `git log --date-order` 与 `--contains` 提速数十倍。
+            "-c",
+            "fetch.writeCommitGraph=true",
+            "clone",
+            "--progress",
+            "--",
+            url,
+            dir,
+        ];
+        self.run_clone(parent, dir, &args, cancel, |_| {}, progress)
+    }
+
+    /// 浅克隆本机插件仓库到 `parent` 下的 `dir`，返回克隆得到的 `HEAD` 完整提交号。
+    ///
+    /// 只在本机执行，只允许 `https` 协议，禁用终端交互提示与 LFS 过滤，不拉取标签与子模块。
+    /// 由 `cancel` 取消时终止 `git` 并清理目标目录。
+    ///
+    /// # Errors
+    ///
+    /// 本机没有可用 `git`、协议不被允许、克隆失败、已取消或无法读取 `HEAD` 时返回原因。
+    pub fn clone_plugin(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        cancel: &Cancel,
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<String, String> {
+        self.clone_plugin_inner(parent, url, dir, false, cancel, progress)
+    }
+
+    /// 与 [`Git::clone_plugin`] 相同，但在测试中额外允许 `file` 协议。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Git::clone_plugin`] 相同。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clone_plugin_allowing_file(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        cancel: &Cancel,
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<String, String> {
+        self.clone_plugin_inner(parent, url, dir, true, cancel, progress)
+    }
+
+    fn clone_plugin_inner(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        allow_file: bool,
+        cancel: &Cancel,
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<String, String> {
+        if !self.local || !locate::runs_here(parent) {
+            return Err(Unavailable::NotInstalled.to_string());
+        }
+        let args = if allow_file {
+            plugin_clone_args_with(url, dir, true)
+        } else {
+            plugin_clone_args(url, dir)
+        };
+        let git = self.clone().with_askpass(None);
+        git.run_clone(
+            parent,
+            dir,
+            &args,
+            cancel,
+            |command| {
+                command
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_LFS_SKIP_SMUDGE", "1");
+            },
+            progress,
+        )?;
+        let target = parent.join(dir);
+        match git.head_commit(&target, cancel) {
+            Ok(commit) => Ok(commit),
+            Err(error) => {
+                let _ = winc_backend::fs::remove_all(&target);
+                Err(error)
+            }
+        }
+    }
+
+    /// 读取插件仓库 `url` 远端默认分支（`HEAD`）的完整提交号，不克隆仓库。
+    ///
+    /// 以本机目录 `dir` 为工作目录运行，协议限制、凭据和终端提示的处理与
+    /// [`Git::clone_plugin`] 相同，最长运行 20 秒。由 `cancel` 取消时终止 `git`。
+    ///
+    /// # Errors
+    ///
+    /// 本机没有可用 `git`、协议不被允许、连接或认证失败、超时、已取消或输出中没有 `HEAD`
+    /// 时返回原因。
+    pub fn plugin_remote_head(
+        &self,
+        dir: &Path,
+        url: &str,
+        cancel: &Cancel,
+    ) -> Result<String, String> {
+        if !self.local || !locate::runs_here(dir) {
+            return Err(Unavailable::NotInstalled.to_string());
+        }
+        let git = self.clone().with_askpass(None);
+        let mut command = git.command(dir);
+        crate::proxy::apply(&mut command);
+        command.args(plugin_head_args(url));
+        let stdout = git.run(&mut command, PLUGIN_HEAD_TIMEOUT, cancel)?;
+        parse_remote_head(&String::from_utf8_lossy(&stdout))
+            .ok_or_else(|| winc_i18n::t!("git-remote-head-missing").to_owned())
+    }
+
+    /// 读取克隆的插件仓库 `repo` 中 `HEAD` 根目录及 `plugins/` 下各子目录的仓库相对路径
+    /// 与树对象号，不递归读取插件内部的目录。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或已取消时返回原因。
+    pub fn plugin_trees(
+        &self,
+        repo: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut command = self.command(repo);
+        command.args(["ls-tree", "-z", "HEAD", "--", ".", "plugins/"]);
+        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
+        Ok(parse_trees(&stdout))
+    }
+
+    /// 读取插件仓库 `url` 远端默认分支的提交号与插件目录的树对象号，路径范围同
+    /// [`Git::plugin_trees`]。
+    ///
+    /// 在本机目录 `parent` 下把仓库浅克隆为裸仓库 `dir`，只下载提交和目录树，不下载文件内容，
+    /// 最长运行 60 秒。协议限制、凭据和终端提示的处理与 [`Git::clone_plugin`] 相同，由 `cancel`
+    /// 取消时终止 `git`。`dir` 由调用者删除。
+    ///
+    /// # Errors
+    ///
+    /// 本机没有可用 `git`、协议不被允许、连接或认证失败、超时、已取消或无法读取 `HEAD` 时
+    /// 返回原因。
+    pub fn plugin_remote_trees(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        cancel: &Cancel,
+    ) -> Result<PluginTrees, String> {
+        self.plugin_remote_trees_inner(parent, url, dir, false, cancel)
+    }
+
+    /// 与 [`Git::plugin_remote_trees`] 相同，但在测试中额外允许 `file` 协议。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Git::plugin_remote_trees`] 相同。
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plugin_remote_trees_allowing_file(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        cancel: &Cancel,
+    ) -> Result<PluginTrees, String> {
+        self.plugin_remote_trees_inner(parent, url, dir, true, cancel)
+    }
+
+    fn plugin_remote_trees_inner(
+        &self,
+        parent: &Path,
+        url: &str,
+        dir: &str,
+        allow_file: bool,
+        cancel: &Cancel,
+    ) -> Result<PluginTrees, String> {
+        if !self.local || !locate::runs_here(parent) {
+            return Err(Unavailable::NotInstalled.to_string());
+        }
+        let git = self.clone().with_askpass(None);
+        let args = plugin_tree_args(url, dir, allow_file);
+        let control = Control {
+            cancel: cancel.clone(),
+            watch: None,
+        };
+        git.run_controlled(
+            parent,
+            &args,
+            Vec::new(),
+            PLUGIN_TREES_TIMEOUT,
+            |_| {},
+            control,
+        )?;
+        let repo = parent.join(dir);
+        let commit = git.head_commit(&repo, cancel)?;
+        Ok((commit, git.plugin_trees(&repo, cancel)?))
+    }
+
+    fn head_commit(&self, root: &Path, cancel: &Cancel) -> Result<String, String> {
+        let mut command = self.command(root);
+        command.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
+        let commit = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if is_commit_hash(&commit) {
+            Ok(commit)
+        } else {
+            Err(winc_i18n::t!("git-status-unreadable").to_owned())
+        }
+    }
+
+    fn run_clone(
+        &self,
+        parent: &Path,
+        dir: &str,
+        args: &[&str],
+        cancel: &Cancel,
+        prepare: impl FnOnce(&mut Command),
+        progress: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<String, String> {
         let target = parent.join(dir);
         let before =
             winc_backend::fs::read_dir(&target).map(|mut entries| entries.next().is_none());
@@ -201,16 +523,7 @@ impl Git {
             cancel: cancel.clone(),
             watch: Some(watch),
         };
-        let args = [
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--progress",
-            "--",
-            url,
-            dir,
-        ];
-        let result = self.run_controlled(parent, &args, Vec::new(), CLONE_TIMEOUT, |_| {}, control);
+        let result = self.run_controlled(parent, args, Vec::new(), CLONE_TIMEOUT, prepare, control);
         if result.is_err() && cancel.is_cancelled() && (absent || before.is_ok_and(|empty| empty)) {
             let _ = winc_backend::fs::remove_all(&target);
             if !absent {
@@ -225,7 +538,11 @@ impl Git {
     /// # Errors
     ///
     /// `git` 运行失败或超时时返回原因。
-    pub fn remote_list(&self, root: &Path, cancel: &Cancel) -> Result<Vec<Remote>, String> {
+    pub(super) fn remote_list(
+        &self,
+        root: &Path,
+        cancel: &Cancel,
+    ) -> Result<(Vec<String>, Vec<Remote>), String> {
         let mut command = self.command(root);
         command.args(["remote", "--verbose"]);
         let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
@@ -257,6 +574,55 @@ impl Git {
         self.operate(root, &args)
     }
 
+    /// 从远程仓库 `remote` 删除分支 `branch`（`git push --delete`）。
+    ///
+    /// `branch` 可以是短名（`feat`）或完整引用（`refs/heads/feat`）；短名会写成
+    /// `refs/heads/…`，避免与同名标签歧义。远程上已经没有该分支时（报错含
+    /// `remote ref does not exist`），改为 `git remote prune` 清掉本地过期的远程跟踪引用，
+    /// 并返回 prune 的结论。
+    ///
+    /// # Errors
+    ///
+    /// `remote` 或 `branch` 以 `-` 开头、推送删除失败（且不是「远程引用已不存在」）或 prune
+    /// 失败时返回 `git` 给出的原因。
+    pub fn delete_remote_branch(
+        &self,
+        root: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<String, String> {
+        if remote.starts_with('-') || branch.starts_with('-') {
+            return Err(winc_i18n::t!("git-push-no-remote").to_owned());
+        }
+        let spec = if branch.starts_with("refs/") {
+            branch.to_owned()
+        } else {
+            format!("refs/heads/{branch}")
+        };
+        let args = [
+            "push",
+            "--delete",
+            "--end-of-options",
+            remote,
+            spec.as_str(),
+        ];
+        if let Err(refused) = self.require_trust(root) {
+            output::record(root, &args, None, refused.as_bytes());
+            return Err(refused);
+        }
+        // 要按报错认出「远程引用已不存在」，报错不能被翻译成用户的语言。
+        let english = |command: &mut Command| {
+            command.env("LC_ALL", "C");
+        };
+        match self.run_prepared(root, &args, Vec::new(), OPERATION_TIMEOUT, english) {
+            Ok(summary) => Ok(summary),
+            Err(e) if e.contains("remote ref does not exist") => {
+                self.operate(root, &["remote", "prune", "--end-of-options", remote])
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// 返回推送和删除标签使用的远程仓库：优先 `origin`，否则第一个。
     ///
     /// # Errors
@@ -271,6 +637,7 @@ impl Git {
     }
 }
 
+mod blobs;
 #[cfg(test)]
 mod tests;
 

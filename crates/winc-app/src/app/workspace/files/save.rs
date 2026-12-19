@@ -18,10 +18,16 @@ impl App {
     }
 
     fn save_active_with(&mut self, as_is: bool) {
-        let Some(doc) = self.editor.active() else {
+        if let Some(id) = self.editor.active().map(|doc| doc.id) {
+            self.save_tab(id, as_is);
+        }
+    }
+
+    /// 保存指定文档并保持活动标签，`as_is` 的含义见 [`Self::save_active_as_is`]。
+    pub(in crate::app) fn save_tab(&mut self, id: DocumentId, as_is: bool) {
+        let Some(doc) = self.editor.document(id) else {
             return;
         };
-        let id = doc.id;
 
         if self.reading_stdin(id) {
             self.pick(Pick::SaveAs(id));

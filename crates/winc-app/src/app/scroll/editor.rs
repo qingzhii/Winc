@@ -218,7 +218,7 @@ impl App {
     pub(in crate::app) fn ensure_caret_visible(&mut self) {
         let before = self.editor.active().map(|d| d.scroll_line);
         let typewriter = self.markdown_typewriter() && self.scroll.keyed;
-        self.reveal_caret();
+        self.reveal_position(self.vim_linewise_caret());
         if let Some(before) = before {
             let min = if typewriter {
                 TYPEWRITER_MIN
@@ -231,14 +231,11 @@ impl App {
 
     /// 把光标所在行滚到编辑区的中间，光标位置不变；光标在折叠的块内时先展开。
     pub(in crate::app) fn recenter_caret(&mut self) {
-        let before = self.editor.active().map(|d| d.scroll_line);
-        self.reveal_caret();
-        // 先按不可变借用算好目标位置，再写入滚动位置（同 `Self::reveal_caret`）。
+        let before = self.editor.active().map(|doc| doc.scroll_line);
+        let Some(row) = self.reveal_position(self.vim_linewise_caret()) else {
+            return;
+        };
         let visible = self.visible_lines() as f64;
-        let row = self
-            .editor
-            .active()
-            .map_or(0.0, |d| d.row_at(d.selection.head) as f64);
         let max_scroll = self.max_scroll_line();
         let Some(doc) = self.editor.active_mut() else {
             return;
@@ -251,19 +248,18 @@ impl App {
         self.request_redraw();
     }
 
-    /// 滚动编辑区使光标可见，不做平滑滚动；供 [`Self::ensure_caret_visible`] 调用。
-    fn reveal_caret(&mut self) {
-        if let Some(doc) = self.editor.active_mut() {
-            let selection = doc.selection;
-            doc.reveal(selection.anchor);
-            doc.reveal(selection.head);
+    /// 直接滚动到指定位置，未指定时显示选区的光标端。返回目标所在的显示行。
+    pub(in crate::app) fn reveal_position(&mut self, position: Option<usize>) -> Option<f64> {
+        let doc = self.editor.active_mut()?;
+        let caret = position.unwrap_or(doc.selection.head);
+        if position.is_none() {
+            doc.reveal(doc.selection.anchor);
         }
+        doc.reveal(caret);
+        let (line, col) = doc.text().pos_to_line_col(caret);
+        let row = doc.row_at(caret) as f64;
         let visible = self.visible_lines() as f64;
-        let caret_line = self
-            .editor
-            .active()
-            .map_or(0, |d| d.text().line_of(d.selection.head));
-        let top = (self.sticky_depth(caret_line) as f64).max(1.0);
+        let top = (self.sticky_depth(line) as f64).max(1.0);
         let width = self.layout.text.w;
         let pad = self.text_pad();
         let cell = self.metrics.cell;
@@ -271,12 +267,7 @@ impl App {
         let max_scroll = self.max_scroll_line();
         let centered = self.markdown_typewriter() && self.scroll.keyed;
 
-        let Some(doc) = self.editor.active_mut() else {
-            return;
-        };
-        let (line, col) = doc.text().pos_to_line_col(doc.selection.head);
-        // 自动换行时按光标所在的显示行计算，且无需横向滚动。
-        let row = doc.row_at(doc.selection.head) as f64;
+        let doc = self.editor.active_mut()?;
 
         let mut scroll = doc.scroll_line;
         if centered {
@@ -290,14 +281,17 @@ impl App {
 
         if doc.is_wrapping() {
             doc.scroll_x = 0.0;
-            return;
+            return Some(row);
         }
         // 按列对齐的 CSV 先计算并记录当前版本的列信息，之后的换算和绘制都使用该结果。
         doc.columns(tab_width);
         // 不换行时每行只显示前 `MAX_LINE_CHARS` 个字符；光标超出时滚动到显示部分的末尾，
         // 避免文本区滚动到没有内容的位置。
         let col = col.min(doc.line_limit(line));
-        let caret_x = doc.col_to_cell(line, col, tab_width) as f32 * cell;
+        let caret_x = self
+            .metrics
+            .text_x(0.0)
+            .x(doc.col_to_x(line, col, tab_width));
         let margin = cell * 4.0;
         let right = width - pad - margin - SCROLLBAR_HIT;
 
@@ -306,17 +300,20 @@ impl App {
         } else if caret_x > doc.scroll_x + right {
             doc.scroll_x = caret_x - right;
         }
+        Some(row)
     }
 
     /// 把当前文档的纵向和横向滚动位置限制在有效范围内；纵向上限见 [`Self::scroll_limit`]。
     pub(in crate::app) fn clamp_scroll(&mut self) {
         let max_scroll = self.scroll_limit();
+        // 合并差异标签的文档本身是空的，横向范围按其中的各段。
+        let combined = self.combined_tab().map(|tab| tab.doc);
 
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
         set_scroll_line(doc, doc.scroll_line.clamp(0.0, max_scroll));
-        if doc.diff.is_some() {
+        if doc.diff.is_some() || combined == Some(doc.id) {
             // 差异的两侧共用一个横向滚动位置。
             let max_x = self.diff_hscroll().map_or(0.0, |h| h.max);
             if let Some(doc) = self.editor.active_mut() {

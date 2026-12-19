@@ -35,6 +35,8 @@ pub(super) struct LiveRaw {
     prose: bool,
     /// 输入法正在组合的文字；只排入正文和表格。
     preedit: Option<Arc<str>>,
+    /// 文档中的链接引用定义（用于解析单段中的引用式链接与图片）。
+    link_defs: Option<Arc<str>>,
 }
 
 /// 读取光标所在叶子块 `live` 的顶层块现在的原文；没有光标或文档不是文本时返回 `None`。
@@ -58,6 +60,7 @@ pub(super) fn live_raw(app: &App, parsed: &Markdown, live: Option<&LiveLeaf>) ->
         caret: snap(live.at).saturating_sub(start),
         prose: live.prose,
         preedit: ((live.prose || live.table) && !preedit.is_empty()).then(|| Arc::from(preedit)),
+        link_defs: parsed.link_defs.clone(),
     })
 }
 
@@ -97,8 +100,13 @@ pub(super) fn with_cx<R>(
     let p = &*app.palette;
     let doc = app.editor.active().and_then(|d| d.path.clone());
     let remote = app.config.markdown_remote_images != Some(false);
-    let image_path =
-        |url: &str| crate::app::preview::markdown::image_path(doc.as_deref(), url, remote);
+    // 插件的说明标签没有路径：本地图片只在插件目录之内解析，网址的图片照常处理。
+    let root = app.plugin_doc_root();
+    let image_path = |url: &str| {
+        let found = crate::app::preview::markdown::image_path(doc.as_deref(), url, remote);
+        let confined = || crate::app::plugins::confined_path(root.as_deref()?, url);
+        found.or_else(confined)
+    };
     let token = |kind| p.token(kind);
     let markdown = &mut app.preview.markdown;
     let mut cx = Cx {
@@ -121,10 +129,12 @@ pub(super) fn with_cx<R>(
         cell: None,
         preedit: false,
         line_numbers: key.numbers,
+        code_wrap: key.code_wrap,
         tall: key.tall,
         repeat: 0,
         toggles: HashMap::new(),
         bleed: key.bleed,
+        heading_number: None,
     };
     let env = Env {
         color: cx.colors.text,
@@ -133,7 +143,8 @@ pub(super) fn with_cx<R>(
     f(&mut cx, env)
 }
 
-/// 排一个宽 `width` 的顶层块 `block`；`raw` 是光标所在的这一块的原文，显示为原文。
+/// 排一个宽 `width` 的顶层块 `block`。`raw` 是光标所在的这一块的原文，显示为原文。`number` 是
+/// 标题前显示的编号，不编号时为 `None`。
 ///
 /// 调用前设好 `cx.repeat`。排出的块记下本次用到的缓存条目。
 pub(super) fn lay_block(
@@ -142,6 +153,7 @@ pub(super) fn lay_block(
     width: f32,
     env: Env,
     raw: Option<&LiveRaw>,
+    number: Option<&str>,
 ) -> LaidBlock {
     let mut out = Out::default();
     cx.text.clear();
@@ -150,7 +162,7 @@ pub(super) fn lay_block(
     cx.memo.take_touched();
     cx.raw = raw.map(|r| {
         let (text, preedit) = (Arc::clone(&r.text), r.preedit.clone());
-        Raw::new(
+        let mut raw = Raw::new(
             text,
             r.leaf.clone(),
             r.parsed_end,
@@ -158,11 +170,16 @@ pub(super) fn lay_block(
             r.caret,
             r.prose,
             preedit,
-        )
+        );
+        raw.link_defs = r.link_defs.clone();
+        raw
     });
     cx.preedit = false;
     cx.cell = None;
+    cx.heading_number = number.map(Box::from);
     let mut flow = cx.block(block, 0.0, 0.0, width, env, &mut out);
+    // 显示原文的标题不取走编号，编号不留给其他块。
+    cx.heading_number = None;
     // 光标所在的叶子块在块里没有找到（写在列表里的公式这类没有原文对照的块）：整个
     // 顶层块显示原文。
     if let Some(raw) = cx.raw.as_mut().filter(|r| !r.done) {

@@ -152,34 +152,35 @@ impl SidebarView {
     }
 }
 
-/// 红绿灯右端距窗口左边缘的距离（逻辑像素），以 `f32` 的位存放；见 [`TRAFFIC_LIGHTS_END`]。
-static LIGHTS_END: AtomicU32 = AtomicU32::new(TRAFFIC_LIGHTS_END.to_bits());
-
-/// 返回红绿灯右端距窗口左边缘的距离（逻辑像素）；没有红绿灯时为 0。
-pub fn traffic_lights_end() -> f32 {
-    f32::from_bits(LIGHTS_END.load(Ordering::Relaxed))
-}
-
-/// 记录红绿灯右端的实际位置（窗口创建、摆放红绿灯后调用），返回位置是否有变化。
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn set_traffic_lights_end(end: f32) -> bool {
-    LIGHTS_END.swap(end.to_bits(), Ordering::Relaxed) != end.to_bits()
-}
-
 /// 总是有的两个侧栏视图。
 pub const BASE_VIEWS: [SidebarView; 2] = [SidebarView::Files, SidebarView::Search];
 
-/// 返回红绿灯右侧第一个按钮的左边缘：侧栏收起时是侧栏开关，展开时是侧栏顶部的「文件」切换。
+/// 返回窗口左端窗口按钮右侧第一个按钮的左边缘：侧栏收起时是侧栏开关，展开时是侧栏顶部的「文件」
+/// 切换。
 ///
 /// 两个按钮里的图标宽度不同（16 和 14），因此按图标可见的左边缘对齐，而不是按按钮对齐：侧栏
-/// 收起和展开时，红绿灯到第一个图标的距离都是 [`LIGHTS_GAP`]。没有红绿灯时按钮距卡片左边缘 8。
-pub(in crate::layout) fn first_button_x(icon_width: f32) -> f32 {
-    let end = traffic_lights_end();
-    if end > 0.0 {
-        end + LIGHTS_GAP - (BUTTON - icon_width) / 2.0
+/// 收起和展开时，窗口按钮到第一个图标的距离都是 [`LEFT_BUTTONS_GAP`]。左端没有窗口按钮时按钮距
+/// 卡片左边缘 8。
+///
+/// `left_end` 是本窗口顶栏左端的窗口按钮的右端（红绿灯，或由应用绘制的窗口按钮），没有时
+/// 为 0。
+pub(in crate::layout) fn first_button_x(icon_width: f32, left_end: f32) -> f32 {
+    if left_end > 0.0 {
+        left_end + LEFT_BUTTONS_GAP - (BUTTON - icon_width) / 2.0
     } else {
         ISLAND_MARGIN + 8.0
     }
+}
+
+/// 本窗口侧栏的最小宽度，`left_end` 同 [`first_button_x`]。
+///
+/// 保证放下顶栏左端的窗口按钮（含 macOS 红绿灯）、侧栏开关和三段视图切换（见 [`view_tabs`]）
+/// 并留出余量，同时不低于 [`MIN_PANEL_WIDTH`]。
+pub fn min_panel_width(left_end: f32) -> f32 {
+    let toggle = first_button_x(icons::SIDEBAR_WIDTH, left_end) + BUTTON;
+    let track = 3.0 * SEGMENT_W + 2.0 * SEGMENT_SPACING + 4.0;
+    let needed = toggle + SEGMENT_GAP + track + 8.0 + ISLAND_GAP / 2.0 + 3.0;
+    needed.ceil().max(MIN_PANEL_WIDTH)
 }
 
 /// 视图切换（分段控件）里一段的宽度（逻辑像素）：图标左右宽松，段与段之间隔

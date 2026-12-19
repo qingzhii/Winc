@@ -15,9 +15,11 @@ pub(in crate::app) struct DragView<'a> {
 }
 
 impl App {
-    /// 处理差异文字上的右键点击，返回差异标签以及是否为右侧；不在文字上时返回 `None`。
+    /// 处理差异文字上的右键点击，返回差异标签以及是否为可编辑的右侧，不在文字上时返回 `None`。
     ///
-    /// 点在选区外时先把光标移到点击处；点在选区内时保留选区，菜单作用于该选区。
+    /// 点在选区外时先把光标移到点击处，点在选区内时保留选区，菜单作用于该选区。右侧的文件未打开
+    /// 时光标同样是只读光标，不为此打开文件：剪切、粘贴等修改时才打开（见
+    /// [`App::edit_at_read_caret`]）。
     pub(in crate::app) fn diff_context_target(
         &mut self,
         x: f32,
@@ -28,9 +30,11 @@ impl App {
         }
         let index = self.editor.active?;
         let id = self.editor.documents[index].id;
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
-        if !self.over_diff_editable(x, y) {
+        let editable_side = self.diff_editable_side_at(x, y);
+        let editable = editable_side.is_some();
+        if !editable_side.is_some_and(|side| self.diff_source_open(index, side)) {
             let view = self.editor.documents[index].diff.as_deref()?;
             let parts = self.diff_parts(view);
             let side = match self.diff_unified_side_at(y) {
@@ -40,7 +44,7 @@ impl App {
             };
             let pos = self.diff_read_pos_at(side, x, y);
             let view = self.editor.documents[index].diff.as_deref_mut()?;
-            view.editing = false;
+            view.editing = None;
             if let Some(pos) = pos {
                 let inside = view.read_selection.is_some_and(|s| {
                     let (a, b) = s.range;
@@ -53,9 +57,10 @@ impl App {
             }
             self.reset_blink();
             self.request_redraw();
-            return Some((id, false));
+            return Some((id, editable));
         }
-        let (source, pos) = self.diff_pos_at(x, y, true)?;
+        let side = editable_side?;
+        let (source, pos) = self.diff_pos_at(side, x, y, false)?;
         let doc = &mut self.editor.documents[source];
         let inside = doc
             .selections()
@@ -68,25 +73,21 @@ impl App {
             doc.goal_cell = None;
         }
         let view = self.editor.documents[index].diff.as_deref_mut()?;
-        view.editing = true;
+        view.editing = Some(side);
         view.read_selection = None;
         self.reset_blink();
         self.request_redraw();
         Some((id, true))
     }
 
-    /// 返回光标所在的右侧行号；光标不在右侧时为 `None`。
+    /// 返回编辑侧的光标行号，或右侧只读光标的行号。
     pub(super) fn diff_caret_line(&self, index: usize) -> Option<usize> {
         let view = self.editor.documents.get(index)?.diff.as_deref()?;
-        if !view.editing {
-            return None;
+        if view.editing.is_none() {
+            let (side, pos) = view.read_caret()?;
+            return (side == RIGHT).then(|| view.new.text.char_to_line(pos));
         }
-        let path = view.new.path.as_deref()?;
-        let source = self
-            .editor
-            .documents
-            .iter()
-            .find(|d| d.path.as_deref() == Some(path))?;
+        let source = self.diff_editing_doc(view)?;
         Some(source.text().pos_to_line_col(source.selection.head).0)
     }
 
@@ -94,11 +95,11 @@ impl App {
     ///
     /// 位于最后一行下方时取最后一行，`past_end` 为 `true`。`open` 为 `true` 时，
     /// 文件尚未打开则在后台打开。
-    fn diff_line_cell_at(&mut self, x: f32, y: f32, open: bool) -> Option<DiffSpot> {
+    fn diff_line_spot(&mut self, side: usize, x: f32, y: f32, open: bool) -> Option<DiffSpot> {
         let index = self.editor.active?;
         let doc = self.editor.documents.get(index)?;
         let view = doc.diff.as_deref()?;
-        let path = view.new.path.clone()?;
+        let path = view.editable_path(side)?.to_owned();
         let parts = self.diff_parts(view);
         if y < parts.body.y {
             return None;
@@ -106,19 +107,19 @@ impl App {
         let lh = self.fonts.line_height;
         let below = f64::from((y - parts.body.y) / lh);
         let visible = f64::from(parts.body.h / lh);
-        let row = view.row_under(RIGHT, doc.scroll_line.max(0.0), visible, below);
-        let (line, past_end) = match view.rows[RIGHT].get(row) {
+        let row = view.row_under(side, doc.scroll_line.max(0.0), visible, below);
+        let (line, past_end) = match view.rows[side].get(row) {
             Some(SideRow::Line { line, .. }) => (*line, false),
             Some(SideRow::Fold { .. }) => return None,
             None => (usize::MAX, true),
         };
-        let cell = self.diff_cell_at(view, RIGHT, row, x);
+        let units = self.diff_at_units(view, side, row, x);
         let source = self.diff_source(&path, open)?;
         let lines = self.editor.documents[source].text().line_count();
         Some(DiffSpot {
             source,
             line: line.min(lines.saturating_sub(1)),
-            cell,
+            units,
             past_end,
         })
     }
@@ -127,24 +128,26 @@ impl App {
     ///
     /// 位于最后一行下方时取文本末尾。
     ///
-    /// `open` 同 [`App::diff_line_cell_at`]。
-    fn diff_pos_at(&mut self, x: f32, y: f32, open: bool) -> Option<(usize, usize)> {
-        let spot = self.diff_line_cell_at(x, y, open)?;
+    /// `open` 同 [`App::diff_line_spot`]。
+    fn diff_pos_at(&mut self, side: usize, x: f32, y: f32, open: bool) -> Option<(usize, usize)> {
+        let spot = self.diff_line_spot(side, x, y, open)?;
         let tab_width = self.editor.active_tab_width();
         let doc = &self.editor.documents[spot.source];
         if spot.past_end {
             return Some((spot.source, doc.text().end_pos()));
         }
-        let col = doc.cell_to_col(spot.line, spot.cell, tab_width);
-        Some((spot.source, doc.text().line_col_to_pos(spot.line, col)))
+        let col = doc.x_to_col(spot.line, spot.units, tab_width);
+        let pos = doc.text().line_col_to_pos(spot.line, col);
+        Some((spot.source, movement::snap_to_grapheme(doc.text(), pos)))
     }
 
     /// 处理差异文字上的点击，返回是否已处理。
     ///
     /// 行为同编辑区：单击放置光标（`⇧` 单击扩大选区），双击选词，三击或点击行号选整行，
     /// 按住后继续拖动时按相同单位扩展。左侧只读，选中后可以复制；右侧不是工作区文件时同样只读。
-    /// 右侧是工作区文件时可以编辑，之后输入的文字写入右侧文件；`⌥` 单击添加或移除光标，
-    /// `⌥` 拖动添加一个选区，`⇧⌥` 拖动进行列选择。点在选区外时收起选区。
+    /// 右侧是工作区文件时可以编辑，之后输入的文字写入右侧文件，文件未打开时在开始修改时才打开。
+    /// `⌥` 单击添加或移除光标，`⌥` 拖动添加一个选区，`⇧⌥` 拖动进行列选择。点在选区外时收起
+    /// 选区。
     pub(in crate::app) fn click_diff(&mut self, x: f32, y: f32) -> bool {
         // 过渡期间行的位置逐帧变化：先结束过渡，点击按最终的排版判定。
         self.finish_diff_fold(true);
@@ -155,8 +158,12 @@ impl App {
             return false;
         };
         let parts = self.diff_parts(view);
-        let editable = view.new.path.is_some();
-        self.focus = Focus::Editor;
+        if view.image.is_some() {
+            self.set_focus(Focus::Editor);
+            return true;
+        }
+        let (unified, has_new) = (view.is_unified(), view.new.text.len_chars() > 0);
+        self.set_focus(Focus::Editor);
         // 点击后光标不再停在跳转到的那一段，因此清除当前段标记。
         if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
             view.focus = None;
@@ -167,28 +174,34 @@ impl App {
             self.pointer.modifiers.alt_key(),
         );
 
-        let right = parts.panes[RIGHT];
         let on_pane = |pane: &DiffPane| pane.text.contains(x, y) || pane.gutter.contains(x, y);
         let on_left = on_pane(&parts.panes[LEFT]);
-        let on_right = on_pane(&right);
-        // 单栏的两列行号共用一个文字区：所属侧由该行决定，与鼠标所在的列无关。
-        let (read_side, on_right) = match self.diff_unified_side_at(y) {
-            Some(side) if on_left || on_right => {
-                ((side == LEFT || !editable).then_some(side), true)
+        let on_right = on_pane(&parts.panes[RIGHT]);
+        let on_gutter = parts.panes.iter().any(|pane| pane.gutter.contains(x, y));
+        let side = match (on_left, on_right) {
+            (false, false) => {
+                if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
+                    view.editing = None;
+                    view.read_selection = None;
+                }
+                self.request_redraw();
+                return true;
             }
-            Some(_) => (None, false),
-            None if on_left => (Some(LEFT), on_right),
-            None => ((!editable && on_right).then_some(RIGHT), on_right),
+            _ if unified => self.diff_unified_side_at(y).unwrap_or(
+                if has_new || self.diff_path_at(index, RIGHT).is_some() {
+                    RIGHT
+                } else {
+                    LEFT
+                },
+            ),
+            (true, _) => LEFT,
+            _ => RIGHT,
         };
-        let on_gutter = parts.panes[LEFT].gutter.contains(x, y) || right.gutter.contains(x, y);
+        let writable = self.diff_path_at(index, side).is_some()
+            && ((alt && !on_gutter) || self.diff_source_open(index, side));
         // `⌘` 单击转到定义，其他平台上为 `Ctrl` 单击（同编辑区）：先放光标，再在该处查找。
-        let jump = if cfg!(target_os = "macos") {
-            self.pointer.modifiers.super_key()
-        } else {
-            self.pointer.modifiers.control_key()
-        } && count == 1
-            && !on_gutter;
-        if let Some(side) = read_side {
+        let jump = self.command_held() && !on_gutter;
+        if !writable {
             let unit = if on_gutter {
                 SelectUnit::Line
             } else {
@@ -196,7 +209,7 @@ impl App {
             };
             let pos = self.diff_read_pos_at(side, x, y);
             if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
-                view.editing = false;
+                view.editing = None;
                 if let Some(pos) = pos {
                     let held = view.read_selection.filter(|s| s.side == side);
                     let origin = match held {
@@ -219,22 +232,23 @@ impl App {
             self.request_redraw();
             return true;
         }
-        if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
-            view.read_selection = None;
-        }
-
-        if !(editable && on_right) {
-            if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
-                view.editing = false;
-            }
-            self.request_redraw();
-            return true;
+        // `⌥` 单击在只读光标之外再添加一个光标：先把只读光标放进文档。
+        if alt
+            && !shift
+            && !on_gutter
+            && self.editor.documents[index]
+                .diff
+                .as_deref()
+                .and_then(|view| view.read_selection)
+                .is_some_and(|selection| selection.side == side)
+        {
+            self.edit_at_read_caret();
         }
         if alt && shift && !on_gutter {
             self.start_diff_columns(x, y);
             return true;
         }
-        let Some((source, pos)) = self.diff_pos_at(x, y, true) else {
+        let Some((source, pos)) = self.diff_pos_at(side, x, y, true) else {
             return true;
         };
         let unit = if on_gutter {
@@ -270,7 +284,8 @@ impl App {
             doc.selection = Selection::new(anchor, head);
         }
         if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
-            view.editing = true;
+            view.editing = Some(side);
+            view.read_selection = None;
         }
         self.ime.preedit.clear();
         if jump && !add {
@@ -319,12 +334,6 @@ impl App {
 
     /// 差异中拖选或列选择时，鼠标停在边缘之外且该方向仍可滚动时返回 `true`。
     pub(in crate::app) fn diff_drag_autoscrolling(&self) -> bool {
-        let (side, sideways) = match self.pointer.drag {
-            crate::app::Drag::DiffSelect { unit, .. } => (RIGHT, unit != SelectUnit::Line),
-            crate::app::Drag::DiffColumns { .. } => (RIGHT, true),
-            crate::app::Drag::DiffSelectRead { side, unit, .. } => (side, unit != SelectUnit::Line),
-            _ => return false,
-        };
         let own = self.editor.active().and_then(|doc| {
             Some(DragView {
                 area: self.layout.editor,
@@ -343,6 +352,14 @@ impl App {
         }) = own.or_else(|| self.combined_drag_diff_view())
         else {
             return false;
+        };
+        let (side, sideways) = match self.pointer.drag {
+            crate::app::Drag::DiffSelect { unit, .. } => {
+                (view.editing.unwrap_or(RIGHT), unit != SelectUnit::Line)
+            }
+            crate::app::Drag::DiffColumns { .. } => (view.editing.unwrap_or(RIGHT), true),
+            crate::app::Drag::DiffSelectRead { side, unit, .. } => (side, unit != SelectUnit::Line),
+            _ => return false,
         };
         let parts = diff_parts(area, view, self.metrics.cell, self.diff.split_share);
         let bars = DiffHScroll::of(
@@ -371,8 +388,15 @@ impl App {
         origin: (usize, usize),
         add: bool,
     ) {
-        let (x, y) = self.diff_drag_scroll(RIGHT, x, y, unit != SelectUnit::Line);
-        if let Some((source, pos)) = self.diff_pos_at(x, y, false) {
+        let Some(side) = self
+            .editor
+            .active()
+            .and_then(|doc| doc.diff.as_deref()?.editing)
+        else {
+            return;
+        };
+        let (x, y) = self.diff_drag_scroll(side, x, y, unit != SelectUnit::Line);
+        if let Some((source, pos)) = self.diff_pos_at(side, x, y, false) {
             let doc = &mut self.editor.documents[source];
             let (anchor, head) = unit.extend(doc.text(), origin, pos);
             if add {
@@ -387,29 +411,39 @@ impl App {
 
     /// 在右侧开始列选择（`⇧⌥` 拖动、中键拖动）：先在按下处放置一个光标，拖动时选择一列。
     pub(in crate::app) fn start_diff_columns(&mut self, x: f32, y: f32) {
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
-        let Some(spot) = self.diff_line_cell_at(x, y, true) else {
+        let Some(side) = self.diff_editable_side_at(x, y) else {
+            return;
+        };
+        let Some(spot) = self.diff_line_spot(side, x, y, true) else {
             return;
         };
         self.editor.documents[spot.source].record_cursors();
         if let Some(view) = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut()) {
-            view.editing = true;
+            view.editing = Some(side);
             view.read_selection = None;
         }
-        let anchor = (spot.line, spot.cell);
+        let anchor = (spot.line, spot.units);
         self.pointer.drag = crate::app::Drag::DiffColumns { anchor };
         self.drag_diff_columns(x, y, anchor);
     }
 
     /// 列选择拖动到 (`x`, `y`)：从 `anchor`（行，显示列）到鼠标处，每行一个选区。
     pub(in crate::app) fn drag_diff_columns(&mut self, x: f32, y: f32, anchor: (usize, usize)) {
-        let (x, y) = self.diff_drag_scroll(RIGHT, x, y, true);
+        let Some(side) = self
+            .editor
+            .active()
+            .and_then(|doc| doc.diff.as_deref()?.editing)
+        else {
+            return;
+        };
+        let (x, y) = self.diff_drag_scroll(side, x, y, true);
         let tab_width = self.editor.active_tab_width();
-        if let Some(spot) = self.diff_line_cell_at(x, y, false) {
-            self.editor.documents[spot.source].select_columns(
+        if let Some(spot) = self.diff_line_spot(side, x, y, false) {
+            self.editor.documents[spot.source].select_columns_units(
                 anchor,
-                (spot.line, spot.cell),
+                (spot.line, spot.units),
                 tab_width,
             );
             self.reset_blink();
@@ -433,23 +467,24 @@ impl App {
             Some(SideRow::Fold { .. }) => return None,
             None => return Some(view.side(side).text.len_chars()),
         };
-        let cell = self.diff_cell_at(view, side, row, x);
-        self.diff_read_pos(side, line, cell)
+        let units = self.diff_at_units(view, side, row, x);
+        self.diff_read_pos(side, line, units)
     }
 
     /// 返回窗口横坐标 `x` 在第 `side` 侧显示行 `row` 中对应的显示列（自动换行时从该行的
     /// 开头算起）。
-    pub(super) fn diff_cell_at(&self, view: &DiffView, side: usize, row: usize, x: f32) -> usize {
+    pub(super) fn diff_at_units(&self, view: &DiffView, side: usize, row: usize, x: f32) -> usize {
         let scroll_x = self.editor.active().map_or(0.0, |doc| doc.scroll_x);
         let pane = self.diff_parts(view).panes[side];
-        let cell = ((x - pane.text.x - DIFF_TEXT_PAD + scroll_x) / self.metrics.cell)
-            .round()
-            .max(0.0) as usize;
-        view.cell_in_row(side, row, cell)
+        let units = self
+            .metrics
+            .text_x(pane.text.x + DIFF_TEXT_PAD - scroll_x)
+            .units(x);
+        view.line_x_units(side, row, units)
     }
 
-    /// 返回第 `side` 侧第 `line` 行显示列 `cell` 处的位置（字符偏移），不超过该行的末尾。
-    pub(super) fn diff_read_pos(&self, side: usize, line: usize, cell: usize) -> Option<usize> {
+    /// 返回第 `side` 侧第 `line` 行定点位置 `units` 处的位置（字符偏移），不超过该行的末尾。
+    pub(super) fn diff_read_pos(&self, side: usize, line: usize, units: usize) -> Option<usize> {
         let view = self.editor.active()?.diff.as_deref()?;
         let text = &view.side(side).text;
         let slice = text.line(line);
@@ -459,8 +494,15 @@ impl App {
                 .reversed()
                 .take_while(|c| matches!(c, '\n' | '\r'))
                 .count();
-        let col = winc_core::text::cell_to_col(slice, cell, self.editor.active_tab_width());
-        Some(text.line_to_char(line) + col.min(content))
+        use winc_core::text::{CellLayout, Gaps, Units};
+        let rule = view.cell_rule(self.editor.active_tab_width());
+        let col = Units {
+            rule,
+            gaps: Gaps::NONE,
+        }
+        .cell_to_col(slice, units);
+        let pos = text.line_to_char(line) + col.min(content);
+        Some(winc_core::movement::snap_to_grapheme(text, pos))
     }
 
     /// 在只读一侧拖选：按按下时的单位从 `origin` 扩展到鼠标处。
@@ -488,18 +530,40 @@ impl App {
         let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) else {
             return false;
         };
+        if view.image.is_some() {
+            return false;
+        }
         let parts = self.diff_parts(view);
         parts.panes[LEFT].text.contains(x, y) || parts.panes[RIGHT].text.contains(x, y)
     }
 
-    /// 鼠标是否位于差异右侧的可编辑文字上。
+    /// 鼠标是否位于差异中可编辑的文字上。
     pub(in crate::app) fn over_diff_editable(&self, x: f32, y: f32) -> bool {
-        let Some(view) = self.editor.active().and_then(|d| d.diff.as_deref()) else {
-            return false;
+        self.diff_editable_side_at(x, y).is_some()
+    }
+
+    fn diff_editable_side_at(&self, x: f32, y: f32) -> Option<usize> {
+        let view = self.editor.active()?.diff.as_deref()?;
+        let parts = self.diff_parts(view);
+        let pane = if parts.panes[RIGHT].text.contains(x, y) {
+            RIGHT
+        } else if parts.panes[LEFT].text.contains(x, y) {
+            LEFT
+        } else {
+            return None;
         };
-        view.new.path.is_some()
-            && self.diff_parts(view).panes[RIGHT].text.contains(x, y)
-            && self.diff_unified_side_at(y) != Some(LEFT)
+        let side = self.diff_unified_side_at(y).unwrap_or(pane);
+        let path = view.editable_path(side)?;
+        self.file_compare_document(path)
+            .is_none_or(Document::text_editable)
+            .then_some(side)
+    }
+
+    fn diff_path_at(&self, index: usize, side: usize) -> Option<&Path> {
+        self.editor.documents[index]
+            .diff
+            .as_deref()?
+            .editable_path(side)
     }
 
     /// 返回单栏时窗口纵坐标 `y` 处的显示行所属的一侧；并排时或该位置没有行时为 `None`。

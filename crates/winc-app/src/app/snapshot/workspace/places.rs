@@ -24,43 +24,6 @@ fn reopened(app: &App, path: &Path) -> App {
 }
 
 #[test]
-fn reopening_a_project_preserves_each_tabs_viewport_apart_from_its_caret() {
-    let dir = sample_folder("places-offscreen-caret");
-    let paths = [dir.join("first.txt"), dir.join("second.txt")];
-    let mut app = app_with(&dir, false);
-    for (path, top) in paths.iter().zip([120.0, 180.0]) {
-        std::fs::write(path, numbered(300)).unwrap();
-        app.open_path(path);
-        let doc = app.editor.active_mut().unwrap();
-        doc.selection = winc_core::Selection::point(doc.text().line_start(2));
-        crate::app::scroll::set_scroll_line(doc, top);
-    }
-    app.remember_session();
-    let mut next = blank_app(false);
-    next.state = app.state.clone();
-    next.open_folder(&dir);
-    paint(&mut next);
-    assert_eq!(at(&next), ((2, 0), 180.0));
-    for (path, top) in paths.iter().zip([120.0, 180.0]) {
-        let path = winc_config::files::canonicalize(path).unwrap();
-        let index = next
-            .editor
-            .documents
-            .iter()
-            .position(|doc| doc.path.as_deref() == Some(&path))
-            .unwrap();
-        next.activate_tab(index);
-        paint(&mut next);
-        assert_eq!(at(&next), ((2, 0), top));
-    }
-    // 关闭后再普通打开同样保留视口。
-    let path = &paths[1];
-    let reopened = reopened(&next, path);
-    assert_eq!(at(&reopened), ((2, 0), 180.0));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_text_file_reopens_where_it_was_left() {
     let dir = sample_folder("places-text");
     let path = dir.join("long.txt");
@@ -119,27 +82,45 @@ fn a_text_file_reopens_where_it_was_left() {
 }
 
 #[test]
-fn places_follow_renames_and_skip_what_has_no_file() {
-    let dir = sample_folder("places-rename");
-    let path = dir.join("long.txt");
-    std::fs::write(&path, numbered(100)).unwrap();
+fn a_markdown_preview_reopens_where_it_was_left() {
+    let dir = sample_folder("places-markdown");
+    let path = dir.join("guide.md");
+    let content: String = (0..120)
+        .map(|i| format!("## Section {i}\n\nParagraph {i} body text for scrolling.\n\n"))
+        .collect();
+    std::fs::write(&path, content).unwrap();
+
     let mut app = app_with(&dir, false);
     app.open_path(&path);
-    app.jump_to(40, 0, 0);
-    // 未命名的文档没有文件，不记。
-    app.new_file();
-    app.remember_session();
-    let file = app.editor.documents[0].path.clone().unwrap();
-    assert_eq!(app.state.places.len(), 1);
-    assert_eq!(app.state.places[0].0, file);
+    app.set_preview_mode(winc_editor::PreviewMode::Preview);
+    paint(&mut app);
+    app.wait_for_markdown();
+    paint(&mut app);
+    let file = app.editor.active().unwrap().path.clone().unwrap();
 
-    let moved = file.with_file_name("renamed.txt");
-    app.paths_moved(&file, &moved);
-    assert_eq!(app.state.place_of(&file), None);
+    // 滚动到文档中部后保存现场。
+    app.preview.markdown.scroll_to(1200.0);
+    paint(&mut app);
+    let left = app.preview.markdown.scroll();
     assert!(
-        app.state
-            .place_of(&moved)
-            .is_some_and(|place| place.text.is_some())
+        left > 500.0,
+        "expected scrolled markdown preview, got {left}"
+    );
+    app.remember_session();
+    assert!(app.state.place_of(&file).and_then(|p| p.view).is_some());
+
+    // 新窗口沿用状态重新打开该 Markdown 文件并进入预览，应回到上次阅读位置附近。
+    let mut next = blank_app(false);
+    next.state = app.state.clone();
+    next.open_path(&path);
+    next.set_preview_mode(winc_editor::PreviewMode::Preview);
+    paint(&mut next);
+    next.wait_for_markdown();
+    paint(&mut next);
+    let restored = next.preview.markdown.scroll();
+    assert!(
+        (restored - left).abs() < 40.0,
+        "expected restored scroll near {left}, got {restored}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

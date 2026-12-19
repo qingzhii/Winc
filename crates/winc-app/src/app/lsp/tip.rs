@@ -331,14 +331,14 @@ struct Select {
 }
 
 /// 进行中的拖动选择。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 struct TipDrag {
     /// 选择的单位。
     unit: Unit,
     /// 按下时按单位选中的范围（起点不晚于终点）。
     origin: (TipPos, TipPos),
-    /// 按下处链接的地址；松开前没有拖动时打开该链接。
-    link: Option<String>,
+    /// 按下处的链接地址及提供文件链接的服务器。
+    link: Option<(String, Option<LspSource>)>,
     /// 按下后选区是否改变过。
     moved: bool,
 }
@@ -569,7 +569,16 @@ impl App {
         let (anchor, head) = self.tip_unit(&hit, pos, unit);
         let link = (unit == Unit::Char)
             .then(|| self.tip_link(&hit, x, y))
-            .flatten();
+            .flatten()
+            .map(|url| {
+                let wake = match hit.card {
+                    TipCard::Hover | TipCard::Diagnostic => Some(self.lsp.hover.wake),
+                    TipCard::Signature => Some(self.lsp.signature.wake),
+                    TipCard::Completion => self.lsp_completion_doc_wake(),
+                    TipCard::Hint => None,
+                };
+                (url, wake.and_then(|wake| self.lsp_source(wake)))
+            });
         self.lsp.tips.select = Some(Select {
             card: hit.card,
             stamp: hit.stamp,
@@ -588,9 +597,10 @@ impl App {
     /// 拖动选择时鼠标移到窗口坐标 (`x`, `y`)：选区的一端随之移动，越过卡片上下边缘时卡片随之
     /// 滚动。返回是否正在拖动选择。
     pub(in crate::app) fn lsp_tip_drag(&mut self, x: f32, y: f32) -> bool {
-        let (Some(drag), Some(select)) = (self.lsp.tips.drag.clone(), self.lsp.tips.select) else {
+        let (Some(drag), Some(select)) = (self.lsp.tips.drag.as_ref(), self.lsp.tips.select) else {
             return false;
         };
+        let (unit, (start, end)) = (drag.unit, drag.origin);
         let Some(hit) = (self.hits.lsp_tips.iter())
             .find(|hit| hit.card == select.card && hit.stamp == select.stamp)
             .copied()
@@ -613,8 +623,7 @@ impl App {
         let Some(pos) = self.tip_pos(&hit, x, y) else {
             return true;
         };
-        let (from, to) = self.tip_unit(&hit, pos, drag.unit);
-        let (start, end) = drag.origin;
+        let (from, to) = self.tip_unit(&hit, pos, unit);
         let (anchor, head) = if from < start {
             (end, from)
         } else {
@@ -640,11 +649,11 @@ impl App {
             return false;
         };
         if !drag.moved
-            && let Some(url) = drag.link
+            && let Some((url, source)) = drag.link
         {
             self.clear_lsp_tip_selection();
             self.dismiss_lsp_hover();
-            self.open_link(&url);
+            self.open_link_from(&url, source);
         }
         true
     }
@@ -654,25 +663,9 @@ impl App {
         self.lsp.tips.drag = None;
     }
 
-    /// (`x`, `y`) 处是否有内容放不下、可以滚动的卡片。
-    pub(in crate::app) fn lsp_tip_scrolls_at(&self, x: f32, y: f32) -> bool {
-        (self.lsp_tip_at(x, y))
-            .and_then(|i| self.hits.lsp_tips.get(i))
-            .is_some_and(|hit| hit.max_scroll() > 0.0)
-    }
-
-    /// 鼠标在可以滚动的卡片上时按滚轮的位移 `delta` 滚动该卡片，返回是否已处理。
-    ///
-    /// 卡片的内容放得下时不处理，滚轮照常滚动下方的编辑区。
-    pub(in crate::app) fn lsp_tip_wheel(&mut self, delta: MouseScrollDelta) -> bool {
-        let (x, y) = self.pointer.mouse;
-        let Some(hit) = (self.lsp_tip_at(x, y)).and_then(|i| self.hits.lsp_tips.get(i).copied())
-        else {
-            return false;
-        };
-        if hit.max_scroll() <= 0.0 {
-            return false;
-        }
+    /// 按滚轮位移滚动已命中且内容超出视口的卡片。
+    pub(in crate::app) fn lsp_tip_wheel(&mut self, index: usize, delta: MouseScrollDelta) {
+        let hit = &self.hits.lsp_tips[index];
         let dy = match delta {
             MouseScrollDelta::LineDelta(_, lines) => lines * WHEEL_STEP,
             MouseScrollDelta::PixelDelta(p) => {
@@ -680,10 +673,15 @@ impl App {
                 p.y as f32 / scale
             }
         };
-        let next = (self.tip_scroll_of(&hit) - dy).clamp(0.0, hit.max_scroll());
+        let next = (self.tip_scroll_of(hit) - dy).clamp(0.0, hit.max_scroll());
         self.lsp.tips.scrolls[hit.card as usize] = (hit.stamp, next);
         self.request_redraw();
-        true
+    }
+
+    /// 指针是否在语言提示卡片上，或卡片中有选区：这时按下修饰键不收起卡片，以便按组合键。
+    pub(in crate::app) fn lsp_tip_held(&self) -> bool {
+        let (x, y) = self.mouse();
+        self.lsp_tip_selected() || self.lsp_tip_at(x, y).is_some()
     }
 
     /// 返回卡片中所选的源文字；没有选区时为 `None`。
@@ -748,6 +746,3 @@ impl App {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;

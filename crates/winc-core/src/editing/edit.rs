@@ -45,6 +45,9 @@ impl Change {
 pub enum EditKind {
     /// 连续键入的单个字符，可以和上一次合并成一个撤销单元。
     Typing,
+    /// 连续删除（退格、向后删除，无选区）：删除的文字首尾相接、不跨行时可以和上一次合并成一个
+    /// 撤销单元。
+    Deleting,
     /// 其他编辑，各自是独立的撤销单元。
     Other,
     /// 整体换成了另一份文本：事务不记录修改的文字，撤销、重做时由调用方换回自己保存的文本（见
@@ -232,7 +235,15 @@ pub fn backspace(
         movement::prev_grapheme(text, pos)
     };
 
-    delete_range(text, selection, from, pos)
+    deleting(delete_range(text, selection, from, pos))
+}
+
+/// 把没有选区时的删除标为 [`EditKind::Deleting`]，使连续的删除合并成一个撤销单元。
+fn deleting(transaction: Option<Transaction>) -> Option<Transaction> {
+    transaction.map(|transaction| Transaction {
+        kind: EditKind::Deleting,
+        ..transaction
+    })
 }
 
 /// 返回删除光标前后各一个字符的事务，用于删除空的括号或引号对；光标位于文档开头时返回 `None`。
@@ -289,7 +300,7 @@ pub fn delete_forward(text: &impl Lines, selection: Selection, word: bool) -> Op
     } else {
         movement::next_grapheme(text, pos)
     };
-    delete_range(text, selection, pos, to)
+    deleting(delete_range(text, selection, pos, to))
 }
 
 /// 返回回车（插入换行）的事务。
@@ -315,9 +326,7 @@ pub fn newline(text: &impl Lines, selection: Selection, options: &EditOptions<'_
     let after = rest.chars().find(|c| !c.is_whitespace());
 
     // 纯文本和 Markdown 的 `indent_after` 为空，括号也不参与判断：行文中的括号不是代码结构。
-    let opens = before.is_some_and(|c| options.indent_after.contains(&c))
-        || (!options.indent_after.is_empty() && unclosed_bracket(slice.slice(..col), options))
-        || (options.tag_indent && before == Some('>') && opens_tag(slice.slice(..col), rest));
+    let opens = opens_block(slice.slice(..col), before, rest, options);
     let between_pair = matches!(
         (before, after),
         (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
@@ -469,10 +478,83 @@ pub fn selected_lines(text: &impl Lines, selection: Selection) -> (usize, usize)
     (first, last)
 }
 
+/// `before_slice`（行内截至光标处的内容，`before` 是其中最后一个非空白字符）是否开启了一个
+/// 新的缩进块，见 [`newline`] 与 [`indent`]。
+fn opens_block(
+    before_slice: RopeSlice<'_>,
+    before: Option<char>,
+    rest: RopeSlice<'_>,
+    options: &EditOptions<'_>,
+) -> bool {
+    before.is_some_and(|c| options.indent_after.contains(&c))
+        || (!options.indent_after.is_empty() && unclosed_bracket(before_slice, options))
+        || (options.tag_indent && before == Some('>') && opens_tag(before_slice, rest))
+}
+
+/// 向上查找参考行时最多扫描的空行数，避免在超大空文件里线性扫描。
+const INDENT_CONTEXT_SCAN: usize = 64;
+
+/// 根据 `line` 上方最近的非空行推算当前行的目标缩进；无法推算时返回 `None`。
+///
+/// `starts_closing` 为真表示当前行以右括号（`}`、`]`、`)`）开头，目标是与开启该块的缩进对齐。
+fn contextual_indent(
+    text: &impl Lines,
+    line: usize,
+    starts_closing: bool,
+    options: &EditOptions<'_>,
+) -> Option<String> {
+    let min_line = line.saturating_sub(INDENT_CONTEXT_SCAN);
+    for prev in (min_line..line).rev() {
+        let content = text.line_content(prev);
+        let slice = content.slice();
+        let before = slice
+            .chars_at(slice.len_chars())
+            .reversed()
+            .find(|c| !c.is_whitespace());
+        let Some(last) = before else {
+            continue;
+        };
+        let mut target: String = slice
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let opens = opens_block(slice, Some(last), RopeSlice::from(""), options);
+        if starts_closing {
+            if !opens {
+                dedent_once(&mut target, options);
+            }
+        } else if opens {
+            target.push_str(options.indent_unit);
+        }
+        return Some(target);
+    }
+    None
+}
+
+/// 从缩进字符串 `indent` 末尾去掉一级缩进。
+fn dedent_once(indent: &mut String, options: &EditOptions<'_>) {
+    if indent.ends_with('\t') {
+        indent.pop();
+        return;
+    }
+    let unit = if options.indent_unit == "\t" {
+        options.tab_width.max(1)
+    } else {
+        options.indent_unit.chars().count().max(1)
+    };
+    let trim = indent
+        .bytes()
+        .rev()
+        .take(unit)
+        .take_while(|&b| b == b' ')
+        .count();
+    indent.truncate(indent.len() - trim);
+}
+
 /// 返回 Tab 键的事务。
 ///
-/// 没有选区时在光标处插入一级缩进（缩进单位是空格时补齐到下一个缩进位）；有选区时对选区
-/// 覆盖的行整体缩进。
+/// 没有选区时：光标位于空行或行首缩进区域且当前缩进小于上下文目标缩进时，一次补齐到目标层级；
+/// 否则在光标处插入一级缩进（缩进单位是空格时补齐到下一个缩进位）。有选区时对选区覆盖的行整体缩进。
 pub fn indent(text: &impl Lines, selection: Selection, options: &EditOptions<'_>) -> Transaction {
     let multi_line = {
         let (a, b) = selected_lines(text, selection);
@@ -481,12 +563,40 @@ pub fn indent(text: &impl Lines, selection: Selection, options: &EditOptions<'_>
 
     if !multi_line && selection.is_empty() {
         let (line, col) = text.pos_to_line_col(selection.head);
+        let content = text.line_content(line);
+        let slice = content.slice();
+        let leading_ws = slice.chars().take_while(|&c| c == ' ' || c == '\t').count();
+
+        if col <= leading_ws {
+            let starts_closing = !options.indent_after.is_empty()
+                && matches!(slice.get_char(leading_ws), Some('}' | ']' | ')'));
+            if let Some(target) = contextual_indent(text, line, starts_closing, options) {
+                let existing_cell = text::col_to_cell(slice, leading_ws, options.tab_width);
+                let target_cell = text::col_to_cell(
+                    RopeSlice::from(target.as_str()),
+                    target.chars().count(),
+                    options.tab_width,
+                );
+                if target_cell > existing_cell {
+                    let start = text.line_start(line);
+                    let mut transaction = replace_selection(
+                        text,
+                        Selection::new(start, start + leading_ws),
+                        &target,
+                        EditKind::Other,
+                    );
+                    transaction.before = selection;
+                    transaction.after = Selection::point(start + target.chars().count());
+                    return transaction;
+                }
+            }
+        }
 
         let inserted = if options.indent_unit == "\t" {
             "\t".to_owned()
         } else {
             let unit = options.indent_unit.chars().count().max(1);
-            let cell = text::col_to_cell(text.line_content(line).slice(), col, options.tab_width);
+            let cell = text::col_to_cell(slice, col, options.tab_width);
             " ".repeat(unit - cell % unit)
         };
 
@@ -597,10 +707,11 @@ pub fn outdent(
     Some(Transaction::new(changes, selection, after, EditKind::Other))
 }
 
-/// 返回切换行注释的事务；语言没有注释，或覆盖的行都是空行时返回 `None`。
+/// 返回切换行注释的事务，语言没有注释时返回 `None`。
 ///
-/// 所有非空行都已注释时取消注释，否则在这些行的最小缩进处加上注释前缀。语言没有行注释、只有
-/// 块注释（CSS、HTML）时改为切换块注释：选中的各行整体包进块注释，已经整体包着时去掉。
+/// 所有非空行都已注释时取消注释，否则在这些行的最小缩进处加上注释前缀，空行不参与判断，也不加
+/// 注释。覆盖的行都是空行时，在这些行的最小长度处加上注释前缀。语言没有行注释、只有块注释（CSS、
+/// HTML）时改为切换块注释：选中的各行整体包进块注释，已经整体包着时去掉。
 pub fn toggle_comment(
     text: &impl Lines,
     selection: Selection,
@@ -612,19 +723,20 @@ pub fn toggle_comment(
     let (first, last) = selected_lines(text, selection);
     let trimmed = prefix.trim_end();
 
-    let lines: Vec<usize> = (first..=last)
+    let filled: Vec<usize> = (first..=last)
         .filter(|&l| !text::is_blank(text.line_content(l).slice()))
         .collect();
 
-    if lines.is_empty() {
-        return None;
-    }
-
-    let all_commented = lines.iter().all(|&l| {
-        let content = text.line_content(l);
-        let slice = content.slice();
-        text::starts_with(slice.slice(text::leading_whitespace(slice)..), trimmed)
-    });
+    let (lines, all_commented) = if filled.is_empty() {
+        ((first..=last).collect(), false)
+    } else {
+        let all = filled.iter().all(|&l| {
+            let content = text.line_content(l);
+            let slice = content.slice();
+            text::starts_with(slice.slice(text::leading_whitespace(slice)..), trimmed)
+        });
+        (filled, all)
+    };
 
     let mut changes = Vec::new();
     let mut delta: isize = 0;
@@ -671,8 +783,10 @@ pub fn toggle_comment(
 }
 
 /// 返回切换块注释 `(open, close)` 的事务：选中的各行从第一行的缩进之后到最后一个非空行的末尾
-/// （不含行尾空白）整体包进块注释，两端各隔一个空格；已经整体包着时去掉。覆盖的行都是空行时返回
-/// `None`。
+/// （不含行尾空白）整体包进块注释，两端各隔一个空格，已经整体包着时去掉。
+///
+/// 只覆盖一行空行时在行末插入一对注释符，中间隔两个空格，光标落在两个空格之间。覆盖多行且都是
+/// 空行时返回 `None`。
 fn toggle_block_comment(
     text: &impl Lines,
     selection: Selection,
@@ -680,7 +794,10 @@ fn toggle_block_comment(
 ) -> Option<Transaction> {
     let (first, last) = selected_lines(text, selection);
     let filled = |l: usize| !text::is_blank(text.line_content(l).slice());
-    let top = (first..=last).find(|&l| filled(l))?;
+    let Some(top) = (first..=last).find(|&l| filled(l)) else {
+        return (first == last)
+            .then(|| insert_block_comment(selection, text.line_end(first), open, close));
+    };
     let bottom = (first..=last).rev().find(|&l| filled(l))?;
     let start = text.line_start(top) + text::leading_whitespace(text.line_content(top).slice());
     let tail = text.line_content(bottom);
@@ -734,6 +851,144 @@ fn toggle_block_comment(
     };
     let after = shift_selection(selection, &changes);
     Some(Transaction::new(changes, selection, after, EditKind::Other))
+}
+
+/// 返回切换选区块注释 `(open, close)` 的事务，`block_comment` 为 `None` 时返回 `None`。
+///
+/// 选区（去掉两端的空白）的开头所在行在开头处或之前有 `open`、结尾所在行在结尾处或之后有
+/// `close`，且两者之间没有别的 `close` 时，去掉这对注释符以及紧挨着的各一个空格。否则用块注释
+/// 包住选区，两端各隔一个空格，选区仍是原来的文字。没有选区时在光标处插入一对注释符，中间隔两个
+/// 空格，光标落在两个空格之间。
+pub fn toggle_selection_block_comment(
+    text: &impl Lines,
+    selection: Selection,
+    block_comment: Option<(&str, &str)>,
+) -> Option<Transaction> {
+    let (open, close) = block_comment?;
+    let (from, to) = (selection.from(), selection.to());
+    let changes = match enclosing_block_comment(text, from, to, open, close) {
+        Some(changes) => changes,
+        None if selection.is_empty() => {
+            return Some(insert_block_comment(selection, from, open, close));
+        }
+        None => {
+            let head = format!("{open} ");
+            let shift = head.chars().count();
+            let changes = vec![
+                Change {
+                    start: from,
+                    removed: String::new(),
+                    inserted: head,
+                },
+                Change {
+                    start: to + shift,
+                    removed: String::new(),
+                    inserted: format!(" {close}"),
+                },
+            ];
+            let after = Selection::new(selection.anchor + shift, selection.head + shift);
+            return Some(Transaction::new(changes, selection, after, EditKind::Other));
+        }
+    };
+    let after = shift_selection(selection, &changes);
+    Some(Transaction::new(changes, selection, after, EditKind::Other))
+}
+
+/// 返回去掉包住 `from..to` 的块注释 `(open, close)` 的修改，没有包住时返回 `None`。
+///
+/// 只查看范围去掉两端空白后开头和结尾所在的两行。`open` 取开头所在行中开头处或之前的最后一个，
+/// `close` 取结尾所在行中从结尾前 `close` 长度处起的第一个。注释符内侧紧挨着的空格一并去掉，
+/// 两侧共用同一个空格时只去掉一次。
+fn enclosing_block_comment(
+    text: &impl Lines,
+    from: usize,
+    to: usize,
+    open: &str,
+    close: &str,
+) -> Option<Vec<Change>> {
+    let blank = |pos: usize| text.char_at(pos).is_some_and(char::is_whitespace);
+    let mut start = from;
+    while start < to && blank(start) {
+        start += 1;
+    }
+    let mut end = to;
+    while end > start && blank(end - 1) {
+        end -= 1;
+    }
+
+    let (open, close): (Vec<char>, Vec<char>) = (open.chars().collect(), close.chars().collect());
+    let (first, start_col) = text.pos_to_line_col(start);
+    let (last, end_col) = text.pos_to_line_col(end);
+    let head: Vec<char> = text.line_content(first).slice().chars().collect();
+    let tail: Vec<char> = if last == first {
+        head.clone()
+    } else {
+        text.line_content(last).slice().chars().collect()
+    };
+    let at = |line: &[char], i: usize, token: &[char]| line[i..].starts_with(token);
+
+    let open_at = (0..=start_col.min(head.len().checked_sub(open.len())?))
+        .rev()
+        .find(|&i| at(&head, i, &open))?;
+    let inner = open_at + open.len();
+    let lowest = end_col.saturating_sub(close.len());
+    let lowest = if last == first {
+        lowest.max(inner)
+    } else {
+        lowest
+    };
+    let close_at =
+        (lowest..=tail.len().checked_sub(close.len())?).find(|&i| at(&tail, i, &close))?;
+
+    // 两个注释符之间另有 `close` 时，它们分属两段注释，选区不在同一段注释中。
+    let contains = |line: &[char]| line.windows(close.len()).any(|w| w == close.as_slice());
+    let split = if last == first {
+        contains(&head[inner..close_at])
+    } else {
+        contains(&head[inner..]) || contains(&tail[..close_at])
+    };
+    if split {
+        return None;
+    }
+
+    let head_space = head.get(inner) == Some(&' ') && (last != first || inner < close_at);
+    let tail_space = close_at > 0
+        && tail[close_at - 1] == ' '
+        && (last != first || close_at > inner + usize::from(head_space));
+    let mut removed_head: String = open.iter().collect();
+    if head_space {
+        removed_head.push(' ');
+    }
+    let mut removed_tail: String = close.iter().collect();
+    if tail_space {
+        removed_tail.insert(0, ' ');
+    }
+    let open_pos = text.line_start(first) + open_at;
+    let close_pos = text.line_start(last) + close_at - usize::from(tail_space);
+    let shift = removed_head.chars().count();
+    Some(vec![
+        Change {
+            start: open_pos,
+            removed: removed_head,
+            inserted: String::new(),
+        },
+        Change {
+            start: close_pos - shift,
+            removed: removed_tail,
+            inserted: String::new(),
+        },
+    ])
+}
+
+/// 返回在 `at` 处插入 `open  close` 的事务，光标落在两个空格之间。
+fn insert_block_comment(selection: Selection, at: usize, open: &str, close: &str) -> Transaction {
+    let changes = vec![Change {
+        start: at,
+        removed: String::new(),
+        inserted: format!("{open}  {close}"),
+    }];
+    let after = Selection::point(at + open.chars().count() + 1);
+    Transaction::new(changes, selection, after, EditKind::Other)
 }
 
 /// 返回粘贴的事务；多行代码在满足条件时先调整缩进。

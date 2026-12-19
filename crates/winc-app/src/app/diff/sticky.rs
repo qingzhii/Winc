@@ -10,7 +10,8 @@ impl App {
     /// 处理固定行上的点击：光标放到该行上点击处的列，并滚动使该行位于固定行之下（行为同
     /// 编辑区的固定行）。
     ///
-    /// 右侧是工作区文件时光标放在右侧文档中，否则在该侧选中这一位置（只读）。
+    /// 右侧是已打开的工作区文件时光标放在右侧文档中，否则在该侧放置只读光标：文件未打开时不为
+    /// 此打开，开始修改时才打开。
     pub(super) fn click_diff_sticky(&mut self, side: usize, line: usize) {
         let max = self.max_scroll_line();
         let x = self.pointer.mouse.0;
@@ -22,31 +23,32 @@ impl App {
             return;
         };
         let row = view.row_of(side, line);
-        let cell = self.diff_cell_at(view, side, row, x);
+        let scroll = self.editor.documents[index].scroll_x;
+        let origin = self.diff_parts(view).panes[side].text.x + DIFF_TEXT_PAD - scroll;
+        let units = self.metrics.text_x(origin).units(x);
         let source = view
-            .new
-            .path
-            .clone()
-            .filter(|_| side == RIGHT)
-            .and_then(|path| self.diff_source(&path, true));
+            .editable_path(side)
+            .map(Path::to_owned)
+            .and_then(|path| self.diff_source(&path, false));
         if let Some(source) = source {
             let tab_width = self.editor.active_tab_width();
             let doc = &mut self.editor.documents[source];
-            let col = doc.cell_to_col(line, cell, tab_width);
+            let col = doc.x_to_col(line, units, tab_width);
             let pos = doc.text().line_col_to_pos(line, col);
             doc.collapse_selections();
-            doc.selection = Selection::point(pos);
+            doc.selection =
+                Selection::point(winc_core::movement::snap_to_grapheme(doc.text(), pos));
             doc.goal_cell = None;
         }
         let read = source
             .is_none()
-            .then(|| self.diff_read_pos(side, line, cell))
+            .then(|| self.diff_read_pos(side, line, units))
             .flatten();
         let doc = &mut self.editor.documents[index];
         let Some(view) = doc.diff.as_deref_mut() else {
             return;
         };
-        view.editing = source.is_some();
+        view.editing = source.map(|_| side);
         view.read_selection = read.map(|pos| ReadSelection {
             side,
             range: (pos, pos),
@@ -62,7 +64,7 @@ impl App {
         };
         let before = doc.scroll_line;
         set_scroll_line(doc, top.clamp(0.0, max.max(0.0)));
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.glide_scroll(before);
         self.reset_blink();
     }
@@ -76,7 +78,7 @@ impl App {
         if self.config.sticky_scroll == Some(false) {
             return 0.0;
         }
-        let tab_width = self.editor.tab_width;
+        let tab_width = self.editor.active_tab_width();
         let lh = self.fonts.line_height;
         let editor = self.layout.editor;
         let cell = self.metrics.cell;

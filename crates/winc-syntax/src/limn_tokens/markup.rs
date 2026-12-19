@@ -50,12 +50,20 @@ impl State {
     ) -> Option<TokenKind> {
         let token = &source[span.clone()];
         let prefix = &source[..span.start];
-        if matches!(language.id, "liquid" | "nunjucks")
+        if matches!(language.id, "liquid" | "nunjucks" | "jinja")
             && self.embedded.is_none()
             && matches!(
                 token,
                 "{{" | "}}" | "{%" | "%}" | "{{-" | "-}}" | "{%-" | "-%}"
             )
+        {
+            return Some(TokenKind::Decorator);
+        }
+        // Handlebars 的定界符可以是三个、四个花括号，或带有空白控制符 `~`：`{{{`、`{{~`、`~}}`。
+        if language.id == "handlebars"
+            && self.embedded.is_none()
+            && (token.starts_with("{{") || token.ends_with("}}"))
+            && token.bytes().all(|b| b"{}~".contains(&b))
         {
             return Some(TokenKind::Decorator);
         }
@@ -154,7 +162,18 @@ impl State {
 pub(crate) fn embeds(language: &Language) -> bool {
     matches!(
         language.id,
-        "html" | "astro" | "vue" | "svelte" | "svg" | "wxml" | "liquid" | "nunjucks" | "markdown"
+        "html"
+            | "astro"
+            | "vue"
+            | "svelte"
+            | "svg"
+            | "wxml"
+            | "liquid"
+            | "nunjucks"
+            | "jinja"
+            | "handlebars"
+            | "markdown"
+            | "mdx"
     )
 }
 

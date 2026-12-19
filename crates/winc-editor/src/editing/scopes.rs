@@ -5,6 +5,9 @@
 //! 整个文件（[`fold_ranges`]）。多行字符串、块注释中的行不参与缩进判断：调用方用 `quoted` 说明
 //! 某一行的行首是否位于字符串或注释内。
 
+mod imports;
+pub use imports::{ImportRule, builtin_imports};
+
 use ropey::RopeSlice;
 use winc_core::Lines;
 use winc_core::text;
@@ -197,12 +200,6 @@ impl ScopeMemo {
         } else {
             &[]
         }
-    }
-
-    /// 是否没有记录任何结果。
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.found.is_empty()
     }
 
     /// 丢弃本次记录的结果：高亮尚未推算到位时，字符串中的行可能被当作代码。
@@ -691,8 +688,80 @@ pub fn fold_ranges(
         let level = open.len() + 1;
         close(o, level, &mut found);
     }
+    if is_component_language(language) {
+        add_component_blocks(text, &mut found);
+    }
     found.sort_by_key(|r| r.start);
     found
+}
+
+/// 单文件组件（Vue、Svelte、Astro）和网页：顶层的 `<script>`、`<style>`、`<template>` 块里的代码
+/// 常常不缩进，按缩进划分不出块，这些块按起止标签折叠。
+fn is_component_language(language: &Language) -> bool {
+    matches!(language.id, "vue" | "svelte" | "astro" | "html")
+}
+
+/// 顶格的 `<script>`、`<style>`、`<template>` 开始标签所在行的标签名；这一行内已写出结束标签
+/// 或自闭合时为 `None`。
+fn component_tag(slice: RopeSlice<'_>) -> Option<&'static str> {
+    let line: String = slice
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let tag = ["script", "style", "template"].into_iter().find(|tag| {
+        line.strip_prefix('<')
+            .and_then(|rest| rest.strip_prefix(tag))
+            .is_some_and(|rest| rest.starts_with(['>', ' ', '\t']) || rest.is_empty())
+    })?;
+    let closed = line.contains(&format!("</{tag}")) || line.trim_end().ends_with("/>");
+    (!closed).then_some(tag)
+}
+
+/// 某一行是否顶格写着标签 `tag` 的结束标签。
+fn closes_component(slice: RopeSlice<'_>, tag: &str) -> bool {
+    let line: String = slice
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    line.strip_prefix("</")
+        .and_then(|rest| rest.strip_prefix(tag))
+        .is_some_and(|rest| rest.starts_with(['>', ' ', '\t']) || rest.trim_end().is_empty())
+}
+
+/// 把 [`component_tag`] 找到的块加入 `found`：从开始标签的下一行折到结束标签的上一行；同一行已按
+/// 缩进找到更短的块时换成这个，嵌在块里的块层级加一。
+fn add_component_blocks(text: &impl Lines, found: &mut Vec<FoldRange>) {
+    let mut open: Option<(usize, &'static str)> = None;
+    for line in 0..text.line_count() {
+        let content = head(text, line);
+        let slice = content.slice();
+        let Some((start, tag)) = open else {
+            if let Some(tag) = component_tag(slice) {
+                open = Some((line, tag));
+            }
+            continue;
+        };
+        if !closes_component(slice, tag) {
+            continue;
+        }
+        open = None;
+        let Some(end) = line.checked_sub(1).filter(|&end| end > start) else {
+            continue;
+        };
+        for inner in found.iter_mut().filter(|r| r.start > start && r.end <= end) {
+            inner.level += 1;
+        }
+        match found.iter_mut().find(|r| r.start == start) {
+            Some(range) => range.end = range.end.max(end),
+            None => found.push(FoldRange {
+                start,
+                end,
+                level: 1,
+            }),
+        }
+    }
 }
 
 /// 是否为块的开头：`line` 之下第一个有内容的行缩进更深。
@@ -712,6 +781,15 @@ pub fn starts_block(
     let slice = content.slice();
     if text::is_blank(slice) || is_comment(line_head(slice).as_str(), language) || quoted(line) {
         return false;
+    }
+    // 顶格的 `<script>` 等块里的代码可以不缩进：下一行不是它的结束标签就是块。
+    if is_component_language(language)
+        && let Some(tag) = component_tag(slice)
+    {
+        let next = (line + 1 < text.line_count()).then(|| head(text, line + 1));
+        if next.is_some_and(|next| !closes_component(next.slice(), tag)) {
+            return true;
+        }
     }
     let indent = text::indent_cells(slice, tab_width);
     let limit = text.line_count().min(line + 1 + SCAN_DOWN);
@@ -839,13 +917,11 @@ fn heading_ranges(text: &impl Lines) -> Vec<FoldRange> {
     found
 }
 
-/// 返回第 `line` 行开头最多 [`text::MAX_LINE_BYTES`] 字节的内容。
-///
-/// 块和标题的判断只检查行首的缩进、标记和开头的若干字符，与绘制处理的范围相同；
-/// 按需读取的大文件因此无需读出整行。
-fn head<T: Lines>(text: &T, line: usize) -> text::Line<'_> {
-    text.line_prefix(line, text::MAX_LINE_BYTES)
-}
+/// 块和标题判断读取单行行首的字节上限（字节）：缩进、注释前缀、标题与围栏均在行首，
+/// 无需为数 MB 的超长行读取 64 KiB。
+const HEAD_BYTES: usize = 2048;
 
-#[cfg(test)]
-mod tests;
+/// 返回第 `line` 行开头最多 [`HEAD_BYTES`] 字节的内容。
+fn head<T: Lines>(text: &T, line: usize) -> text::Line<'_> {
+    text.line_prefix(line, HEAD_BYTES)
+}

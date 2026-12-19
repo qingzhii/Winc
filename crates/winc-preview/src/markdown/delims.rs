@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 
 /// 环境名最多几个字（`flalign*` 是 8 个）。
 const MAX_NAME: usize = 16;
@@ -93,43 +93,54 @@ const PROTECTED: [(u8, u8); 11] = [
 /// 换掉的位置（升序）；没有要换的时原样借用。解析后由 [`unprotect`] 换回。
 ///
 /// 公式以只有 `$$`（或 [`mask`] 换成的 `$$` 开头、不在同一行收尾）的一行开始，到下一个含 `$$`
-/// 的行结束，中间有空行时不算公式。围栏代码块里的行不动。引用中的公式不处理：其中各行以引用的
-/// `>` 开头，开始的一行不只有 `$$`。
+/// 的行结束，中间有空行或离开所在引用层时不算公式。围栏代码块里的行不动；引用块内的多行
+/// 公式按剥离引用前缀 `>` 后的内容同样保护，避免 `> - b` 被拆成列表。
 pub(super) fn protect(text: &str) -> (Cow<'_, str>, Vec<usize>) {
     let mut swapped = Vec::new();
     if !text.contains("$$") {
         return (Cow::Borrowed(text), swapped);
     }
     let mut out: Option<Vec<u8>> = None;
-    let mut fence: Option<(u8, usize)> = None;
-    let mut math = false;
+    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut math: Option<usize> = None;
     let mut at = 0;
     while at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
         let line = &text[at..end];
-        let body = line.trim_start_matches(' ');
-        let indent = line.len() - body.len();
+        let (quote, depth) = super::cells::strip_quote_prefix(line, usize::MAX);
+        let after_quote = &line[quote..];
+        let body = after_quote.trim_start_matches(' ');
+        let indent = after_quote.len() - body.len();
         let content = body.trim_end();
         let run = |mark: u8| body.bytes().take_while(|&b| b == mark).count();
-        if let Some((mark, len)) = fence {
-            if body.as_bytes().first() == Some(&mark) && run(mark) >= len {
+        if let Some((mark, len, fence_depth)) = fence {
+            if depth < fence_depth {
                 fence = None;
+            } else if body.as_bytes().first() == Some(&mark) && run(mark) >= len {
+                fence = None;
+                at = end;
+                continue;
+            } else {
+                at = end;
+                continue;
             }
-        } else if math {
-            if content.is_empty() || content.contains("$$") {
-                math = false;
+        }
+        if let Some(math_depth) = math {
+            if depth != math_depth || content.is_empty() || content.contains("$$") {
+                math = None;
             } else if let Some(&(_, code)) =
                 (PROTECTED.iter()).find(|(from, _)| body.as_bytes().first() == Some(from))
             {
-                out.get_or_insert_with(|| text.as_bytes().to_vec())[at + indent] = code;
-                swapped.push(at + indent);
+                let pos = at + quote + indent;
+                out.get_or_insert_with(|| text.as_bytes().to_vec())[pos] = code;
+                swapped.push(pos);
             }
         } else if let Some(mark) = (body.as_bytes().first().copied())
             .filter(|&b| (b == b'`' || b == b'~') && indent < 4 && run(b) >= 3)
         {
-            fence = Some((mark, run(mark)));
-        } else {
-            math = content.starts_with("$$") && !content[2..].contains("$$");
+            fence = Some((mark, run(mark), depth));
+        } else if content.starts_with("$$") && !content[2..].contains("$$") {
+            math = Some(depth);
         }
         at = end;
     }
@@ -212,7 +223,7 @@ fn paragraph_end(text: &str, from: usize) -> usize {
 /// 返回不换定界符的范围（代码、HTML、链接、`$` 公式），按起点排列、互不重叠。
 fn verbatim(text: &str) -> Vec<Range<usize>> {
     let mut skip: Vec<Range<usize>> = Vec::new();
-    for (event, range) in Parser::new_ext(text, super::options()).into_offset_iter() {
+    for (event, range) in super::syntax::parse(text) {
         let whole = matches!(
             event,
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::Link { .. } | Tag::Image { .. })

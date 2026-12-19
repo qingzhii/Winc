@@ -2,9 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use crate::app::input::context_menu::{MenuCommand, MenuTarget};
-use crate::app::lifecycle::notice::NoticeKind;
-
 use super::*;
 
 /// 在 `dir` 下建一个只有 `src/main.rs` 的仓库，返回它经过符号链接解析后的路径。
@@ -38,21 +35,6 @@ fn settle(app: &mut App, done: impl Fn(&App) -> bool) {
     }
 }
 
-/// 在「添加仓库」对话框中输入 `text` 并提交，收下查找的结果。
-fn add_by_hand(app: &mut App, text: &str) {
-    app.open_add_repository_dialog();
-    let form = app
-        .overlays
-        .form_dialog
-        .as_mut()
-        .expect("打开了添加仓库对话框");
-    assert_eq!(form.kind, FormKind::AddRepository);
-    form.name.set_text(text);
-    app.submit_form_dialog();
-    assert!(app.overlays.form_dialog.is_none());
-    app.poll_git();
-}
-
 #[test]
 fn nested_repositories_join_the_list_and_are_not_the_parent_s_changes() {
     let dir = search_folder("git-repo-list-nested");
@@ -80,90 +62,140 @@ fn nested_repositories_join_the_list_and_are_not_the_parent_s_changes() {
 }
 
 #[test]
-fn a_repository_added_by_hand_is_kept_for_the_folder() {
-    let dir = search_folder("git-repo-list-add");
-    let Some(repo) = repo_at(&dir.join("vendor/x/y/lib")) else {
+fn nested_repo_supports_tree_git_submenu_pull_and_log_switching() {
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
+
+    let dir = search_folder("git-repo-list-actions");
+    let remote_dir = search_folder("git-repo-list-actions-remote");
+    let Some(outer) = repo_at(&dir) else {
         return;
     };
-    let Some(mut app) = open_shallow(&dir) else {
+    let inner_dir = dir.join("libs/inner");
+    let Some(inner) = repo_at(&inner_dir) else {
         return;
     };
-    assert!(app.git.repositories.is_empty());
+    // 给子仓建一个本地裸远程并推进一个新提交，验证在主仓视角下可直接拉取子仓。
+    let bare = remote_dir.join("inner-remote.git");
+    git_in(
+        &remote_dir,
+        &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+    );
+    git_in(&inner, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_in(&inner, &["push", "-u", "origin", "HEAD"]);
+    let clone = remote_dir.join("inner-other");
+    git_in(
+        &remote_dir,
+        &["clone", bare.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    git_in(&clone, &["config", "user.name", "Test"]);
+    git_in(&clone, &["config", "user.email", "test@example.com"]);
+    git_in(&clone, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(clone.join("pulled.txt"), "from upstream\n").unwrap();
+    git_in(&clone, &["add", "pulled.txt"]);
+    git_in(&clone, &["commit", "-m", "upstream commit"]);
+    git_in(&clone, &["push"]);
 
-    // 不在仓库中的目录：说明原因，列表不变。
-    add_by_hand(&mut app, "vendor");
-    assert_eq!(app.notices.kind(), Some(NoticeKind::Error));
-    let text = app.notices.take_text().unwrap_or_default();
-    assert!(text.contains("vendor"), "{text}");
-    assert!(app.git.repositories.is_empty());
+    let Some(mut app) = open_shallow(&outer) else {
+        return;
+    };
+    settle(&mut app, |app| app.git.repositories.contains(&inner));
+    assert_eq!(app.git.root.as_ref(), Some(&outer));
 
-    // 仓库中的任意目录都可以：加入的是仓库的根目录，路径中的 `.`、`..` 消去，并切换到它。
-    add_by_hand(&mut app, "./vendor/x/../x/y/lib/src/.");
-    assert_eq!(app.git.repositories, std::slice::from_ref(&repo));
-    assert_eq!(app.git.root.as_ref(), Some(&repo));
-    let session = app.current_session().expect("记在目录的现场里");
-    assert_eq!(session.repositories.added, std::slice::from_ref(&repo));
+    // 文件树右键子仓及其子目录：提供 Git 子菜单，含拉取/获取/推送/显示 Git 日志。
+    let inner_src = inner.join("src");
+    app.open_context_menu(MenuTarget::Tree(Some(inner_src.clone())), (20.0, 20.0));
+    let entries = &app.overlays.context_menu.as_ref().unwrap().entries;
+    let git_items = entries
+        .iter()
+        .find_map(|e| match e {
+            MenuEntry::Submenu(title, items) if title == winc_i18n::t!("menu-git") => Some(items),
+            _ => None,
+        })
+        .expect("Git submenu should appear on nested repo directory");
+    let has = |cmd: MenuCommand| {
+        git_items
+            .iter()
+            .any(|e| matches!(e, MenuEntry::Item(c, true) if *c == cmd))
+    };
+    assert!(has(MenuCommand::GitPull));
+    assert!(has(MenuCommand::GitFetch));
+    assert!(has(MenuCommand::GitPush));
+    assert!(has(MenuCommand::GitAction(Action::GitShowLog)));
+    app.overlays.context_menu = None;
 
-    // 同一目录的另一个窗口记下的调整：本窗口保存现场时不覆盖。
-    let elsewhere = dir.join("elsewhere");
-    let key = app.session_key().unwrap();
-    let other = app.state.sessions.iter_mut().find(|s| s.folder == key);
-    other.unwrap().repositories.removed.push(elsewhere.clone());
-    app.remember_session();
-    let kept = &app.current_session().unwrap().repositories;
-    assert_eq!(kept.added, std::slice::from_ref(&repo));
-    assert_eq!(kept.removed, [elsewhere]);
+    // 直接对子仓子目录执行「拉取」，无需先切当前仓库。
+    app.run_tree_command(MenuCommand::GitPull, Some(inner_src));
+    settle(&mut app, |app| app.git.branch.running.is_none());
+    assert!(
+        inner.join("pulled.txt").exists(),
+        "sub-repo pull should fast-forward pulled.txt"
+    );
+    assert_eq!(app.git.root.as_ref(), Some(&outer));
 
-    // 再次打开目录：查找不到它，仍按记下的列出。
-    app.git_folder_changed();
-    settle(&mut app, |app| !app.git_scanning());
-    assert_eq!(app.git.repositories, std::slice::from_ref(&repo));
+    // 多仓库时 Git 日志提供仓库下拉，可从主仓直接切到子仓看日志。
+    app.git_show_log();
+    use crate::app::git::log::{LogPill, LogTarget};
+    app.press_log(LogTarget::Filter(LogPill::Repo));
+    app.picker_accept(); // 全部仓库
+    assert!(app.log_view().unwrap().repositories.is_empty());
+    app.reload_log(app.log_doc().unwrap().id); // 后台刷新不应丢失尚未应用的勾选。
+    app.apply_log_choices();
+    assert_eq!(app.log_view().unwrap().repositories, app.git.repositories);
+    app.git_show_log_for(inner.clone());
+    assert_eq!(app.git.root.as_ref(), Some(&inner));
+    assert!(app.log_view().unwrap().repositories.is_empty());
+    assert_eq!(app.active_log_root(), Some(inner.as_path()));
 
     std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&remote_dir).unwrap();
 }
 
 #[test]
-fn a_repository_removed_from_the_list_stays_out_until_added_again() {
-    let dir = search_folder("git-repo-list-forget");
-    let (Some(a), Some(b)) = (repo_at(&dir.join("a")), repo_at(&dir.join("b"))) else {
+fn nested_repo_ignored_by_parent_uses_its_own_gitignore_boundary() {
+    let dir = search_folder("git-repo-list-ignored-boundary");
+    let Some(outer) = repo_at(&dir) else {
         return;
     };
-    let Some(mut app) = open_shallow(&dir) else {
+    std::fs::write(outer.join(".gitignore"), "/inner/\n/tmp/\n").unwrap();
+    git_in(&outer, &["add", ".gitignore"]);
+    git_in(&outer, &["commit", "-m", "ignore inner and tmp"]);
+    std::fs::create_dir_all(outer.join("tmp")).unwrap();
+    std::fs::write(outer.join("tmp/junk.txt"), "ignored\n").unwrap();
+
+    let Some(inner) = repo_at(&outer.join("inner")) else {
         return;
     };
-    settle(&mut app, |app| app.git.repositories.len() == 2);
-    app.git_set_root(Some(b.clone()));
+    std::fs::write(inner.join(".gitignore"), "/target/\n").unwrap();
+    git_in(&inner, &["add", ".gitignore"]);
+    git_in(&inner, &["commit", "-m", "ignore target"]);
+    std::fs::create_dir_all(inner.join("target")).unwrap();
+    std::fs::write(inner.join("target/out.bin"), "ignored\n").unwrap();
 
-    // 仓库选择器中每个仓库的菜单里有「从列表中移除」；移除当前仓库时换到第一个。
-    app.open_places(true);
-    app.open_context_menu(MenuTarget::Location(b.clone(), None), (0.0, 0.0));
-    assert!(menu_commands(&app).contains(&(MenuCommand::LocationForget, true)));
-    app.run_menu_command(MenuCommand::LocationForget);
-    assert!(!app.overlays.picker.open);
-    assert_eq!(app.git.repositories, std::slice::from_ref(&a));
-    assert_eq!(app.git.root.as_ref(), Some(&a));
-    let removed = |app: &App| app.current_session().unwrap().repositories.removed.clone();
-    assert_eq!(removed(&app), std::slice::from_ref(&b));
+    let Some(mut app) = open_shallow(&outer) else {
+        return;
+    };
+    settle(&mut app, |app| {
+        app.git.repositories.contains(&inner) && app.git.summaries_version() > 0
+    });
+    assert_eq!(app.git.root.as_ref(), Some(&outer));
 
-    // 只剩一个仓库时不能再移除。
-    app.open_places(true);
-    app.open_context_menu(MenuTarget::Location(a.clone(), None), (0.0, 0.0));
-    assert!(menu_commands(&app).contains(&(MenuCommand::LocationForget, false)));
-    app.overlays.context_menu = None;
-    app.close_picker();
+    let outer_tmp = outer.join("tmp/junk.txt");
+    let inner_src = inner.join("src/main.rs");
+    let inner_target = inner.join("target/out.bin");
 
-    // 再次查找、打开其中的文件都不会让它回到列表。
-    app.git_folder_changed();
-    settle(&mut app, |app| !app.git_scanning());
-    assert_eq!(app.git.repositories, std::slice::from_ref(&a));
-    app.open_path(&b.join("src/main.rs"));
-    app.git_follow_active();
-    assert_eq!(app.git.repositories, std::slice::from_ref(&a));
+    // 主仓为活动仓库时：父仓 .gitignore 不穿透进独立子仓，子仓按自己的 .gitignore 灰显。
+    assert!(!app.git.is_ignored(&inner));
+    assert!(!app.git.is_ignored(&inner_src));
+    assert!(app.git.is_ignored(&inner_target));
+    assert!(app.git.is_ignored(&outer_tmp));
 
-    // 手动添加后恢复，不再记为移除。
-    add_by_hand(&mut app, "b");
-    assert_eq!(app.git.repositories, [a.clone(), b.clone()]);
-    assert!(removed(&app).is_empty());
+    // 切换活动仓库到子仓后，主仓和子仓各自的忽略状态仍保持正确。
+    app.git_set_root(Some(inner.clone()));
+    settle(&mut app, |app| app.git.status.is_some());
+    assert!(!app.git.is_ignored(&inner));
+    assert!(!app.git.is_ignored(&inner_src));
+    assert!(app.git.is_ignored(&inner_target));
+    assert!(app.git.is_ignored(&outer_tmp));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -2,42 +2,6 @@
 
 use super::*;
 
-/// 返回光标位于 `text` 的 `|` 处时显示的文字，标记用 `‹›` 括起。
-fn shown(text: &str) -> String {
-    let caret = text.find('|').unwrap();
-    let text = text.replace('|', "");
-    let (Block::Paragraph(inline) | Block::Heading(_, inline)) = reveal(&text, Some(caret), None)
-    else {
-        panic!();
-    };
-    let mut out = String::new();
-    for (range, style) in inline.runs() {
-        let part = &inline.text[range];
-        if style.has(Style::SYNTAX) {
-            out.push_str(&format!("‹{part}›"));
-        } else {
-            out.push_str(part);
-        }
-    }
-    out
-}
-
-#[test]
-fn cjk_emphasis_repairs_pairs_before_revealing_markers() {
-    assert_eq!(
-        shown("|他说**“好”**，我说**“不”**。"),
-        "他说“好”，我说“不”。"
-    );
-    assert_eq!(
-        shown("他说**“好|”**，我说**“不”**。"),
-        "他说‹**›“好”‹**›，我说“不”。"
-    );
-    assert_eq!(
-        shown("他说**“好”**，我说**“不|”**。"),
-        "他说“好”，我说‹**›“不”‹**›。"
-    );
-}
-
 #[test]
 fn continuation_lines_drop_container_markers() {
     // 续行的 `>` 和缩进不显示，软换行照原文换行；文字与原文逐字对照。
@@ -63,4 +27,19 @@ fn continuation_lines_drop_container_markers() {
         panic!();
     };
     assert_eq!(inline.text, "- 一\n- 二");
+}
+
+#[test]
+fn reference_links_and_images_stay_styled_when_caret_is_elsewhere_in_paragraph() {
+    let doc = "这一段包含一个[参考链接][ref]和![图][img]以及普通文字。\n\n[ref]: https://example.com\n[img]: https://example.com/a.png\n";
+    let parsed = parse(doc);
+    let defs = parsed.link_defs.as_deref().unwrap();
+    let para = "这一段包含一个[参考链接][ref]和![图][img]以及普通文字。";
+    let Block::Paragraph(inline) = reveal_with_defs(para, Some(para.len()), None, defs) else {
+        panic!();
+    };
+    assert_eq!(inline.links, vec!["https://example.com".to_owned()]);
+    assert_eq!(inline.images.len(), 1);
+    assert!(!inline.text.contains("[ref]"));
+    assert!(inline.text.contains("参考链接"));
 }

@@ -20,6 +20,43 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::SemanticFull(None) => "textDocument/semanticTokens/full",
         Q::SemanticRange(_) => "textDocument/semanticTokens/range",
         Q::InlayHints(_) => "textDocument/inlayHint",
+        Q::Diagnostics(_) => "textDocument/diagnostic",
+        Q::PrepareTypeHierarchy(_) => "textDocument/prepareTypeHierarchy",
+        Q::TypeHierarchySupertypes(item) => {
+            let _ = write!(
+                out,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"typeHierarchy/supertypes","params":{{"item":{}}}}}"#,
+                item.original
+            );
+            return;
+        }
+        Q::WorkspaceSymbols(query) => {
+            let _ = write!(
+                out,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"workspace/symbol","params":{{"query":"#
+            );
+            json::string(out, query);
+            out.push_str("}}");
+            return;
+        }
+        Q::ResolveWorkspaceSymbol(symbol) => {
+            if let Some(original) = &symbol.original {
+                let _ = write!(
+                    out,
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"workspaceSymbol/resolve","params":{original}}}"#
+                );
+            }
+            return;
+        }
+        Q::SwitchSourceHeader => {
+            let _ = write!(
+                out,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/switchSourceHeader","params":{{"uri":"#
+            );
+            json::string(out, uri);
+            out.push_str("}}");
+            return;
+        }
         Q::ResolveInlay(hint) => {
             if let Some(original) = &hint.original {
                 let _ = write!(
@@ -79,7 +116,9 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
                 range(out, span);
             }
         }
-        Q::PrepareRename(pos) | Q::Highlights(pos) => named_position(out, *pos),
+        Q::PrepareRename(pos) | Q::Highlights(pos) | Q::PrepareTypeHierarchy(pos) => {
+            named_position(out, *pos)
+        }
         Q::Rename {
             position: pos,
             name,
@@ -160,6 +199,16 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::SemanticFull(Some(previous)) => {
             out.push_str(r#","previousResultId":"#);
             json::string(out, previous);
+        }
+        Q::Diagnostics(query) => {
+            if let Some(identifier) = &query.identifier {
+                out.push_str(r#","identifier":"#);
+                json::string(out, identifier);
+            }
+            if let Some(previous) = &query.previous {
+                out.push_str(r#","previousResultId":"#);
+                json::string(out, previous);
+            }
         }
         Q::SemanticRange(span) | Q::InlayHints(span) => {
             out.push_str(r#","range":"#);

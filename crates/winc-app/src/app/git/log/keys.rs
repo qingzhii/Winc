@@ -38,14 +38,14 @@ impl App {
             .max(2.0) as usize
             - 1;
         let at = view.selected.unwrap_or(0);
-        let ranged = view.anchor.is_some();
+        let ranged = view.multi_selected();
         let row = match key {
             Key::Named(NamedKey::ArrowUp) => at.saturating_sub(1),
             Key::Named(NamedKey::ArrowDown) => (at + 1).min(count - 1),
             Key::Named(NamedKey::PageUp) => at.saturating_sub(page),
             Key::Named(NamedKey::PageDown) => (at + page).min(count - 1),
             Key::Named(NamedKey::Home) => 0,
-            // `Esc` 退出比较，详情区域恢复显示选中的提交；选中一段时只留下当前的提交。
+            // `Esc` 退出比较，详情区域恢复显示选中的提交；选中几个时只留下当前的提交。
             Key::Named(NamedKey::Escape) => {
                 self.clear_log_compare();
                 if ranged {
@@ -66,19 +66,25 @@ impl App {
             self.clear_log_compare();
             self.extend_log_selection(row);
         } else {
-            self.select_log_row(row);
+            // 离开选中的几个提交时，它们的合并差异一起退出。
+            if ranged {
+                self.clear_log_compare();
+            }
+            self.browse_log_row(row);
         }
     }
 
     /// 把选中的一段提交延伸到第 `row` 行：一端留在原来选中的提交（已选中一段时留在这一段的
-    /// 起点），另一端是 `row`，详情显示 `row` 的提交。
+    /// 起点；`⌘` 单击选中了几个时留在最后点的一个），另一端是 `row`，详情显示 `row` 的提交。
     pub(in crate::app) fn extend_log_selection(&mut self, row: usize) {
         let view = self.log_view();
         let anchor = view.and_then(|v| v.anchor.or(v.selected));
         self.select_log_row(row);
         if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
-            view.anchor = anchor.filter(|&anchor| anchor != row);
+            view.anchor =
+                anchor.filter(|&anchor| anchor != row && view.same_repository(&[anchor, row]));
         }
+        self.compare_selected_range();
         self.request_redraw();
     }
 
@@ -138,10 +144,11 @@ impl App {
         let commit = &view.commits[at];
         let row = if parent {
             let first = commit.parents.first();
-            first.and_then(|p| view.commits.iter().position(|c| &c.oid == p))
+            first.and_then(|p| view.commit_row(p))
         } else {
-            let children = (view.commits[..at].iter().enumerate().rev())
-                .filter(|(_, c)| c.parents.contains(&commit.oid));
+            let children = (view.commits[..at].iter().enumerate().rev()).filter(|(_, c)| {
+                c.repository == commit.repository && c.parents.contains(&commit.oid)
+            });
             let mut nearest = None;
             for (row, child) in children {
                 if child.parents.first() == Some(&commit.oid) {
@@ -153,12 +160,18 @@ impl App {
             nearest
         };
         // 父提交尚未读取到时继续读取；子提交按 `--date-order` 排在前面，总在已读取的部分里。
-        let first_parent = parent.then(|| commit.parents.first().cloned()).flatten();
-        match (row, first_parent) {
-            (Some(row), _) => self.jump_log_row(row),
-            (None, Some(oid)) => self.seek_log(SeekGoal::Parent(oid), LOG_SEEK_LIMIT),
-            (None, None) if parent => self.flash(t!("git-log-no-parent")),
-            (None, None) => self.flash(t!("git-log-no-child")),
+        if let Some(row) = row {
+            self.jump_log_row(row);
+        } else if !parent {
+            self.flash(t!("git-log-no-child"));
+        } else if let Some(oid) = commit.parents.first() {
+            let key = CommitKey {
+                oid: oid.clone(),
+                repository: commit.repository.clone(),
+            };
+            self.seek_log(SeekGoal::Parent(key), LOG_SEEK_LIMIT);
+        } else {
+            self.flash(t!("git-log-no-parent"));
         }
     }
 
@@ -174,16 +187,16 @@ impl App {
             let view = d.log.as_deref()?;
             let r = row as f64;
             let shown = r >= d.scroll_line && r + 1.0 <= d.scroll_line + visible;
-            Some((view.selected_oid().map(str::to_owned), shown))
+            Some((view.selected_key(), shown))
         }) else {
             return;
         };
         self.select_log_row(row);
         let to = self
             .log_doc()
-            .and_then(|d| d.log.as_deref()?.selected_oid().map(str::to_owned));
+            .and_then(|d| d.log.as_deref()?.selected_key());
         if let Some(from) = from
-            && to.as_deref() != Some(from.as_str())
+            && to.as_ref() != Some(&from)
         {
             self.git.log.back.push(from);
             if self.git.log.back.len() > LOG_HISTORY {
@@ -212,13 +225,13 @@ impl App {
             } else {
                 self.git.log.back.pop()
             };
-            let Some(oid) = popped else {
+            let Some(key) = popped else {
                 return false;
             };
             let Some((row, current)) = self.log_doc().and_then(|d| {
                 let view = d.log.as_deref()?;
-                let row = view.commits.iter().position(|c| c.oid == oid)?;
-                Some((row, view.selected_oid().map(str::to_owned)))
+                let row = view.commits.iter().position(|c| key.matches(c))?;
+                Some((row, view.selected_key()))
             }) else {
                 continue;
             };
@@ -230,7 +243,7 @@ impl App {
                 }
             }
             self.clear_log_compare();
-            self.focus = self.log_focus();
+            self.set_focus(self.log_focus());
             self.select_log_row(row);
             return true;
         }

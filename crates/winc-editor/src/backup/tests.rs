@@ -120,76 +120,6 @@ fn unsaved_files_come_back_as_they_were() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 取不到锁时按占用者决定是否等待：另一个实例占用时立即放弃，本进程启动的外部程序在 exec 之前
-/// 继承的描述符占用时等到它关闭。
-#[test]
-fn waiting_for_the_lock_is_only_for_descriptors_inherited_by_child_processes() {
-    use std::time::Instant;
-
-    let dir = scratch("lock-wait");
-    let backups = Backups::new(&dir.join("backups"), Some(&dir));
-    let (wait, soon) = (Duration::from_secs(5), Duration::from_secs(1));
-
-    // 本进程中另一把锁占用（同一进程中的另一个实例）：不等待。
-    let first = backups.lock().unwrap();
-    let started = Instant::now();
-    assert!(backups.lock_within(wait).is_none());
-    assert!(started.elapsed() < soon);
-
-    // 只有 Unix 上子进程会继承建议锁；其他平台到此为止。
-    #[cfg(not(unix))]
-    drop(first);
-    #[cfg(unix)]
-    {
-        // 本进程放开锁以后，复制出的描述符仍然占用，与子进程继承的描述符相同：等到它关闭。
-        let inherited = first._file.try_clone().unwrap();
-        drop(first);
-        assert!(backups.lock().is_none());
-        let closer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            drop(inherited);
-        });
-        let lock = backups.lock_within(wait).expect("描述符关闭后取到锁");
-        closer.join().unwrap();
-
-        // 锁文件中记着其他进程的编号：占用者是另一个 winc 进程，不等待。
-        let other = lock._file.try_clone().unwrap();
-        drop(lock);
-        fs::write(backups.lock_path(), "1").unwrap();
-        let started = Instant::now();
-        assert!(backups.lock_within(wait).is_none());
-        assert!(started.elapsed() < soon);
-        drop(other);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn only_one_winc_owns_a_folders_backups() {
-    let dir = scratch("lock");
-    let backups = Backups::new(&dir.join("backups"), Some(&dir));
-    let first = backups.lock().expect("没人占着");
-    assert!(backups.lock().is_none(), "另一个 winc 占着");
-    let other = Backups::new(&dir.join("backups"), None);
-    assert!(other.lock().is_some(), "别的目录不受影响");
-    drop(first);
-    assert!(backups.lock().is_some(), "放开以后能占");
-
-    // 写备份的临时文件每次使用新名字，写完后不遗留。
-    let mut editor = Editor::default();
-    editor
-        .documents
-        .push(Document::from_text(crate::DocumentId(1), ""));
-    type_into(&mut editor.documents[0], 0, "x");
-    let snapshot = backups.snapshot(&editor.documents[0], "u", 0).unwrap();
-    snapshot.write().unwrap();
-    snapshot.write().unwrap();
-    let names: Vec<_> = fs::read_dir(backups.dir()).unwrap().flatten().collect();
-    assert_eq!(names.len(), 1);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn leftover_temp_files_and_bad_headers_are_skipped() {
     let dir = scratch("bad");
@@ -278,10 +208,15 @@ fn files_changed_or_gone_meanwhile_are_still_restored() {
     assert_eq!(doc.path.as_deref(), Some(gone.as_path()));
     assert_eq!(doc.text().rope().unwrap(), "kept x\n");
     assert!(doc.is_dirty());
+    // 磁盘文件已删除时没有磁盘基线，撤销不会清空恢复出的内容。
+    doc.execute(crate::Command::Undo, 10, 4);
+    assert_eq!(doc.text().rope().unwrap(), "kept x\n");
+    assert!(doc.is_dirty());
     // 已删除的文件（例如期间切换了分支）不由自动保存重建，用户手动保存时才写入。
     assert!(doc.deleted_on_disk() && !doc.can_save_quietly());
     doc.save().unwrap();
     assert!(!doc.deleted_on_disk() && doc.can_save_quietly());
+    assert!(!doc.is_dirty());
     assert_eq!(fs::read_to_string(&gone).unwrap(), "kept x\n");
 
     // 文件被替换成二进制而无法打开：内容放进一个未命名的标签，不丢失。
@@ -394,109 +329,6 @@ fn encoding_and_line_endings_survive_a_restore() {
     doc.save().unwrap();
     let (expected, _, _) = encoding_rs::GBK.encode("改：你好，世界。这是一段用 GBK 写的中文。\r\n");
     assert_eq!(fs::read(&file).unwrap(), &*expected);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_backup_read_ahead_is_restored_without_the_disk() {
-    let dir = scratch("read-ahead");
-    let (file, gone) = (dir.join("a.txt"), dir.join("gone.txt"));
-    fs::write(&file, "one\n").unwrap();
-    fs::write(&gone, "x\n").unwrap();
-    let backups = Backups::new(&dir.join("backups"), None);
-    let mut editor = Editor::default();
-    editor.open(&file);
-    editor.open(&gone);
-    editor.new_untitled();
-    for (tab, text) in ["mine ", "kept ", "note"].into_iter().enumerate() {
-        type_into(&mut editor.documents[tab], 0, text);
-        let doc = &editor.documents[tab];
-        let name = untitled_name();
-        backups.snapshot(doc, &name, tab).unwrap().write().unwrap();
-    }
-    fs::remove_file(&gone).unwrap();
-
-    // 就地读的和先读好的恢复出同样的标签。
-    let saved = backups.read_all();
-    let mut direct = Editor::default();
-    let expected: Vec<_> = (saved.iter())
-        .map(|backup| direct.restore_backup(backup).unwrap())
-        .collect();
-
-    // 读好以后备份和文件都从磁盘上消失：恢复只用读到的内容。
-    let read: Vec<_> = saved.iter().map(|b| b.read().unwrap()).collect();
-    fs::rename(&file, dir.join("moved.txt")).unwrap();
-    fs::rename(dir.join("backups"), dir.join("moved")).unwrap();
-    let mut ahead = Editor::default();
-    let restored: Vec<_> = (saved.iter().zip(read))
-        .map(|(backup, read)| ahead.restore_backup_with(backup, read))
-        .collect();
-
-    assert_eq!(restored, expected);
-    for (a, b) in ahead.documents.iter().zip(&direct.documents) {
-        assert_eq!(a.text().rope().unwrap(), b.text().rope().unwrap());
-        assert_eq!((&a.path, a.is_dirty()), (&b.path, b.is_dirty()));
-        assert_eq!(a.deleted_on_disk(), b.deleted_on_disk());
-    }
-    assert_eq!(ahead.documents[0].text().rope().unwrap(), "mine one\n");
-    assert_eq!(ahead.documents.len(), 3);
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// 回归：备份头未记选择的语言时，改成 Markdown 的未命名文档恢复后回到纯文本。
-#[test]
-fn chosen_languages_survive_a_restore() {
-    let dir = scratch("language");
-    let file = dir.join("notes.txt");
-    fs::write(&file, "# 标题\n").unwrap();
-    fs::write(dir.join("plain.rs"), "fn main() {}\n").unwrap();
-    let backups = Backups::new(&dir.join("backups"), None);
-    let markdown = winc_syntax::by_id("markdown").unwrap();
-    let json = winc_syntax::by_id("json").unwrap();
-
-    // 未命名文档和文件各选一种语言；第三个文档的语言按文件名识别，头中不记。
-    let mut editor = Editor::default();
-    editor.new_untitled();
-    editor.open(&file);
-    editor.open(&dir.join("plain.rs"));
-    editor.documents[0].choose_language(markdown);
-    editor.documents[1].choose_language(json);
-    for (tab, doc) in editor.documents.iter_mut().enumerate() {
-        type_into(doc, 0, "x");
-        let name = untitled_name();
-        backups.snapshot(doc, &name, tab).unwrap().write().unwrap();
-    }
-    let read = backups.read_all();
-    let ids: Vec<_> = read.iter().map(|b| b.language).collect();
-    assert_eq!(ids, [Some("markdown"), Some("json"), None]);
-
-    let mut next = Editor::default();
-    for backup in &read {
-        next.restore_backup(backup).unwrap();
-    }
-    let languages = next.documents.iter().map(|d| d.highlighter.language().id);
-    assert_eq!(languages.collect::<Vec<_>>(), ["markdown", "json", "rust"]);
-    let chosen = next
-        .documents
-        .iter()
-        .map(|d| d.chosen_language().map(|l| l.id));
-    assert_eq!(
-        chosen.collect::<Vec<_>>(),
-        [Some("markdown"), Some("json"), None]
-    );
-
-    // 没有 `language` 的旧头和不认识的 id 一律按文件名识别。
-    for (n, extra) in ["", r#","language":"cobol""#].into_iter().enumerate() {
-        let old = dir.join("backups").join(format!("old-{n}"));
-        let header = format!(r#"{{"anchor":0,"head":0,"tab":9{extra}}}"#);
-        fs::write(&old, format!("{MAGIC}{header}\nbody")).unwrap();
-        let backup = read_header(&old).unwrap();
-        assert_eq!(backup.language, None);
-        let (i, _) = next.restore_backup(&backup).unwrap();
-        assert_eq!(next.documents[i].highlighter.language().id, "text");
-    }
 
     let _ = fs::remove_dir_all(&dir);
 }

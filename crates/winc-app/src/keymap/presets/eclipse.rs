@@ -7,11 +7,19 @@
 use super::*;
 
 /// Eclipse 常用、Winc 没有对应命令的键（类型层次、打开类型、整理导入、上次编辑位置、最大化、
-/// 增量查找、全部构建、调试），分 macOS 和其他系统：不沿用 IDEA 方案中的键，避免按惯用的键执行
-/// 意思不同的命令（例如 IDEA 方案的 `Ctrl+T` 是 Git 拉取）。macOS 上 `⌘Q`、`⌘M` 是系统的退出、
-/// 最小化，不在其中。
+/// 增量查找、全部构建、调试、跳过全部断点），分 macOS 和其他系统：不沿用 IDEA 方案中的键，避免
+/// 按惯用的键执行意思不同的命令（例如 IDEA 方案的 `Ctrl+T` 是 Git 拉取）。macOS 上 `⌘Q`、`⌘M`
+/// 是系统的退出、最小化，不在其中。
 pub(in crate::keymap) const RESERVED: (&[&str], &[&str]) = (
-    &["cmd+t", "shift+cmd+t", "shift+cmd+o", "cmd+j", "cmd+b"],
+    &[
+        "cmd+t",
+        "shift+cmd+t",
+        "shift+cmd+o",
+        "cmd+j",
+        "cmd+b",
+        "alt+cmd+b",
+        "shift+cmd+b",
+    ],
     &[
         "ctrl+t",
         "ctrl+shift+t",
@@ -20,6 +28,8 @@ pub(in crate::keymap) const RESERVED: (&[&str], &[&str]) = (
         "ctrl+m",
         "ctrl+j",
         "ctrl+b",
+        "ctrl+alt+b",
+        "ctrl+shift+b",
         "f11",
     ],
 );
@@ -37,6 +47,13 @@ pub(in crate::keymap) const ECLIPSE: &[PresetRow] = &[
     row(ShowCommands, Global, &["cmd+3"], &["ctrl+3"]),
     row(GoToLine, Global, &["cmd+l"], &["ctrl+l"]),
     row(GoToDefinition, Editor, &["f3"], &["f3"]),
+    row(SwitchHeaderSource, Editor, &["alt+o"], &["alt+o"]),
+    row(
+        GoToRelatedFile,
+        Editor,
+        &["ctrl+cmd+up"],
+        &["ctrl+alt+home"],
+    ),
     row(FindReferences, Editor, &["shift+cmd+g"], &["ctrl+shift+g"]),
     row(GoBack, Global, &["cmd+["], &["alt+left"]),
     row(GoForward, Global, &["cmd+]"], &["alt+right"]),
@@ -53,6 +70,7 @@ pub(in crate::keymap) const ECLIPSE: &[PresetRow] = &[
     row(Cut, Editor, &["cmd+x"], &["ctrl+x", "shift+delete"]),
     row(Copy, Editor, &["cmd+c"], &["ctrl+c", "ctrl+insert"]),
     row(SelectAll, Editor, &["cmd+a"], &["ctrl+a"]),
+    row(SelectAll, NotEditor, &["cmd+a"], &["ctrl+a"]),
     row(
         ToggleComment,
         Editor,

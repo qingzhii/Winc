@@ -44,19 +44,33 @@ pub(super) fn cut_by(content: &str, cap: usize) -> bool {
 ///
 /// `aligned` 表示是否按列对齐；`origin_x`、`right`、`cell` 为第 0 列的 x 坐标、文本区右边缘和列宽。
 ///
-/// 大文件不换行时只需读取到右边缘：每个字符至少占 1 个显示列、最多 4 字节，另留 2 列余量；其余情况
-/// 返回 `MAX_LINE_BYTES`。横向滚动到各行开头的 [`MAX_LINE_CHARS`] 个字符都在左边缘 `left`（每个字符
-/// 最多占 `tab_width` 或 2 个显示列）之外时，只读取 [`HEAD_PROBE`] 字节。
+/// 大文件不换行、或换行中可见行 `segments` 均未折行或走行内窗口（`has_long_rows`）时只需读取到
+/// 右边缘：每个字符至少占 1 个显示列、最多 4 字节，另留 2 列余量；其余情况返回 `MAX_LINE_BYTES`。横向滚动到各行开头的
+/// [`MAX_LINE_CHARS`] 个字符都在左边缘 `left`（每个字符最多占 `tab_width` 或 2 个显示列）之外时，
+/// 只读取 [`HEAD_PROBE`] 字节。
 pub(super) fn line_read_cap(
     doc: &winc_editor::Document,
     aligned: bool,
+    segments: &[Range<usize>],
     (origin_x, right, cell): (f32, f32, f32),
     (left, tab_width): (f32, usize),
 ) -> usize {
-    if doc.is_wrapping() || aligned {
+    if aligned {
         return MAX_LINE_BYTES;
     }
-    let head = (MAX_LINE_CHARS * tab_width.max(2)) as f32 * cell;
+    if doc.is_wrapping() {
+        let any_wrapped = !doc.is_large()
+            || segments
+                .iter()
+                .flat_map(|r| r.clone())
+                .any(|l| doc.rows_of(l) > 1 && !doc.has_long_rows(l));
+        if any_wrapped {
+            return MAX_LINE_BYTES;
+        }
+    }
+    let rule = doc.cell_rule(tab_width);
+    let step = rule.max_step_units();
+    let head = (MAX_LINE_CHARS * step) as f32 * (cell / text::SUB as f32);
     if left - origin_x > head {
         return HEAD_PROBE;
     }
@@ -185,16 +199,18 @@ pub(super) fn draw_wrapped_selection(
                 let last = ends && part + 1 == breaks.rows();
                 // 该段的末尾：最后一段为行尾，其他段到下一段的开头（不含）。
                 let end = if last { line_end } else { b };
+                let rule = doc.cell_rule(tab_width);
+                let layout = text::RowX::segment(
+                    &chars[r.clone()],
+                    breaks.indent_units(part),
+                    rule,
+                    gaps,
+                    r.start,
+                );
                 let x_at = |pos: usize| {
-                    let col = (pos - line_start).min(len).max(r.start);
-                    let mut cells = breaks.indent_of(part);
-                    let mut behind = text::Behind::default();
-                    let mut gap = text::GapCursor::new(gaps, r.start);
-                    for (i, &c) in chars[r.start..col].iter().enumerate() {
-                        cells += gap.at(r.start + i);
-                        cells += behind.cells(c, cells, tab_width);
-                    }
-                    origin_x + cells as f32 * cell
+                    app.metrics
+                        .text_x(origin_x)
+                        .x(layout.x_of(pos.saturating_sub(a)))
                 };
                 // 最后一段按行尾判断；其他段只检查该段内的字符。
                 let covered = if last {
@@ -236,12 +252,12 @@ pub(super) fn draw_wrapped_selection(
             radius(covers(below, x1 - 1.0)),
             radius(covers(below, x0 + 1.0)),
         ];
-        frame.rect_corners(Rect::new(x0, y, x1 - x0, lh), radii, color, clip);
+        frame.rect_clipped(Rect::new(x0, y, x1 - x0, lh), radii, color, clip);
     }
 }
 
 /// 返回一行中 `x0` 到 `x1` 一段文字的下划线：线宽 1 逻辑像素，距行底 2 逻辑像素。
-pub(super) fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32) -> Rect {
+pub(in crate::view) fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32) -> Rect {
     Rect::new(x0, y + line_height - 2.0, x1 - x0, 1.0)
 }
 
@@ -279,7 +295,6 @@ pub(super) fn draw_selection(
         doc.tab_width(app.editor.tab_width),
         app.layout.text,
     );
-    let cap = line_read_cap(doc, columns.is_some(), span, (clip.x, tab_width));
     let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
         return;
     };
@@ -296,6 +311,7 @@ pub(super) fn draw_selection(
     if below < text.line_count() {
         ranges.push(below..below + 1);
     }
+    let cap = line_read_cap(doc, columns.is_some(), &ranges, span, (clip.x, tab_width));
 
     let mut spans: Vec<(usize, Option<(f32, f32)>)> = Vec::new();
     // CSV 按列对齐时各字符的显示列：各行共用一个缓冲区，只计算到选区在本行的终点为止。
@@ -316,24 +332,35 @@ pub(super) fn draw_selection(
 
             let span = (selection.from() <= line_end && selection.to() > line_start).then(|| {
                 let slice = RopeSlice::from(content);
+                let rule = doc.cell_rule(tab_width);
                 if let Some(c) = columns {
                     let to = selection.to().min(line_end) - line_start;
-                    c.layout(slice, tab_width, to, &mut cells, None);
+                    c.layout(
+                        slice,
+                        rule.with_advance(text::Advance::GRID),
+                        to,
+                        &mut cells,
+                        None,
+                    );
                 }
                 // 显示整行的超长行：选区可以超出读到的开头部分，按列索引换算。
                 let whole = truncated && doc.shows_whole_line(line);
                 let x_of = |pos: usize| {
                     let col = pos - line_start;
-                    let cells = match columns {
-                        Some(_) => cells[col.min(cells.len() - 1)],
-                        None if whole => doc.col_to_cell(line, col, tab_width),
-                        None if truncated => text::col_to_cell(slice, col, tab_width),
+                    use text::CellLayout;
+                    let units = match columns {
+                        Some(_) => cells[col.min(cells.len() - 1)] * text::SUB,
+                        None if whole => doc.col_to_x(line, col, tab_width),
                         None => {
-                            text::col_to_cell_gapped(slice, col, tab_width, doc.inlay_gaps(line))
+                            let gaps = if truncated {
+                                text::Gaps::NONE
+                            } else {
+                                doc.inlay_gaps(line)
+                            };
+                            text::Units { rule, gaps }.col_to_cell(slice, col)
                         }
                     };
-                    // 展开的行可达数百万列，按 `f64` 相加。
-                    (f64::from(origin_x) + cells as f64 * f64::from(cell)) as f32
+                    app.metrics.text_x(origin_x).x(units)
                 };
                 let x0 = x_of(selection.from().max(line_start));
                 let mut x1 = x_of(selection.to().min(line_end));
@@ -378,21 +405,49 @@ pub(super) fn draw_selection(
             radius(covers(below, x0 + 1.0)),
         ];
         let rect = Rect::new(x0, row_y(line), x1 - x0, app.fonts.line_height);
-        frame.rect_corners(rect, radii, color, clip);
+        frame.rect_clipped(rect, radii, color, clip);
+    }
+}
+
+/// 组字文字的字符和定点宽度，行内占位和绘制共用一次测量。
+pub(super) struct PreeditLayout {
+    chars: Vec<char>,
+    units: Vec<usize>,
+    width: usize,
+}
+
+impl PreeditLayout {
+    pub(super) fn new(app: &App, text: &str, tab_width: usize) -> Self {
+        let chars: Vec<_> = text.chars().collect();
+        let rule = text::CellRule::plain(tab_width).with_advance(app.metrics.advance);
+        let units = loose_units(&chars, rule);
+        let width = units.iter().sum();
+        Self {
+            chars,
+            units,
+            width,
+        }
+    }
+
+    pub(super) fn cells(&self) -> usize {
+        self.width.div_ceil(text::SUB)
     }
 }
 
 /// 绘制光标，或输入法正在组字的文本及其中的光标；返回输入法候选框应对齐的矩形。
-pub(in crate::view) fn draw_caret(
+///
+/// `reserved` 是行内已预留位置的组字排版。未预留时先铺一层编辑区底色。
+pub(super) fn draw_caret(
     app: &App,
     frame: &mut Frame<'_>,
     x: f32,
+    reserved: Option<&PreeditLayout>,
     y: f32,
     baseline: f32,
     clip: Rect,
 ) -> Rect {
     let p = &*app.palette;
-    let (cell, tab_width) = (app.metrics.cell, app.editor.active_tab_width());
+    let cell = app.metrics.cell;
     let preedit = app.preedit_at(Focus::Editor);
 
     if preedit.is_empty() {
@@ -400,26 +455,38 @@ pub(in crate::view) fn draw_caret(
         return caret_rect(x, y, app.fonts.line_height);
     }
 
-    let chars: Vec<char> = preedit.chars().collect();
-    let cells = loose_cells(&chars, tab_width);
-    let width = cells.iter().sum::<usize>() as f32 * cell;
-    frame.surface_clipped(
-        Rect::new(x, y, width, app.fonts.line_height),
-        0.0,
-        p.editor_bg,
-        clip,
-    );
-    let mut px = x;
-    let font = (Font::mono(app.fonts.code), cell);
-    // emoji 序列随首字符整体绘制；`joined` 之前的字符已经绘制。
-    let mut joined = 0;
-
-    for (col, &width) in cells.iter().enumerate() {
-        if col >= joined {
-            let at = (px, baseline);
-            joined = col + draw_grid_char(frame, font, at, (&chars, col), p.text, clip);
+    let overlay;
+    let PreeditLayout {
+        chars,
+        units,
+        width,
+    } = match reserved {
+        Some(layout) => layout,
+        None => {
+            overlay = PreeditLayout::new(app, preedit, app.editor.active_tab_width());
+            &overlay
         }
-        px += width as f32 * cell;
+    };
+    let axis = app.metrics.text_x(x);
+    let width = axis.x(*width) - x;
+    if reserved.is_none() {
+        frame.surface_clipped(
+            Rect::new(x, y, width, app.fonts.line_height),
+            0.0,
+            p.editor_bg,
+            clip,
+        );
+    }
+    let mut offset = 0;
+    let mut joined = 0;
+    for (col, &step) in units.iter().enumerate() {
+        let left = axis.x(offset);
+        offset += step;
+        if col >= joined {
+            let font = (Font::mono(app.fonts.code), cell, axis.x(offset) - left);
+            joined =
+                col + draw_grid_char(frame, font, (left, baseline), (chars, col), p.text, clip);
+        }
     }
 
     frame.rect_clipped(
@@ -428,11 +495,14 @@ pub(in crate::view) fn draw_caret(
         p.accent,
         clip,
     );
-    let at = preedit_cursor_x(app, preedit, &cells, x, cell);
+    let at = app.preedit_cursor(preedit).map(|byte| {
+        let count = preedit[..byte].chars().count();
+        axis.x(units[..count].iter().sum())
+    });
     if let Some(at) = at {
         caret_bar(app, frame, at, y, clip);
     }
-    caret_rect(at.unwrap_or(px), y, app.fonts.line_height)
+    caret_rect(at.unwrap_or(axis.x(offset)), y, app.fonts.line_height)
 }
 
 /// 返回按格排列的组字文字 `text` 中输入法光标的横坐标（[`App::preedit_cursor`]）：`cells` 是
@@ -475,7 +545,7 @@ pub(in crate::view) fn draw_modal_caret(
             width
         }
     });
-    let block = Rect::new(x.round(), y, width.round().max(1.0), app.fonts.line_height);
+    let block = Rect::new(x, y, width.max(1.0), app.fonts.line_height);
     match shape {
         CaretShape::Hollow => {
             for edge in [
@@ -493,10 +563,17 @@ pub(in crate::view) fn draw_modal_caret(
         }
         CaretShape::Block if app.blink.visible => {
             frame.rect_clipped(block, 1.0, p.caret, clip);
-            if let Some((chars, col)) = under.filter(|&(chars, col)| !chars[col].is_whitespace()) {
-                let font = (Font::mono(app.fonts.code), cell);
-                let at = (x, baseline);
-                draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
+            if let Some((chars, col)) = under {
+                let c = chars[col];
+                if app.render_control_characters()
+                    && let Some(label) = text::control_label(c)
+                {
+                    draw_control_label(app, frame, (x, y, width), label, p.editor_bg, clip);
+                } else if !c.is_whitespace() && !c.is_control() {
+                    let font = (Font::mono(app.fonts.code), cell, width);
+                    let at = (x, baseline);
+                    draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
+                }
             }
         }
         CaretShape::Underline | CaretShape::Block => {}
@@ -519,7 +596,7 @@ pub(in crate::view) fn draw_text_caret(
             draw_modal_caret(app, frame, (x, y, width), under, baseline, shape, clip);
             caret_rect(x, y, app.fonts.line_height)
         }
-        _ => draw_caret(app, frame, x, y, baseline, clip),
+        _ => draw_caret(app, frame, x, None, y, baseline, clip),
     }
 }
 
@@ -541,7 +618,12 @@ pub(in crate::view) fn draw_extra_caret(
 /// 在一行的顶边 `y` 处、横坐标 `x` 绘制一道光标竖线；处于闪烁周期的熄灭阶段时不绘制。
 pub(in crate::view) fn caret_bar(app: &App, frame: &mut Frame<'_>, x: f32, y: f32, clip: Rect) {
     if app.blink.visible {
-        let bar = Rect::new(x.round(), y + 1.0, 2.0, app.fonts.line_height - 2.0);
+        let bar = Rect::new(
+            app.metrics.text_x(x).x(0),
+            y + 1.0,
+            2.0,
+            app.fonts.line_height - 2.0,
+        );
         frame.rect_clipped(bar, 1.0, app.palette.caret, clip);
     }
 }
@@ -557,13 +639,14 @@ pub(super) fn matching_brace(app: &mut App, index: usize) -> Option<(usize, usiz
         head: doc.selection.head,
     };
 
-    if let Some((cached, found)) = app.caches.brace_cache
+    let pane = app.editor.panes.focused;
+    if let Some(&(cached, found)) = app.caches.brace_cache.get(&pane)
         && cached == key
     {
         return found;
     }
 
     let found = movement::matching_bracket(doc.text(), doc.selection.head, BRACE_SCAN_LIMIT);
-    app.caches.brace_cache = Some((key, found));
+    app.caches.brace_cache.insert(pane, (key, found));
     found
 }

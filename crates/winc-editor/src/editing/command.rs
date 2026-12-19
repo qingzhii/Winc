@@ -13,6 +13,7 @@ use winc_core::{Lines, Restored, Selection, movement};
 use winc_syntax::{Highlighter, Language};
 
 use crate::Document;
+use crate::document::Measured;
 use crate::editing::folding::Tracked;
 
 /// 编辑命令推算行首状态时最多推算的行数：超出时，查找内嵌代码的语言按整个文件的语言，判断
@@ -78,6 +79,16 @@ pub enum Command {
         /// 是否扩展选区（按住 Shift）。
         extend: bool,
     },
+    /// 光标移到上一个段落边界：空行或只含空白的行的行首，没有时移到文档开头。
+    ParagraphUp {
+        /// 是否扩展选区（按住 Shift）。
+        extend: bool,
+    },
+    /// 光标移到下一个段落边界：空行或只含空白的行的行首，没有时移到文档末尾。
+    ParagraphDown {
+        /// 是否扩展选区（按住 Shift）。
+        extend: bool,
+    },
     /// 光标移到文档开头。
     DocStart {
         /// 是否扩展选区（按住 Shift）。
@@ -120,6 +131,8 @@ pub enum Command {
     Outdent,
     /// 切换行注释：全部已注释时取消注释，否则加上注释前缀。
     ToggleComment,
+    /// 切换块注释：选区已包在块注释中时去掉注释符，否则用块注释包住选区。
+    ToggleBlockComment,
     /// 删除当前行（或选区覆盖的行），包括换行符。
     DeleteLine,
     /// 选中的行与上一行（`down` 为真时为下一行）交换位置（`⌥↑`、`⌥↓`）。
@@ -181,6 +194,8 @@ pub enum Command {
     ExpandSelection,
     /// 缩小选区（`⌃⇧⌘←`）：退回到上一次扩大之前的选区。
     ShrinkSelection,
+    /// 选取当前行（含行尾换行符）；重复执行时向下扩展一行。
+    SelectLine,
     /// 撤销上一个撤销单元。
     Undo,
     /// 重做最近撤销的撤销单元。
@@ -204,12 +219,15 @@ impl Command {
                 | Command::LineEnd { .. }
                 | Command::WholeLineStart { .. }
                 | Command::WholeLineEnd { .. }
+                | Command::ParagraphUp { .. }
+                | Command::ParagraphDown { .. }
                 | Command::DocStart { .. }
                 | Command::DocEnd { .. }
                 | Command::SelectAll
                 | Command::JumpToBracket
                 | Command::ExpandSelection
                 | Command::ShrinkSelection
+                | Command::SelectLine
         )
     }
 }
@@ -292,11 +310,26 @@ impl Document {
                 }
                 return;
             }
+            Command::SelectLine => {
+                let start = self
+                    .text
+                    .line_start(self.text.line_of(self.selection.from()));
+                let end = self
+                    .text
+                    .line_span(self.text.line_of(self.selection.to()))
+                    .end;
+                self.selection = Selection::new(start, end);
+                return;
+            }
             _ => {}
         }
 
         match command {
             Command::Undo | Command::Redo => {
+                let undo = command == Command::Undo;
+                let (back, forward) = self.history.upcoming();
+                let next = if undo { back } else { forward };
+                let measured = next.and_then(|t| self.measure_change(&t.changes, undo));
                 let mut text = Tracked {
                     text: &mut self.text,
                     folds: &mut self.folds,
@@ -305,8 +338,11 @@ impl Document {
                     marks: &mut self.marks,
                     parked: &mut self.parked,
                     lsp: &mut self.lsp,
+                    inlays: &mut self.inlays,
+                    run: &mut self.run,
+                    snippet: &mut self.snippet_edits,
                 };
-                let result = if command == Command::Undo {
+                let result = if undo {
                     self.history.undo(&mut text)
                 } else {
                     self.history.redo(&mut text)
@@ -315,7 +351,7 @@ impl Document {
                 if let Some(version) = result.as_ref().and_then(|r| r.replaced) {
                     self.swap_replaced(version);
                 }
-                self.restore(result);
+                self.restore(result, measured);
             }
             command if command.is_edit() => {
                 if let Some(transaction) = self.transaction(&command, tab_width, auto_pairs) {
@@ -324,12 +360,14 @@ impl Document {
             }
             command => {
                 let before = self.selection.head;
-                // 左右移动、移到文件末尾时跳过折叠隐藏的行；跳到配对括号、全选不跳过，
-                // 目标在哪里就展开到哪里。
+                // 左右移动、按段落移动、移到文件末尾时跳过折叠隐藏的行。跳到配对括号、全选
+                // 不跳过，目标在哪里就展开到哪里。
                 let steps = matches!(
                     command,
                     Command::MoveLeft { .. }
                         | Command::MoveRight { .. }
+                        | Command::ParagraphUp { .. }
+                        | Command::ParagraphDown { .. }
                         | Command::DocEnd { extend: false }
                 );
                 self.selection = self.moved(command);
@@ -353,6 +391,7 @@ impl Document {
         }
         let delta = self.line_delta(delta);
         // CSV 按列对齐显示时，按绘制出的列位置上下移动，保持在同一列。
+        let rule = self.cell_rule(tab_width);
         let (pos, goal) = match self.columns(tab_width) {
             Some(columns) => movement::vertical(
                 &self.text,
@@ -361,19 +400,26 @@ impl Document {
                 self.goal_cell,
                 Aligned {
                     columns: &columns,
-                    tab_width,
+                    rule: rule.with_advance(winc_core::text::Advance::GRID),
                 },
             ),
-            // 内联提示的宽度因行而异，按各行自己的显示列换算。
-            None if self.lsp.as_ref().is_some_and(|lsp| !lsp.inlays.is_empty()) => {
-                self.inlay_vertical(delta, tab_width)
+            // 内联提示和色块的宽度因行而异，按各行自己的显示列换算。
+            None if !self.inlays.is_empty()
+                || self.shows_whole_line(self.text.line_of(before))
+                || self
+                    .shows_whole_line(self.text.line_of(before).saturating_add_signed(delta)) =>
+            {
+                self.indexed_vertical(delta, tab_width)
             }
             None => movement::vertical(
                 &self.text,
                 self.selection.head,
                 delta,
                 self.goal_cell,
-                tab_width,
+                winc_core::text::Units {
+                    rule,
+                    gaps: winc_core::text::Gaps::NONE,
+                },
             ),
         };
         self.goal_cell = Some(goal);
@@ -383,22 +429,22 @@ impl Document {
 
     /// 返回光标上下移动 `delta` 行后的（位置，目标显示列），显示列计入各行的内联提示；越过首尾
     /// 的规则见 [`movement::vertical`]。
-    fn inlay_vertical(&self, delta: isize, tab_width: usize) -> (usize, usize) {
+    fn indexed_vertical(&self, delta: isize, tab_width: usize) -> (usize, usize) {
         let (line, col) = self.text.pos_to_line_col(self.selection.head);
-        let goal = (self.goal_cell).unwrap_or_else(|| self.col_to_cell(line, col, tab_width));
+        let goal = (self.goal_cell).unwrap_or_else(|| self.col_to_x(line, col, tab_width));
         let Some(target) = line.checked_add_signed(delta) else {
             return (0, goal);
         };
         if target >= self.text.line_count() {
             return (self.text.end_pos(), goal);
         }
-        let col = self.cell_to_col(target, goal, tab_width);
+        let col = self.x_to_col(target, goal, tab_width);
         let pos = self.text.line_col_to_pos(target, col);
         (movement::snap_to_grapheme(&self.text, pos), goal)
     }
 
     /// 应用撤销或重做的结果：刷新受影响的缓存，把选区夹取到文档范围内，并恢复多光标。
-    fn restore(&mut self, result: Option<Restored>) {
+    fn restore(&mut self, result: Option<Restored>, measured: Option<Measured>) {
         if let Some(Restored {
             selection,
             extra,
@@ -406,7 +452,7 @@ impl Document {
             ..
         }) = result
         {
-            self.after_change(first);
+            self.changed(first, measured);
             self.redetect_line_ending();
             self.selection = selection.clamped(self.text.end_pos());
             self.restore_extra(extra);
@@ -462,6 +508,14 @@ impl Document {
             Command::WholeLineEnd { extend } => {
                 sel.moved_to(text.line_end(text.line_of(sel.head)), extend)
             }
+            Command::ParagraphUp { extend } | Command::ParagraphDown { extend } => {
+                let forward = matches!(command, Command::ParagraphDown { .. });
+                let hidden = |line| self.folds.hidden_span(line);
+                sel.moved_to(
+                    movement::paragraph_edge(text, sel.head, forward, hidden),
+                    extend,
+                )
+            }
             Command::DocStart { extend } => sel.moved_to(0, extend),
             Command::DocEnd { extend } => sel.moved_to(text.end_pos(), extend),
             Command::SelectAll => Selection::new(0, text.end_pos()),
@@ -494,6 +548,7 @@ impl Document {
         }
         let (comment_target, code) = match command {
             Command::ToggleComment
+            | Command::ToggleBlockComment
             | Command::Newline
             | Command::LineBreakInsert
             | Command::OpenLine { .. } => self.highlighter.comment_scope(text, sel, STATE_SCAN),
@@ -539,6 +594,9 @@ impl Document {
                     transaction.after = edit::shift_selection(sel, &transaction.changes);
                 }
                 Some(transaction)
+            }
+            Command::ToggleBlockComment => {
+                edit::toggle_selection_block_comment(text, sel, options.block_comment)
             }
             Command::DeleteLine => edit::delete_lines(text, sel),
             &Command::MoveLines { down } => edit::move_lines(text, sel, down),
@@ -641,8 +699,8 @@ fn insert(
         '[' => Some(']'),
         '{' => Some('}'),
         // 单引号不是字符串定界符的语言（如 Rust），单引号多用于生命周期，不补全。
-        '\'' if !language.single_quote_string => None,
-        '`' if !language.backtick_string => None,
+        '\'' if !wrapping && !language.single_quote_string => None,
+        '`' if !wrapping && !language.backtick_string => None,
         // 紧跟在单词之后的引号多用作撇号（如 don't），不补全；紧跟在同种引号之后时通常是在
         // 输入连续引号（```、"""），同样不补全。
         '"' | '\'' | '`' => (wrapping || !follows_word_or_quote(prev, c)).then_some(c),

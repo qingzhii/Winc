@@ -29,6 +29,14 @@ pub enum TokenKind {
     Property,
     /// 变量引用（`$name`、`%VAR%`），以及符号（Ruby、Elixir 的 `:name`）。
     Variable,
+    /// 函数参数。
+    Parameter,
+    /// 常量、只读变量与枚举成员。
+    Constant,
+    /// 命名空间、模块与包名。
+    Namespace,
+    /// 运算符。
+    Operator,
     /// 变量展开的起止符，如 Make 中的 `$(` 与 `)`。
     Interpolation,
     /// 标记语言的标签名、样式表选择器中的元素名。
@@ -70,6 +78,3 @@ pub struct Token {
 pub(crate) fn capitalized(word: &str) -> bool {
     word.chars().next().is_some_and(char::is_uppercase) && word.chars().any(char::is_lowercase)
 }
-
-#[cfg(test)]
-mod tests;

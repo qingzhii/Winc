@@ -4,12 +4,15 @@
 
 use super::*;
 pub(crate) use crate::app::git::branch::picker::BranchRow;
-use crate::app::git::branch::picker::{BranchList, branch_rows, locals_key, without_recent};
+use crate::app::git::branch::picker::{BranchList, branch_rows, without_recent};
+
+/// 分支面板行缓存：（`GitState::refs_version`，查询词，共享的排好各行）。
+pub(super) type BranchRowsCache = Option<(u64, Vec<char>, Rc<[BranchRow]>)>;
 
 /// 日志里一个列表（分支面板、改动的文件）展开、收起一行时的一帧（与提交视图里组、目录的动画
 /// 相同）。
 #[derive(Debug, Clone)]
-pub(crate) struct PanelFold<R = Vec<BranchRow>> {
+pub(crate) struct PanelFold<R = Rc<[BranchRow]>> {
     /// 动画期间画的各行：展开时是展开以后的，收起时是收起之前的。
     pub rows: R,
     /// 展开、收起的那一行在 `rows` 里的下标。
@@ -47,30 +50,44 @@ impl App {
     /// 在后台查找包含日志标签 `id` 选中的提交的分支（已经查到或正在查时不再查）；只查选中的，
     /// 不随详情预取：分支多、历史长时较慢，键盘连续移动时只查停下的那个。
     pub(super) fn fetch_log_branches(&mut self, id: DocumentId) {
-        let Some(root) = self.log_root(id) else {
+        let Some(view) = self.log_document(id).and_then(|d| d.log.as_deref()) else {
             return;
         };
-        if self.log_is_svn(&root) {
+        let (Some(details), Some(root)) = (view.details.as_ref(), view.selected_root()) else {
+            return;
+        };
+        if self.log_is_svn(root) {
             return;
         }
-        let view = self.log_document(id).and_then(|d| d.log.as_deref());
-        let Some(details) = view.and_then(|v| v.details.as_ref()) else {
+        let Some(commit) = view.selected.and_then(|i| view.commits.get(i)) else {
             return;
         };
-        let oid = details.oid.clone();
-        if details.branches.is_some() || !self.git.log.branches_fetching.insert(oid.clone()) {
+        if !details.matches(commit) {
+            return;
+        }
+        let root = root.to_owned();
+        let key = details.key();
+        let generation = view.generation();
+        if details.branches.is_some()
+            || !self
+                .git
+                .log
+                .branches_fetching
+                .insert((id, generation, key.clone()))
+        {
             return;
         }
         let sender = self.git.log.results.0.clone();
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let cancel = Cancel::default();
             let result = match tool {
-                Ok(git) => git.containing_branches(&root, &oid, &cancel),
+                Ok(git) => git.containing_branches(&root, &key.oid, &cancel),
                 Err(e) => Err(unusable(&e)),
             };
             let _ = sender.send(Loaded::Branches {
                 doc: id,
-                oid,
+                generation,
+                key,
                 result,
             });
         });
@@ -79,13 +96,11 @@ impl App {
     /// 选中了日志标签 `id` 里的一个提交：停下 [`BRANCHES_DELAY`] 以后再查包含它的分支（见
     /// [`App::log_tick`]）。上次没查出来的这次重新查。
     pub(super) fn schedule_log_branches(&mut self, id: DocumentId) {
-        let view = self
-            .git
-            .panel
-            .doc(&self.editor, id)
-            .and_then(|d| d.log.as_deref());
-        if let Some(oid) = view.and_then(|v| v.details.as_ref()).map(|d| &d.oid) {
-            self.git.log.branches_failed.remove(oid);
+        if let Some(details) = self
+            .log_document_mut(id)
+            .and_then(|d| d.log.as_deref_mut()?.details.as_mut())
+        {
+            details.branches_failed = false;
         }
         self.git.log.branches_due = Some((id, Instant::now() + BRANCHES_DELAY));
     }
@@ -94,51 +109,37 @@ impl App {
     /// （见 [`without_recent`]）。搜索时用选择器同一套匹配（`needle` / `rate`），并隐去没有
     /// 命中项的组和「全部分支」等范围行。
     ///
-    /// 每帧都要用，分支很多（几千个远程分支）时分组、排序不便宜：按排它们用到的各项缓存，这几项
-    /// 没变时直接用上次排好的。
-    pub(crate) fn log_branch_rows(&self) -> Vec<BranchRow> {
+    /// 每帧都要用，分支很多（几千个远程分支）时分组、排序不便宜：按引用版本号和搜索词缓存，
+    /// 命中时仅递增 `Rc` 引用计数，不比较整表也不复制各行。
+    pub(crate) fn log_branch_rows(&self) -> Rc<[BranchRow]> {
         let git = &self.git;
         let text = git.log.branch_filter.text();
         let query = crate::app::input::palette::needle(text);
         let mut cache = self.git.log.branch_rows.borrow_mut();
-        // 和上次的直接比较，不先复制一份：复制几千个分支和重排差不多一样费时。
-        if let Some(((b, r, f, t, q), rows)) = cache.as_ref()
-            && *b == git.branches
-            && *r == git.recent_branches
-            && *f == git.branch_folders
-            && *t == git.tags
+        if let Some((version, q, rows)) = cache.as_ref()
+            && *version == git.refs_version
             && *q == query
         {
-            return rows.clone();
+            return Rc::clone(rows);
         }
         let list = BranchList {
             branches: &git.branches,
             recent: &git.recent_branches,
+            favorites: self.favorite_branches_for_current(),
             query: &query,
             text,
             toggled: &git.branch_folders,
             tags: &git.tags,
         };
-        let mut rows = Vec::new();
-        if query.is_empty() {
-            rows.extend([BranchRow::All, BranchRow::LocalAll, BranchRow::RemoteAll]);
-        }
-        rows.extend(without_recent(branch_rows(&list)));
-        let key = (
-            git.branches.clone(),
-            git.recent_branches.clone(),
-            git.branch_folders.clone(),
-            git.tags.clone(),
-            query,
-        );
-        *cache = Some((key, rows.clone()));
+        let rows: Rc<[BranchRow]> = without_recent(branch_rows(&list)).into();
+        *cache = Some((git.refs_version, query, Rc::clone(&rows)));
         rows
     }
 
-    /// 分支面板第 `i` 行的分支（`GitState::branches` 里的）；不是分支的行为 `None`。
-    fn log_branch_at(&self, i: usize) -> Option<&winc_editor::git::Branch> {
-        match self.log_branch_rows().into_iter().nth(i)? {
-            BranchRow::Branch { index, .. } => self.git.branches.get(index),
+    /// 分支面板第 `i` 行的分支在 `GitState::branches` 中的下标；不是分支的行为 `None`。
+    pub(crate) fn log_branch_index(&self, i: usize) -> Option<usize> {
+        match self.log_branch_rows().get(i)? {
+            BranchRow::Branch { index, .. } => Some(*index),
             _ => None,
         }
     }
@@ -146,7 +147,10 @@ impl App {
     /// 双击了分支面板的第 `i` 行：是分支（不是当前分支）时签出，远程分支签出成同名的本地分支
     /// 并跟踪它，与分支选择器的「签出」相同。
     pub(in crate::app) fn checkout_log_branch_row(&mut self, i: usize) {
-        let branch = self.log_branch_at(i).cloned();
+        let index = self.log_branch_index(i);
+        let branch = index
+            .and_then(|index| self.git.branches.get(index))
+            .cloned();
         if let Some(branch) = branch.filter(|b| !b.current) {
             self.run_branch_op(crate::app::git::branch::BranchOp::Checkout, branch);
         }
@@ -158,11 +162,13 @@ impl App {
         if !self.log_active() {
             return None;
         }
-        let LogTarget::BranchRow(i) = crate::layout::hit(&self.hits.log, x, y)? else {
+        let (LogTarget::BranchRow(i) | LogTarget::StarBranch(i)) =
+            crate::layout::hit(&self.hits.log, x, y)?
+        else {
             return None;
         };
-        match self.log_branch_rows().into_iter().nth(i)? {
-            BranchRow::Branch { index, .. } => Some(index),
+        match self.log_branch_rows().get(i)? {
+            BranchRow::Branch { index, .. } => Some(*index),
             _ => None,
         }
     }
@@ -183,7 +189,7 @@ impl App {
         let clock = self.clock(crate::app::animation::SIDEBAR_ANIMATION);
         self.git.log.branches_motion = clock.map(|clock| (from, clock));
         if !shown && self.focus == Focus::LogBranchSearch {
-            self.focus = self.log_focus();
+            self.set_focus(self.log_focus());
         }
         self.relayout();
     }
@@ -215,43 +221,52 @@ impl App {
         self.relayout();
     }
 
-    /// 点击分支面板的第 `i` 行：「全部分支」不再按分支筛选；分支、标签只看它的提交，已经在看它
-    /// 时改回全部，按住 `⌘` 点时加上或去掉它；组、目录收起或展开（和分支选择器共用）。
+    /// 分支选择器和侧栏都用完整引用名写入筛选，避免同名标签被当成分支。
+    pub(in crate::app) fn log_reference(&self, row: &BranchRow) -> Option<String> {
+        match row {
+            BranchRow::Head => Some("HEAD".to_owned()),
+            BranchRow::Branch { index, .. } => Some(self.git.branches.get(*index)?.full_ref()),
+            BranchRow::Tag(index) => Some(format!("refs/tags/{}", self.git.tags.get(*index)?)),
+            _ => None,
+        }
+    }
+
+    /// 渲染和定位时直接比较切片，不为每一行构造引用名。
+    pub(crate) fn log_reference_matches(&self, row: &BranchRow, name: &str) -> bool {
+        match row {
+            BranchRow::Head => name == "HEAD",
+            BranchRow::Branch { index, .. } => self.git.branches.get(*index).is_some_and(|b| {
+                let prefix = if b.remote {
+                    "refs/remotes/"
+                } else {
+                    "refs/heads/"
+                };
+                name.strip_prefix(prefix) == Some(b.name.as_str())
+            }),
+            BranchRow::Tag(index) => self
+                .git
+                .tags
+                .get(*index)
+                .is_some_and(|tag| name.strip_prefix("refs/tags/") == Some(tag.as_str())),
+            _ => false,
+        }
+    }
+
+    /// 点击分支面板的第 `i` 行：分支、标签只看它的提交，已经在看它时改回全部，按住 `⌘` 点时加上或
+    /// 去掉它；组、目录收起或展开（和分支选择器共用）。
     pub(super) fn press_log_branch_row(&mut self, i: usize) {
-        let Some(row) = self.log_branch_rows().into_iter().nth(i) else {
+        let Some(row) = self.log_branch_rows().get(i).cloned() else {
             return;
         };
-        let name = match &row {
-            BranchRow::Branch { index, .. } => {
-                self.git.branches.get(*index).map(|b| b.name.clone())
-            }
-            BranchRow::Tag(index) => self.git.tags.get(*index).cloned(),
-            _ => None,
-        };
-        let scope = match row {
-            BranchRow::All => Some(BranchScope::All),
-            BranchRow::LocalAll => Some(BranchScope::Local),
-            BranchRow::RemoteAll => Some(BranchScope::Remote),
-            _ => None,
-        };
-        let fold = match row {
-            BranchRow::Locals { recent, .. } => Some(locals_key(recent)),
-            BranchRow::Remotes { .. } => Some((true, String::new())),
-            BranchRow::Tags { .. } => Some((false, String::new())),
-            BranchRow::Folder { remote, path, .. } => Some((remote, path)),
-            _ => None,
-        };
-        if let Some(key) = fold {
+        let name = self.log_reference(&row);
+        if let Some((key, _)) = row.fold_key() {
             self.toggle_log_branch_fold(i, key);
         } else if let Some(name) = name {
-            match self.command_held() {
+            match self.command_held() && !self.log_line_history() {
                 // 按住 `⌘` 点：在已选的分支里加上或去掉它，同时看几个分支。
                 true => self.change_log_query(|q| {
                     q.branch_scope = BranchScope::All;
-                    match q.branches.iter().position(|b| *b == name) {
-                        Some(at) => _ = q.branches.remove(at),
-                        None => q.branches.push(name),
-                    }
+                    select::toggle_value(&mut q.branches, &name);
                 }),
                 false => {
                     let same = self.log_branch_filter() == Some(name.as_str());
@@ -262,16 +277,6 @@ impl App {
                     });
                 }
             }
-        } else if let Some(scope) = scope {
-            let next = if scope != BranchScope::All && self.log_branch_scope() == Some(scope) {
-                BranchScope::All
-            } else {
-                scope
-            };
-            self.change_log_query(|q| {
-                q.branches.clear();
-                q.branch_scope = next;
-            });
         }
         self.request_redraw();
     }
@@ -283,9 +288,55 @@ impl App {
         if !self.git.branch_folders.remove(&key) {
             self.git.branch_folders.insert(key);
         }
+        self.git.refs_version += 1;
+        self.animate_branch_fold(parent, before);
+    }
+
+    /// 展开（`open = true`）或折叠（`open = false`）分支面板里的全部分组与目录，复用树折叠动画。
+    pub(super) fn fold_all_log_branches(&mut self, open: bool) {
+        let before = self.log_branch_rows();
+        let mut changed = false;
+        // 嵌套目录展开后才会露出下一层目录，逐层展开/折叠直至没有变化。
+        for _ in 0..8 {
+            let rows = self.log_branch_rows();
+            let keys: Vec<(bool, String)> = rows
+                .iter()
+                .filter_map(BranchRow::fold_key)
+                .filter(|(_, is_open)| *is_open != open)
+                .map(|(key, _)| key)
+                .collect();
+            if keys.is_empty() {
+                break;
+            }
+            for key in keys {
+                if !self.git.branch_folders.remove(&key) {
+                    self.git.branch_folders.insert(key);
+                }
+            }
+            self.git.refs_version += 1;
+            changed = true;
+        }
+        if changed {
+            self.animate_branch_fold(0, before);
+            self.request_redraw();
+        }
+    }
+
+    /// 按折叠前后的行数变化启动分支面板的展开/收起过渡动画。
+    fn animate_branch_fold(&mut self, parent: usize, before: Rc<[BranchRow]>) {
         let after = self.log_branch_rows();
         let expanding = after.len() > before.len();
         let count = after.len().abs_diff(before.len());
+        // 连续切换同一组时从当前展开程度反向播放，避免子行先跳到终点。
+        if let Some(fold) = &mut self.git.log.branch_fold
+            && fold.parent == parent
+            && fold.count == count
+            && fold.expanding != expanding
+        {
+            fold.expanding = expanding;
+            fold.clock = fold.clock.reversed();
+            return;
+        }
         let rows = if expanding { after } else { before };
         self.git.log.branch_fold = (count > 0)
             .then(|| self.clock(crate::app::animation::TREE_ANIMATION))
@@ -298,4 +349,16 @@ impl App {
                 clock,
             });
     }
+}
+
+/// 返回分支搜索 `query` 在名字的一部分 `part`（目录名、分支或标签名）中匹配的字符下标。
+///
+/// 查询带 `/` 时各段分别匹配：分支名按 `/` 分成目录和名称显示，`feature/lo` 在目录 `feature`
+/// 和分支 `login` 上各标出一段。
+pub(crate) fn name_matches(query: &str, part: &str) -> Vec<usize> {
+    use crate::app::input::palette::{matched, needle};
+    (query.split('/'))
+        .map(|segment| matched(&needle(segment), part))
+        .find(|found| !found.is_empty())
+        .unwrap_or_default()
 }

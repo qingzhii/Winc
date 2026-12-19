@@ -168,6 +168,8 @@ pub(super) fn log(xml: &[u8], max: usize) -> Result<LogPage, String> {
                 .to_owned(),
             email: String::new(),
             time,
+            committed: time,
+            repository: None,
             local: time::local_text(time, offset),
             refs: Vec::new(),
             subject: entry
@@ -179,6 +181,7 @@ pub(super) fn log(xml: &[u8], max: usize) -> Result<LogPage, String> {
                 .next()
                 .unwrap_or_default()
                 .to_owned(),
+            links: None,
         });
     }
     let next_from = (commits.len() >= max)

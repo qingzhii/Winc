@@ -126,7 +126,7 @@ impl Screen<'_> {
     pub(super) fn draw_quick_fix(&self, frame: &mut Frame<'_>, row: &Row<'_>) -> Rect {
         let at = self.bookmark_center(row);
         let line = row.line..row.line + 1;
-        let worst = (self.doc.lsp_diagnostics(line))
+        let worst = (self.doc.diagnostics(line))
             .map(|(_, diagnostic)| diagnostic.severity)
             .max_by_key(|&severity| severity_rank(severity));
         let p = &*self.app.palette;

@@ -13,6 +13,12 @@ format-tool-auto-reason = Auto · based on { $reason }
 format-tool-auto-installed = Auto · installed
 format-tool-auto-with-reason = { $name } ({ $reason })
 format-tool-unset = Not Set
+format-tool-off = Disabled
+format-tool-off-project = Disabled by the project settings
+format-tool-off-detail = { $task ->
+        [fix] No fixer runs for this language; choose a tool to enable it again
+       *[other] No formatter runs for this language; choose a tool to enable it again
+    }
 format-tool-fix-unset = The project has no fixer configured; choose a tool to use
 format-tool-no-auto = No tool is chosen automatically; choose a tool to use
 format-tool-no-preset = No preset tools; choose “Custom Command…”
@@ -20,12 +26,14 @@ format-tool-searching = Looking for available tools…
 format-tool-status-unknown = Installation status unknown
 format-tool-not-installed = Not installed
 format-tool-not-installed-names = { $names } not installed
+format-tool-list-comma = { ", " }
 format-tool-list-separator = { " or " }
 format-tool-reads-disk = This command reads the file on disk, without unsaved changes
 format-tool-not-found = “{ $tool }” not found
 format-install-link = How to Install…
 format-tool-custom-command = Custom Command…
 format-tool-remove = Remove
+format-tool-disable = Disable
 
 ## Confirmation before running.
 
@@ -127,12 +135,16 @@ format-no-auto-tool = { $language } has no { $task ->
         [fix] fixer
        *[other] formatter
     } that can be used automatically; specify a command in Settings
+format-tool-turned-off = { $task ->
+        [fix] Fixing
+       *[other] Formatting
+    } is disabled for { $language } in Settings
 format-command-empty = The command is empty
 format-command-unclosed-single-quote = Unclosed single quote in the command
 format-command-unclosed-double-quote = Unclosed double quote in the command
 format-no-formatter-installed = No { $language } formatter installed ({ $names })
 format-no-range = “{ $tool }” can’t format a selection
-format-range-reads-file = “{ $tool }” reads the file from disk and can’t format a selection
+format-range-reads-file = “{ $tool }” works on the whole file and can’t format a selection
 format-preset-tool-not-found = The project uses { $preset } ({ $reason }), but “{ $tool }” wasn’t found
 format-no-permission = “{ $tool }” isn’t executable
 format-spawn-failed = “{ $tool }” failed to start ({ $error })
@@ -147,12 +159,18 @@ format-transcript-note = (Working directory: the file’s folder; { $status })
 format-tool-error = “{ $tool }” failed (exit code { $code })
 format-tool-exited = “{ $tool }” quit unexpectedly
 format-no-output = “{ $tool }” returned no output
+format-tool-edited-file = “{ $tool }” modified the file on disk; use { "{temp-file}" } instead of { "{file}" } in the command
+format-temp-file-local-only = The command for “{ $tool }” uses { "{temp-file}" }, which works only for local files
+format-temp-file-failed = Couldn’t use a temporary file: { $error }
 format-output-not-utf8 = Output from “{ $tool }” isn’t UTF-8 text
 format-eslint-unreadable = Couldn’t read the result from “{ $tool }”
 format-eslint-parse-error = Parsing error
 format-eslint-fatal = { $message } ({ $line }:{ $column })
 format-error-position = { " " }({ $line }:{ $column })
 format-file-too-large = The file is too large
+format-json-syntax-error = Invalid JSON at line { $line }, column { $column }
+format-json-depth-limit = JSON nesting is too deep
+format-json-builtin = built-in JSON
 
 ## Installation guide.
 

@@ -12,27 +12,42 @@ impl Action {
             | GoToSymbol
             | GoToLine
             | GoToDefinition
+            | GoToImplementation
+            | GoToSupertypes
+            | GoToDeclaration
+            | GoToTypeDefinition
+            | SwitchHeaderSource
+            | GoToRelatedFile
             | OpenLink
             | FindReferences
             | GoBack
             | GoForward
+            | JumpHistory
             | Settings
             | ExportSettings
+            | OpenConfigFile
             | ImportSettings
             | ReleaseNotes
             | RecentNotices
             | KeyboardShortcuts
             | RecordKeys
+            | NewPlugin
+            | EditSnippets
+            | EditProjectSnippets
             | InstallShellCommand
             | UninstallShellCommand => Group::General,
             NewFile
+            | NewFileInCurrentFolder
+            | NewFileInRoot
             | OpenFile
             | OpenFolder
+            | OpenWslFolder
             | OpenProject
             | AddFolder
             | SaveProjectAs
             | RemoteConnect
             | RemoteDisconnect
+            | RemoteForwardPort
             | Save
             | SaveWithoutFormatting
             | SaveAs
@@ -40,6 +55,7 @@ impl Action {
             | CloseTab
             | CloseOtherTabs
             | CloseAllTabs
+            | TogglePinTab
             | ReopenClosed
             | NextTab
             | PreviousTab
@@ -82,6 +98,7 @@ impl Action {
             | Paste
             | SelectAll
             | ToggleComment
+            | ToggleBlockComment
             | MarkdownBold
             | MarkdownItalic
             | MarkdownCode
@@ -117,6 +134,10 @@ impl Action {
             | CursorEnd
             | CursorLineStart
             | CursorLineEnd
+            | CursorParagraphUp
+            | CursorParagraphDown
+            | SelectParagraphUp
+            | SelectParagraphDown
             | DeleteLeft
             | DeleteRight
             | DeleteAllRight
@@ -135,6 +156,7 @@ impl Action {
             | JoinLines
             | ExpandSelection
             | ShrinkSelection
+            | SelectLine
             | AddCursorAbove
             | AddCursorBelow
             | AddNextOccurrence
@@ -151,6 +173,7 @@ impl Action {
             | JumpToBracket
             | TransformToUppercase
             | TransformToLowercase
+            | TransformToggleCase
             | TransformToTitlecase
             | SortLinesAscending
             | SortLinesDescending
@@ -166,6 +189,7 @@ impl Action {
             | DetectIndentation
             | ChangeEndOfLine
             | ChangeLanguageMode
+            | InsertSnippet
             | Fold
             | Unfold
             | ToggleFold
@@ -199,7 +223,8 @@ impl Action {
             | DeleteFilePermanently
             | OpenSelected
             | PreviewSelected
-            | FindInFolder => Group::Tree,
+            | FindInFolder
+            | CollapseAllFolders => Group::Tree,
             ToggleSidebar
             | FocusSidebar
             | ShowFiles
@@ -262,6 +287,7 @@ impl Action {
             | SvnSetProperty
             | SvnDeleteProperty
             | SvnManageConflicts
+            | DiffOpenSource
             | GitShowChanges
             | GitShowAllChanges
             | GitToggleCombinedDiff
@@ -273,6 +299,7 @@ impl Action {
             | GitRewordCommit
             | GitGoToChildCommit
             | GitGoToParentCommit
+            | GitRefreshLog
             | GitShowOutput
             | GitGenerateCommitMessage
             | GitClone
@@ -296,9 +323,11 @@ impl Action {
             | GitStageFile
             | GitFileHistory
             | GitCompareWithBranch
+            | GitCompareWithPrevious
             | GitSelectionHistory
             | GitBlame
             | ShowCommit
+            | GitFocusChanges
             | GitRevertChange
             | ToggleTerminal
             | ToggleTerminalPanel
@@ -315,6 +344,7 @@ impl Action {
             | TerminalPaste
             | NewTerminal
             | NewEditorTerminal
+            | NewSshTerminal
             | CloseTerminal
             | NextTerminal
             | PreviousTerminal
@@ -373,6 +403,7 @@ impl Action {
             | Action::GitRewordCommit
             | Action::GitGoToChildCommit
             | Action::GitGoToParentCommit
+            | Action::GitRefreshLog
             | Action::GitShowOutput
             | Action::GitGenerateCommitMessage
             | Action::GitClone
@@ -396,9 +427,11 @@ impl Action {
             | Action::GitStageFile
             | Action::GitFileHistory
             | Action::GitCompareWithBranch
+            | Action::GitCompareWithPrevious
             | Action::GitSelectionHistory
             | Action::GitBlame
             | Action::ShowCommit
+            | Action::GitFocusChanges
             | Action::GitRevertChange => Some(Module::Git),
             Action::SvnUpdate
             | Action::SvnCleanup
@@ -431,6 +464,7 @@ impl Action {
             | Action::TerminalPaste
             | Action::NewTerminal
             | Action::NewEditorTerminal
+            | Action::NewSshTerminal
             | Action::CloseTerminal
             | Action::NextTerminal
             | Action::PreviousTerminal
@@ -463,8 +497,19 @@ impl Action {
             | Action::NextError
             | Action::PreviousError
             | Action::SendToTerminal => Some(Module::Terminal),
-            Action::RemoteConnect | Action::RemoteDisconnect => Some(Module::Remote),
-            Action::LspStart
+            Action::RemoteConnect | Action::RemoteDisconnect | Action::RemoteForwardPort => {
+                Some(Module::Remote)
+            }
+            Action::InsertSnippet
+            | Action::NewPlugin
+            | Action::EditSnippets
+            | Action::EditProjectSnippets => Some(Module::Plugins),
+            Action::GoToImplementation
+            | Action::GoToSupertypes
+            | Action::GoToDeclaration
+            | Action::GoToTypeDefinition
+            | Action::SwitchHeaderSource
+            | Action::LspStart
             | Action::LspStop
             | Action::LspRestart
             | Action::LspNextProblem

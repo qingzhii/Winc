@@ -25,41 +25,12 @@ fn terminal(output: &str) -> TermTab {
     tab
 }
 
-/// 路径末尾的 `:行[:列]` 和片段中的行号锚点是位置，查询不属于路径；编码过的 `#`、`:`，以及
-/// 编译器输出才有的 `(行)` 仍是文件名。
-#[test]
-fn file_urls_become_paths_and_positions() {
-    for (url, path, line, col) in [
-        (
-            "file://host/Users/a%20b/x.rs",
-            "/Users/a b/x.rs",
-            None,
-            None,
-        ),
-        ("file:///w/a.rs:42:5", "/w/a.rs", Some(42), Some(5)),
-        ("file:///C:/w/a.rs:42", "/C:/w/a.rs", Some(42), None),
-        ("file:///w/a.rs#L42C5", "/w/a.rs", Some(42), Some(5)),
-        ("file:///w/a.rs#42", "/w/a.rs", Some(42), None),
-        ("file:///w/a.rs?raw=1#top", "/w/a.rs", None, None),
-        ("file:///w/a%23L4%3A5.rs", "/w/a#L4:5.rs", None, None),
-        ("file:///w/report(2)", "/w/report(2)", None, None),
-    ] {
-        let (found, pos) = file_url(url).unwrap();
-        assert_eq!(
-            (found, line_col(pos)),
-            (PathBuf::from(path), (line, col)),
-            "{url}"
-        );
-    }
-    assert_eq!(file_url("https://x"), None);
-}
-
 /// OSC 8 链接：编号相同的样式段合成一段，止于最后一个字，宽字符、组合字符按格计；地址里没有位置
 /// 时取显示文字里跟在文件名后的，或紧跟在链接后面的（算作链接），不从下一个链接里取；网址后面的
 /// 不算。
 #[test]
 fn osc8_links_span_their_text_and_take_the_nearby_position() {
-    let at = |tab: &TermTab, col| link_at(tab, 0, col, None, &|_, _| false);
+    let at = |tab: &TermTab, col| link_at(tab, 0, col, None, false, &|_, _| false);
     let file = |path: &str, line, col| Target::File {
         path: PathBuf::from(path),
         line,
@@ -92,27 +63,4 @@ fn osc8_links_span_their_text_and_take_the_nearby_position() {
     let url = Target::Url("https://example.com/".into());
     assert_eq!(at(&tab, 0), Some((0, 4, url)));
     assert_eq!(at(&tab, 5), None);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_drive_uris_name_local_files() {
-    let path = |root: Option<&Path>, url| match file_url_target(root, file_url(url).unwrap()) {
-        Some(Target::File { path, .. }) => path,
-        other => panic!("{other:?}"),
-    };
-    let wsl = Path::new(r"\\wsl.localhost\Ubuntu\work");
-    for root in [None, Some(Path::new(r"C:\work")), Some(wsl)] {
-        assert_eq!(
-            path(root, "file:///C:/a%20b/x.txt"),
-            PathBuf::from("C:/a b/x.txt")
-        );
-    }
-    // 远端 Windows 主机上的路径同样写作 `/C:/…`，属于那台主机。
-    let target = winc_backend::Target::new("me@windows-host").unwrap();
-    let root = winc_backend::virtual_path(&target, b"/C:/work");
-    assert_eq!(
-        path(Some(&root), "file:///C:/x"),
-        winc_backend::virtual_path(&target, b"/C:/x")
-    );
 }

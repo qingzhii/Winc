@@ -3,7 +3,7 @@
 //! 淡遮罩上方是编辑区底色的卡片：标题行与关闭按钮，表单（标签、输入框、勾选框），右下角「取消」
 //! 「创建」。输入框与按钮使用提交视图的样式（[`field_box`]）；名称不可用时外圈为错误色、「创建」
 //! 置灰，原因显示在输入框右端（[`FormPlan`]）。`Tab` 焦点在名称以外的部件上时绘制强调色细线，
-//! `git` 执行期间主按钮显示「正在创建…」，`git` 拒绝时原因以错误色显示在底部按钮左侧。
+//! `git` 执行期间主按钮显示「正在创建…」，`git` 拒绝时原因显示在表单和操作按钮之间。
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -12,7 +12,9 @@ use winc_i18n::t;
 
 use super::*;
 use crate::app::git::form::{Direction, FormKind, FormPlan, PushSource};
-use crate::layout::{DialogLayout, DialogPart, QUESTION_LINE_H, REBASE_PILL_W, REBASE_ROW_H};
+use crate::layout::{
+    DIALOG_LINK_PAD, DialogLayout, DialogPart, QUESTION_LINE_H, REBASE_PILL_W, REBASE_ROW_H,
+};
 
 /// 绘制对话框：遮罩，再绘制卡片（淡入途中按 [`draw_moving_card`] 整张叠上去）。
 pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
@@ -20,14 +22,22 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     // 的字定宽，百分比变化时按钮不跟着伸缩。
     let confirm = (app.overlays.form_dialog.as_ref()).and_then(|dialog| match dialog.kind {
         FormKind::Connect => Some(app.form_plan(dialog).confirm.to_owned()),
-        FormKind::Clone(_) if dialog.running.is_some() => {
+        FormKind::PluginGit(ref form) if form.is_registry() && dialog.running.is_some() => {
+            Some(t!("settings-plugin-registry-downloading").to_owned())
+        }
+        FormKind::Clone(_) | FormKind::PluginGit(_) if dialog.running.is_some() => {
             Some(t!("git-clone-progress", percent = 100))
         }
         FormKind::Clone(_) => Some(t!("git-clone-button").to_owned()),
+        FormKind::PluginGit(_) => Some(app.form_plan(dialog).confirm.to_owned()),
         _ => None,
     });
     if let Some(text) = confirm {
-        let w = fitted_button_w(frame, app.fonts.ui, &text);
+        let spinner = app.overlays.form_dialog.as_ref().is_some_and(|dialog| {
+            dialog.running.is_some()
+                && matches!(&dialog.kind, FormKind::PluginGit(form) if form.is_registry())
+        });
+        let w = fitted_button_w(frame, app.fonts.ui, &text) + if spinner { 18.0 } else { 0.0 };
         app.track_confirm_width(w.ceil());
     }
     let layout = app.dialog_layout();
@@ -51,6 +61,7 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     draw_moving_card(app, frame, Card::Dialog, card, |app, frame| {
         draw_card_frame(frame, &app.palette, card, RADIUS_CARD);
         draw_card(app, frame, &layout);
+        draw_error(app, frame, &layout);
     });
 }
 
@@ -64,6 +75,26 @@ pub(super) fn draw_ghost(app: &mut App, frame: &mut Frame<'_>) {
     draw_card_ghost(app, frame, Card::Dialog);
 }
 
+/// 各表单的标签与标题共用卡片左边距，输入框按列对齐。
+fn draw_labels<'a>(
+    app: &App,
+    frame: &mut Frame<'_>,
+    layout: &DialogLayout,
+    labels: impl IntoIterator<Item = &'a str>,
+) {
+    for (&rect, text) in layout.labels.iter().zip(labels) {
+        ui_text(
+            frame,
+            app,
+            rect.x,
+            rect,
+            text,
+            app.palette.text_muted,
+            layout.card,
+        );
+    }
+}
+
 /// 绘制卡片内部：标题行、几行表单、选项和底部按钮。
 fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     let palette = std::sync::Arc::clone(&app.palette);
@@ -73,39 +104,39 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     };
     let plan = app.form_plan(dialog);
     let hover = dialog.hover;
-    let (copy, new_window, checkout) = (dialog.copy, dialog.new_window, dialog.checkout);
-    let (running, error, focus) = (dialog.running.is_some(), dialog.error.clone(), dialog.focus);
+    let (copy, new_window, checkout, track) = (
+        dialog.copy,
+        dialog.new_window,
+        dialog.checkout,
+        dialog.track,
+    );
+    let remote_base = app.branch_remote_base(dialog).map(str::to_owned);
+    let (running, focus) = (dialog.running.is_some(), dialog.focus);
     let empty = dialog.name.text().trim().is_empty();
-    // 推送、拉取对话框：当前分支、会送出或带来的提交的标题和提交数。
-    let push = match &dialog.kind {
-        FormKind::Transfer(form) => Some((form.branch.clone(), form.subjects.clone(), form.total)),
-        _ => None,
-    };
-    let upto = match &dialog.kind {
-        FormKind::Transfer(form) => match &form.source {
-            PushSource::Commit(oid) => Some(crate::app::git::log::short(oid)),
-            _ => None,
-        },
-        _ => None,
-    };
+    let transfer = matches!(dialog.kind, FormKind::Transfer(_));
     let pull = matches!(&dialog.kind, FormKind::Transfer(f) if f.direction == Direction::Pull);
-    let branch = push.as_ref().map_or("", |(branch, ..)| branch.as_str());
-    let (title, labels, placeholder) = match dialog.kind {
-        FormKind::Transfer(_) => (
-            match (pull, upto) {
-                (true, _) => t!("git-pull-form-title", branch = branch),
-                (false, Some(commit)) => {
-                    t!("git-push-form-title-upto", branch = branch, commit = commit)
-                }
-                (false, None) => t!("git-push-form-title", branch = branch),
-            },
-            [
-                t!("git-push-form-remote"),
-                t!("git-push-form-branch"),
-                t!("git-push-form-commits"),
-            ],
-            branch,
-        ),
+    let (title, labels, placeholder) = match &dialog.kind {
+        FormKind::Transfer(form) => {
+            let branch = form.branch.as_str();
+            let title = match &form.source {
+                _ if pull => t!("git-pull-form-title", branch = branch),
+                PushSource::Commit(oid) => t!(
+                    "git-push-form-title-upto",
+                    branch = branch,
+                    commit = crate::app::git::log::short(oid)
+                ),
+                _ => t!("git-push-form-title", branch = branch),
+            };
+            (
+                title,
+                [
+                    t!("git-push-form-remote"),
+                    t!("git-push-form-branch"),
+                    t!("git-push-form-commits"),
+                ],
+                Cow::Owned(form.branch.clone()),
+            )
+        }
         FormKind::Worktree => (
             t!("common-dialog-new-worktree").to_owned(),
             [
@@ -113,27 +144,29 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
                 t!("common-dialog-base"),
                 t!("common-dialog-location"),
             ],
-            t!("common-dialog-worktree-placeholder"),
+            Cow::Borrowed(t!("common-dialog-worktree-placeholder")),
         ),
         FormKind::Branch { .. } => (
             t!("common-dialog-new-branch").to_owned(),
             [t!("common-dialog-name"), t!("common-dialog-base"), ""],
-            t!("common-dialog-branch-placeholder"),
+            Cow::Borrowed(t!("common-dialog-branch-placeholder")),
         ),
         FormKind::Question(..)
         | FormKind::Remote { .. }
         | FormKind::Connect
+        | FormKind::ForwardPort(_)
         | FormKind::GoToRevision
         | FormKind::CompareRevision { .. }
         | FormKind::RenameGroup(_)
-        | FormKind::LogPath
         | FormKind::AddRepository
         | FormKind::SvnIncoming { .. }
         | FormKind::SvnPropertyValue { .. } => {
             return draw_question(app, frame, layout);
         }
-        FormKind::Clone(_) => return draw_clone(app, frame, layout),
-        FormKind::Rebase(ref form) if form.message_only() => {
+        FormKind::Clone(_) | FormKind::PluginGit(_) | FormKind::NewPlugin => {
+            return draw_clone(app, frame, layout);
+        }
+        FormKind::Rebase(form) if form.message_only() => {
             return draw_reword(app, frame, layout);
         }
         FormKind::Rebase(_) => return draw_rebase(app, frame, layout),
@@ -155,19 +188,7 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     );
     icons::close(frame, center(close), 7.0, p.text_muted, close);
 
-    // 标签在名称列里右对齐，紧挨着输入框。
-    for (rect, text) in layout.labels.iter().zip(labels) {
-        let w = frame.measure(Font::ui(app.fonts.ui), text);
-        ui_text(
-            frame,
-            app,
-            rect.right() - w,
-            *rect,
-            text,
-            p.text_muted,
-            card,
-        );
-    }
+    draw_labels(app, frame, layout, labels);
 
     draw_field(
         app,
@@ -175,7 +196,7 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         layout.branch,
         DialogPart::Branch,
         &plan,
-        placeholder,
+        &placeholder,
     );
 
     // 基于：能选时右端一对上下小箭头，悬停铺浅色；签出已有的分支时没有起点可选，字是淡的。
@@ -200,32 +221,52 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     }
 
     for &(part, row) in &layout.options {
-        let (text, on) = match (part, push.is_some()) {
-            (DialogPart::Copy, true) if pull => (t!("git-pull-form-rebase"), copy),
-            (DialogPart::Copy, true) => (t!("git-push-form-tags"), copy),
-            (DialogPart::NewWindow, true) => (t!("common-dont-ask"), new_window),
-            (DialogPart::Copy, false) => (t!("common-dialog-copy-ignored"), copy),
-            (DialogPart::NewWindow, false) => (t!("common-dialog-open-in-new-window"), new_window),
-            _ => (t!("common-dialog-checkout-after-create"), checkout),
+        let (text, on, hint) = match (part, transfer) {
+            (DialogPart::Copy, true) if pull => (
+                t!("git-pull-form-rebase"),
+                copy,
+                Some(Cow::Borrowed(t!("git-pull-form-rebase-hint"))),
+            ),
+            (DialogPart::Copy, true) => (
+                t!("git-push-form-tags"),
+                copy,
+                Some(Cow::Borrowed(t!("git-push-form-tags-hint"))),
+            ),
+            (DialogPart::Track, true) => (
+                t!("git-push-form-force"),
+                track,
+                Some(Cow::Borrowed(t!("git-push-form-force-hint"))),
+            ),
+            (DialogPart::NewWindow, true) => (t!("common-dont-ask"), new_window, None),
+            (DialogPart::Copy, false) => (
+                t!("common-dialog-copy-ignored"),
+                copy,
+                Some(Cow::Owned(
+                    app.config
+                        .git_worktree_copy
+                        .join(t!("common-list-separator")),
+                )),
+            ),
+            (DialogPart::NewWindow, false) => {
+                (t!("common-dialog-open-in-new-window"), new_window, None)
+            }
+            (DialogPart::Track, false) => {
+                let hint = remote_base.as_deref().map(|upstream| {
+                    if track {
+                        Cow::Owned(t!("common-dialog-upstream-hint", upstream = upstream))
+                    } else {
+                        Cow::Borrowed(t!("common-dialog-no-upstream-hint"))
+                    }
+                });
+                (t!("common-dialog-track-remote"), track, hint)
+            }
+            _ => (t!("common-dialog-checkout-after-create"), checkout, None),
         };
         let end = draw_check_option(app, frame, row, text, on);
-        if part == DialogPart::Copy && push.is_some() {
-            // 名称后面淡淡地说明：推送的是本地的全部标签，变基把本地提交放到拉取的提交之后。
-            let hint = match pull {
-                true => t!("git-pull-form-rebase-hint"),
-                false => t!("git-push-form-tags-hint"),
-            };
-            ui_text_small(frame, app, end + 8.0, row, hint, p.text_dim, card);
-        }
-        if part == DialogPart::Copy && push.is_none() {
-            // 名称后面淡淡地跟着要复制的（配置 `git.worktreeCopy`）。
-            let globs = app
-                .config
-                .git_worktree_copy
-                .join(t!("common-list-separator"));
-            let room = (row.right() - end - 8.0).max(0.0);
-            let globs = ellipsize(frame, &globs, app.fonts.ui_small, room);
-            ui_text_small(frame, app, end + 8.0, row, &globs, p.text_dim, card);
+        if let Some(hint) = hint {
+            let x = end + 8.0;
+            let hint = ellipsize(frame, &hint, app.fonts.ui_small, (row.right() - x).max(0.0));
+            ui_text_small(frame, app, x, row, &hint, p.text_dim, row);
         }
     }
 
@@ -240,20 +281,27 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         hover,
     );
     // 会送出或带来的提交：每个标题一行，没有列出的写明个数。
-    if let Some((_, subjects, total)) = &push {
+    if let Some(FormKind::Transfer(form)) = app.overlays.form_dialog.as_ref().map(|d| &d.kind) {
         let block = layout.message;
         let line = |i: usize| {
             let y = block.y + i as f32 * crate::layout::QUESTION_LINE_H;
             Rect::new(block.x, y, block.w, crate::layout::QUESTION_LINE_H)
         };
+        let preview = form.commits.as_ref();
+        let subjects = preview.map_or(&[][..], |p| p.subjects.as_slice());
         for (i, subject) in subjects.iter().enumerate() {
             let text = ellipsize(frame, subject, app.fonts.ui_small, block.w);
             ui_text_small(frame, app, block.x, line(i), &text, p.text_muted, card);
         }
-        let rest = match (subjects.is_empty(), total - subjects.len().min(*total)) {
-            (true, 0) => Some(t!("git-push-form-nothing").to_owned()),
-            (_, 0) => None,
-            (_, more) => Some(t!("git-push-confirm-more", count = more)),
+        let rest = match preview {
+            None => Some(Cow::Borrowed(t!("git-log-loading-commits"))),
+            Some(p) if p.expected.is_none() => Some(Cow::Borrowed(t!("git-log-error"))),
+            Some(p) if p.total > subjects.len() => Some(Cow::Owned(t!(
+                "git-push-confirm-more",
+                count = p.total - subjects.len()
+            ))),
+            Some(_) if subjects.is_empty() => Some(Cow::Borrowed(t!("git-push-form-nothing"))),
+            _ => None,
         };
         if let Some(rest) = rest {
             let row = line(subjects.len());
@@ -263,14 +311,11 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
 
     let (confirm, enabled) = match running {
         true if pull => (t!("git-pull-form-pulling"), false),
-        true if push.is_some() => (t!("git-push-form-pushing"), false),
+        true if transfer => (t!("git-push-form-pushing"), false),
         true => (t!("common-dialog-creating"), false),
         false => (plan.confirm, plan.enabled),
     };
     draw_action(app, frame, layout.confirm, confirm, true, enabled, hover);
-    if let Some(error) = error {
-        draw_error(app, frame, layout, &error);
-    }
 
     // 键盘焦点（经 `Tab` 移入）在名称以外的部件上时，部件外绘制一圈强调色细线；
     // 名称框有焦点时由输入框自行绘制外圈。
@@ -310,7 +355,7 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         return;
     }
     let (hover, focus, plan) = (dialog.hover, dialog.focus, app.form_plan(dialog));
-    let (running, error) = (dialog.running.is_some(), dialog.error.clone());
+    let running = dialog.running.is_some();
     let remember = dialog.checkout;
     let card = layout.card;
     frame.rounded(card, RADIUS_CARD, p.editor_bg);
@@ -344,18 +389,7 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     }
 
     let labels = (view.values.iter().map(|v| v.label)).chain(view.inputs.iter().map(|i| i.label));
-    for (rect, text) in layout.labels.iter().zip(labels) {
-        let w = frame.measure(Font::ui(app.fonts.ui), text);
-        ui_text(
-            frame,
-            app,
-            rect.right() - w,
-            *rect,
-            text,
-            p.text_muted,
-            card,
-        );
-    }
+    draw_labels(app, frame, layout, labels);
     for (rect, value) in layout.values.iter().zip(&view.values) {
         let area = rect.inset(DIALOG_FIELD_INSET, 0.0);
         if value.mono {
@@ -375,7 +409,7 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         draw_field(app, frame, rect, part, &plan, input.placeholder);
     }
     for &(_, row) in &layout.options {
-        draw_check_option(app, frame, row, t!("git-question-remember"), remember);
+        draw_check_option(app, frame, row, view.remember, remember);
     }
     // 密钥文件右端选文件的按钮，样子同「位置」右端的目录按钮。
     if let Some(choose) = layout.choose {
@@ -405,9 +439,6 @@ fn draw_question(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         enabled,
         hover,
     );
-    if let Some(error) = error {
-        draw_error(app, frame, layout, &error);
-    }
     let ring = match focus {
         DialogPart::Change => layout.choose,
         DialogPart::Cancel => Some(layout.cancel),
@@ -579,18 +610,7 @@ fn draw_reword(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     icons::close(frame, center(close), 7.0, p.text_muted, close);
 
     let labels = [t!("git-reword-commit"), t!("git-reword-message")];
-    for (rect, text) in layout.labels.iter().zip(labels) {
-        let w = frame.measure(Font::ui(app.fonts.ui), text);
-        ui_text(
-            frame,
-            app,
-            rect.right() - w,
-            *rect,
-            text,
-            p.text_muted,
-            card,
-        );
-    }
+    draw_labels(app, frame, layout, labels);
     // 提交：短提交号和说明的第一行，与日志里的写法相同。
     if let Some(&rect) = layout.values.first() {
         let area = rect.inset(DIALOG_FIELD_INSET, 0.0);
@@ -888,11 +908,42 @@ fn draw_clone(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         return;
     };
     let (hover, focus, plan) = (dialog.hover, dialog.focus, app.form_plan(dialog));
-    let (running, error) = (dialog.running.is_some(), dialog.error.clone());
+    let running = dialog.running.is_some();
+    let (title, placeholder, first) = match &dialog.kind {
+        FormKind::PluginGit(form) if form.is_registry() => (
+            if form.update.is_empty() {
+                t!("settings-plugin-registry-install")
+            } else {
+                t!("settings-plugin-registry-update")
+            },
+            "",
+            t!("settings-plugin-registry-selection"),
+        ),
+        FormKind::PluginGit(form) => (
+            if !form.update.is_empty() {
+                t!("settings-plugin-git-update-title")
+            } else {
+                t!("settings-plugin-git-title")
+            },
+            t!("settings-plugin-git-url-placeholder"),
+            t!("git-clone-url"),
+        ),
+        FormKind::NewPlugin => (
+            t!("settings-plugin-new-title"),
+            t!("settings-plugin-new-id-placeholder"),
+            t!("settings-plugin-new-id"),
+        ),
+        _ => (
+            t!("git-clone-title"),
+            t!("git-clone-url-placeholder"),
+            t!("git-clone-url"),
+        ),
+    };
+    let plugin_git = matches!(dialog.kind, FormKind::PluginGit(_));
+    let new_plugin = matches!(dialog.kind, FormKind::NewPlugin);
     let card = layout.card;
     frame.rounded(card, RADIUS_CARD, p.editor_bg);
     let header = layout.header;
-    let title = t!("git-clone-title");
     ui_text(
         frame,
         app,
@@ -907,33 +958,48 @@ fn draw_clone(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     draw_button(frame, p, close, card, closing, false);
     icons::close(frame, center(close), 7.0, p.text_muted, close);
     let labels = [
-        t!("git-clone-url"),
+        first,
         t!("common-dialog-name"),
         t!("common-dialog-location"),
     ];
-    for (rect, text) in layout.labels.iter().zip(labels) {
-        let w = frame.measure(Font::ui(app.fonts.ui), text);
+    if plugin_git {
+        let label = layout.labels[0];
+        ui_text_small(frame, app, label.x, label, first, p.text_muted, card);
+    } else {
+        draw_labels(app, frame, layout, labels);
+    }
+    let registry_label = match &dialog.kind {
+        FormKind::PluginGit(form) => form.registry_label(),
+        _ => None,
+    };
+    if let Some(label) = &registry_label {
         ui_text(
             frame,
             app,
-            rect.right() - w,
-            *rect,
-            text,
-            p.text_muted,
-            card,
+            layout.branch.x,
+            layout.branch,
+            label,
+            p.text,
+            layout.branch,
+        );
+    } else {
+        draw_field(
+            app,
+            frame,
+            layout.branch,
+            DialogPart::Branch,
+            &plan,
+            placeholder,
         );
     }
-    let placeholder = t!("git-clone-url-placeholder");
-    draw_field(
-        app,
-        frame,
-        layout.branch,
-        DialogPart::Branch,
-        &plan,
-        placeholder,
-    );
-    let hint = app.clone_name_hint();
-    draw_field(app, frame, layout.second, DialogPart::Second, &plan, &hint);
+    if layout.second.w > 0.0 {
+        let hint = if new_plugin {
+            t!("settings-plugin-new-name-placeholder").to_owned()
+        } else {
+            app.clone_name_hint()
+        };
+        draw_field(app, frame, layout.second, DialogPart::Second, &plan, &hint);
+    }
     if let Some((rect, change)) = layout.location {
         draw_location(app, frame, layout, rect, change, &plan, false);
     }
@@ -947,24 +1013,59 @@ fn draw_clone(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
         hover,
     );
     // 克隆中主按钮显示总进度：按比例铺强调色；进度还没开始（远端计数、压缩）时写「正在克隆…」。
-    match app.clone_progress().filter(|_| running) {
+    // 新建插件没有进度，生成期间主按钮置灰。
+    let progress = if new_plugin {
+        None
+    } else if plugin_git {
+        app.plugin_git_progress()
+    } else {
+        app.clone_progress()
+    };
+    match progress.filter(|_| running) {
         Some(percent) => {
             let text = t!("git-clone-progress", percent = percent);
             let fraction = f32::from(percent) / 100.0;
             draw_progress_button(app, frame, layout.confirm, &text, fraction);
         }
-        None => {
-            let confirm = if running {
-                t!("git-clone-running")
+        None if running && !new_plugin => {
+            let confirm = if registry_label.is_some() {
+                t!("settings-plugin-registry-downloading")
             } else {
-                plan.confirm
+                t!("git-clone-running")
             };
-            let enabled = plan.enabled && !running;
-            draw_action(app, frame, layout.confirm, confirm, true, enabled, hover);
+            frame.rounded(layout.confirm, RADIUS_ROW, p.accent.alpha(0.12));
+            let tw = frame.measure(Font::ui(app.fonts.ui), confirm);
+            let total = 18.0 + tw;
+            let start = (center(layout.confirm).0 - total / 2.0).max(layout.confirm.x + 8.0);
+            icons::refresh_turned(
+                frame,
+                (start + 6.0, center(layout.confirm).1),
+                icons::spin_turn(),
+                p.accent,
+                layout.confirm,
+            );
+            ui_text(
+                frame,
+                app,
+                start + 18.0,
+                layout.confirm,
+                confirm,
+                p.accent,
+                layout.confirm,
+            );
         }
-    }
-    if let Some(error) = error {
-        draw_error(app, frame, layout, &error);
+        None => {
+            let enabled = plan.enabled && !running;
+            draw_action(
+                app,
+                frame,
+                layout.confirm,
+                plan.confirm,
+                true,
+                enabled,
+                hover,
+            );
+        }
     }
     let ring = match focus {
         DialogPart::Change => layout.location.map(|(_, change)| change),
@@ -984,7 +1085,7 @@ fn draw_clone(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
 }
 
 /// 沿 `rect` 绘制圆角半径为 `r` 的细线，用于表示键盘焦点。
-fn focus_outline(frame: &mut Frame<'_>, rect: Rect, r: f32, color: Color, clip: Rect) {
+pub(super) fn focus_outline(frame: &mut Frame<'_>, rect: Rect, r: f32, color: Color, clip: Rect) {
     let r = r.min(rect.w / 2.0).min(rect.h / 2.0);
     let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
     let edges = [
@@ -1000,42 +1101,60 @@ fn focus_outline(frame: &mut Frame<'_>, rect: Rect, r: f32, color: Color, clip: 
     frame.stroke(&edges, 1.5, color, clip);
 }
 
-/// 以错误色小字在底部按钮左侧绘制创建失败的原因，最多两行，超出部分截短。
-fn draw_error(app: &App, frame: &mut Frame<'_>, layout: &DialogLayout, error: &str) {
+/// 表单提交失败时显示简短原因，详细输出由右侧的「详情」链接打开。
+fn draw_error(app: &App, frame: &mut Frame<'_>, layout: &DialogLayout) {
+    let (Some(dialog), Some((area, link))) = (&app.overlays.form_dialog, layout.error) else {
+        return;
+    };
+    let Some(error) = dialog.error.as_deref() else {
+        return;
+    };
+    let summary = match dialog.kind {
+        FormKind::Connect => crate::app::remote::connection_summary(error),
+        _ => error
+            .lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or(error),
+    };
     let p = &*app.palette;
+    let x = area.x + 20.0;
+    let width = (area.right() - x).max(0.0);
     let size = app.fonts.ui_small;
-    let left = layout.card.x + SETTINGS_PAD;
-    let room = (layout.cancel.x - 16.0 - left).max(0.0);
-    // 逐字符测量宽度，放不下时换行；第二行仍放不下时截短。
-    let text = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut lines = vec![String::new()];
-    let mut width = 0.0;
-    for c in text.chars() {
-        let w = frame.measure(Font::ui(size), c.encode_utf8(&mut [0; 4]));
-        if width + w > room && lines.len() < 2 {
-            // 拉丁文字在空格处换行，不拆开单词；没有空格（例如中文）时在放不下的字处换行。
-            let line = lines.last_mut().map(std::mem::take).unwrap_or_default();
-            let (head, tail) = match line.rfind(' ') {
-                Some(at) if c != ' ' && at > 0 => (&line[..at], &line[at + 1..]),
-                _ => (line.as_str(), ""),
-            };
-            let last = lines.len() - 1;
-            lines[last] = head.to_owned();
-            lines.push(tail.to_owned());
-            width = frame.measure(Font::ui(size), tail);
-        }
-        width += w;
-        if let Some(line) = lines.last_mut() {
-            line.push(c);
-        }
+    let lines = crate::layout::wrap_text(summary, width, |s| frame.measure(Font::ui(size), s));
+    let cy = center(link).1;
+    let top = cy - QUESTION_LINE_H * lines.len().min(2) as f32 / 2.0;
+    icons::error(
+        frame,
+        (area.x + 6.0, top + QUESTION_LINE_H / 2.0),
+        p.error,
+        layout.card,
+    );
+    for (i, &line) in lines.iter().take(2).enumerate() {
+        let row = Rect::new(x, top + i as f32 * QUESTION_LINE_H, width, QUESTION_LINE_H);
+        let text = if i == 1 && lines.len() > 2 {
+            truncate_end(frame, summary[lines[0].len()..].trim_start(), size, width)
+        } else {
+            Cow::Borrowed(line)
+        };
+        ui_text_small(frame, app, x, row, &text, p.text, layout.card);
     }
-    let last = lines.len() - 1;
-    lines[last] = ellipsize(frame, &lines[last], size, room).into_owned();
-    let h = 16.0;
-    let top = layout.cancel.y + (layout.cancel.h - h * lines.len() as f32) / 2.0;
-    for (i, line) in lines.iter().enumerate() {
-        let row = Rect::new(left, top + i as f32 * h, room, h);
-        ui_text_small(frame, app, left, row, line, p.error, layout.card);
+    if dialog.hover == Some(DialogPart::ErrorDetails) {
+        frame.rounded(link, RADIUS_ROW, p.hover);
+    }
+    let label = t!("common-dialog-error-details");
+    let w = frame.measure(Font::ui(size), label);
+    ui_text_small(
+        frame,
+        app,
+        link.right() - w - DIALOG_LINK_PAD,
+        link,
+        label,
+        p.accent,
+        layout.card,
+    );
+    if dialog.focus == DialogPart::ErrorDetails {
+        focus_outline(frame, link, RADIUS_ROW, p.accent, layout.card);
     }
 }
 
@@ -1064,10 +1183,14 @@ fn draw_field(
         rect,
         p.editor_bg,
         focused,
-        focused && part == problem_in && plan.problem.is_some(),
+        part == problem_in && plan.problem.is_some(),
     );
     // 右端有选择按钮的输入框，文字让出按钮的位置。
-    let button = (app.dialog_layout().choose).filter(|_| part == DialogPart::Third);
+    let button = if part == DialogPart::Third {
+        app.dialog_layout().choose
+    } else {
+        None
+    };
     let Some(mut dialog) = app.overlays.form_dialog.take() else {
         return;
     };

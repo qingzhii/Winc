@@ -8,10 +8,13 @@ impl App {
     ///
     /// 固定在最前面的提交（见 `LogQuery::pin`）不在按时间排列的位置上，总是作为旧的一侧：
     /// 它通常是转到的、已不在任何分支上的较早版本。
-    pub(super) fn compare_log_rows(&mut self, a: usize, b: usize) {
+    fn compare_log_rows(&mut self, a: usize, b: usize) {
         let Some(view) = self.log_view() else {
             return;
         };
+        if !view.same_repository(&[a, b]) {
+            return;
+        }
         let pinned = |row: usize| {
             let oid = view.commits.get(row).map(|c| c.oid.as_str());
             oid.is_some() && oid == view.query.pin.as_deref()
@@ -28,12 +31,37 @@ impl App {
         self.start_log_compare(from, to);
     }
 
+    /// 比较选中的两个提交 `oids`（右键菜单「比较这两个提交」）：较旧的在左；不是两个提交，或
+    /// 不在日志里时不做事。
+    pub(in crate::app) fn compare_log_commits(&mut self, oids: &[String]) {
+        let Some(view) = self.log_view() else {
+            return;
+        };
+        let rows: Vec<usize> = (oids.iter())
+            .filter_map(|oid| view.commit_row(oid))
+            .collect();
+        if let [a, b] = rows[..] {
+            self.compare_log_rows(a, b);
+        }
+    }
+
     /// 在当前日志标签里比较 `from`（旧）和 `to`（新），在后台取两者之间改了的文件。
     pub(super) fn start_log_compare(&mut self, from: String, to: String) {
+        self.start_compare(from, Some(to));
+    }
+
+    /// 在当前日志标签里比较提交 `oid` 与当前本地工作区，在后台取两者之间改了的文件。
+    pub(super) fn compare_log_with_worktree(&mut self, oid: String) {
+        self.start_compare(oid, None);
+    }
+
+    /// 在当前日志标签里开始一次比较：`to` 为 `Some` 时比两个提交，为 `None` 时比 `from` 与本地工作区。
+    fn start_compare(&mut self, from: String, to: Option<String>) {
         self.git.log.file = None;
-        // 比较两个版本时不再选中一段提交。
+        // 比较两个版本时不再选中一段或几个提交。
         if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
             view.anchor = None;
+            view.marked.clear();
         }
         let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
             return;
@@ -45,10 +73,15 @@ impl App {
         let Some(view) = doc.log.as_deref_mut() else {
             return;
         };
+        let worktree = to.is_none();
+        let to = to.unwrap_or_default();
         view.compare_request += 1;
+        let request = view.compare_request;
         view.compare = Some(Compare {
             from: from.clone(),
             to: to.clone(),
+            to_name: worktree.then(|| t!("git-diff-side-worktree").to_owned()),
+            worktree,
             ..Compare::default()
         });
         view.details_scroll = 0.0;
@@ -56,17 +89,52 @@ impl App {
         let sender = self.git.log.results.0.clone();
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let files = match tool {
+                Ok(git) if worktree => git.worktree_diff_files(&root, &from, &Cancel::default()),
                 Ok(git) => git.commit_files(&root, Some(&from), &to, &Cancel::default()),
                 Err(e) => Err(unusable(&e)),
             };
             let _ = sender.send(Loaded::Compare {
                 doc: id,
-                from,
-                to,
+                request,
                 files,
             });
         });
         self.request_redraw();
+    }
+
+    /// 选中一段提交时，详情改为整个区间的改动。
+    ///
+    /// 首尾相连的父子链比较最早提交的父版本与最新提交。跨分支的区间逐个合并所选提交，避免把
+    /// 未选中的提交算入差异。按路径筛选时列出的父提交经过改写，不做区间比较。
+    pub(super) fn compare_selected_range(&mut self) {
+        let Some(view) = self.log_view().filter(|view| view.query.path.is_none()) else {
+            return;
+        };
+        let Some((top, bottom)) = view.selected_range() else {
+            return;
+        };
+        let rows = view.selected_rows();
+        if !view.same_repository(&rows) {
+            return;
+        }
+        let commits = &view.commits;
+        let chain = !view.query.rewrites_parents()
+            && rows
+                .windows(2)
+                .all(|pair| commits[pair[0]].parents.first() == Some(&commits[pair[1]].oid));
+        if chain && let Some(base) = commits[bottom].parents.first() {
+            let (from, to, anchor) = (base.clone(), commits[top].oid.clone(), view.anchor);
+            let count = rows.len();
+            self.start_log_compare(from, to);
+            if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
+                view.anchor = anchor;
+                if let Some(compare) = &mut view.compare {
+                    compare.commits = Some(count);
+                }
+            }
+        } else {
+            self.merge_log_rows(rows);
+        }
     }
 
     /// 打开「与指定版本比较」对话框：输入要与提交 `oid` 比较的提交号、分支名或标签名。
@@ -92,8 +160,9 @@ impl App {
         let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
             return;
         };
-        let Some((id, request)) = self.log_doc().and_then(|doc| {
-            let view = doc.log.as_deref()?;
+        let Some((id, request)) = self.log_doc_mut().and_then(|doc| {
+            let view = doc.log.as_deref_mut()?;
+            view.compare_request += 1;
             Some((doc.id, view.compare_request))
         }) else {
             return;
@@ -117,16 +186,15 @@ impl App {
                     to,
                     from_name,
                     to_name,
-                    branches: None,
                     files: Some(files),
-                    error: None,
+                    ..Compare::default()
                 })
             });
             let _ = sender.send(Loaded::CompareRevision {
                 doc: id,
                 request,
                 revision,
-                result,
+                result: result.map(Box::new),
             });
         });
     }
@@ -135,8 +203,9 @@ impl App {
     pub(in crate::app) fn clear_log_compare(&mut self) {
         self.git.log.file = None;
         if let Some(view) = self.log_view_mut() {
-            // 尚未返回的「与指定版本比较」随之作废。
+            // 尚未返回的「与指定版本比较」随之作废；合并查看的几个提交退出后不再选中。
             view.compare_request += 1;
+            view.marked.clear();
             if view.compare.take().is_none() {
                 return;
             }
@@ -163,9 +232,12 @@ impl App {
         if !self.log_active() {
             return;
         }
-        let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
+        let Some(root) = self.git.root.clone() else {
             return;
         };
+        if self.active_log_root() != Some(&root) {
+            self.set_log_repositories(vec![root.clone()]);
+        }
         // 尚未返回的比较作废：连续换对象或交换两方时以最后一次为准。
         let Some((id, request)) = self.log_doc_mut().and_then(|doc| {
             let view = doc.log.as_deref_mut()?;
@@ -196,7 +268,7 @@ impl App {
                 doc: id,
                 request,
                 revision,
-                result,
+                result: result.map(Box::new),
             });
         });
     }

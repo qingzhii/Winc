@@ -29,10 +29,85 @@ pub(super) enum StageJob {
         on: bool,
         /// `hunk` 所在的差异：分开显示时它是「暂存区 ↔ 工作区」或「上次提交 ↔ 暂存区」的一段。
         kind: DiffKind,
+        /// 计算 `hunk` 时使用的缩进启发式开关。
+        indent_heuristic: bool,
     },
 }
 
 impl App {
+    /// 提交时没有暂存任何内容（[`CommitScope::All`]）：先暂存全部更改，写入后继续提交；配置项
+    /// `git.confirmCommitAll` 不为 `false` 时先询问。返回是否已接手这次提交。
+    pub(super) fn stage_all_first(&mut self) -> bool {
+        let state = self.git.commit.stage_all;
+        let wanted = matches!(self.commit_scope(), Some(CommitScope::All(_)))
+            && !self.git.commit.message_unwritten()
+            && (self.git.status.as_ref()).is_some_and(|s| s.unresolved.is_empty());
+        if !wanted || state == StageAll::Done {
+            return false;
+        }
+        if state != StageAll::Agreed && self.config.git_confirm_commit_all != Some(false) {
+            self.ask_stage_all();
+            return true;
+        }
+        let entries = self.git.status.iter().flat_map(|s| &s.entries);
+        let paths: Vec<PathBuf> = entries.map(|e| e.path.clone()).collect();
+        // 暂存的是磁盘上的内容：编辑器中未保存的修改先保存。
+        if self.save_dirty_documents(&paths) {
+            self.git.commit.stage_all = StageAll::Done;
+            self.git.commit.commit_queued = true;
+            self.stage_all(true);
+        }
+        true
+    }
+
+    /// 询问是否暂存全部更改并提交，写明文件数和其中未跟踪的文件数。
+    fn ask_stage_all(&mut self) {
+        let entries = self.git.status.iter().flat_map(|s| &s.entries);
+        let (untracked, tracked): (Vec<&Entry>, Vec<&Entry>) =
+            (entries.filter(|e| !e.conflicted())).partition(|e| e.untracked());
+        let count = untracked.len() + tracked.len();
+        let detail = match untracked.len() {
+            0 => t!("git-commit-stage-all-detail", count = count),
+            untracked => t!(
+                "git-commit-stage-all-detail-untracked",
+                count = count,
+                untracked = untracked
+            ),
+        };
+        let buttons = vec![
+            AlertButton::new(t!("git-commit-stage-all-button")),
+            AlertButton::cancel(t!("common-cancel")),
+        ];
+        let message = t!("git-commit-stage-all-confirm");
+        let never = Some((t!("common-dont-ask"), false));
+        if self.show_alert(message, &detail, buttons, never, |choice, never| {
+            Some(UserEvent::GitCommitStageAll(choice == 0, never))
+        }) {
+            self.git.commit.stage_all = StageAll::Asking;
+        }
+    }
+
+    /// 暂存全部的确认框选了 `ok`（暂存并提交）或取消；`never` 为勾选了「不再询问」。
+    pub(in crate::app) fn stage_all_confirmed(&mut self, ok: bool, never: bool) {
+        if !ok {
+            self.git.commit.drop_push_intent();
+            return;
+        }
+        if never {
+            self.config.git_confirm_commit_all = Some(false);
+            self.save_config();
+        }
+        self.git.commit.stage_all = StageAll::Agreed;
+        self.git_commit_resumed();
+    }
+
+    /// 「提交并推送」「提交并同步」的确认框已经说明要暂存全部更改（`stated`）时，不再询问。
+    pub(in crate::app) fn agree_stage_all(&mut self, stated: bool) {
+        if stated {
+            self.git.commit.stage_all = StageAll::Agreed;
+        }
+    }
+
     /// 暂存（`on` 为真）或取消暂存 `paths` 中的文件：勾选框立即变化，命令在后台执行。
     ///
     /// 已经处于该状态的文件跳过；仍有冲突标记的文件不暂存，否则 `git` 将其视为已解决。
@@ -80,10 +155,11 @@ impl App {
         on: bool,
     ) {
         let [head, index, work] = texts;
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         let next = if on {
-            stage(head, index, work, &hunk, line)
+            stage(head, index, work, indent_heuristic, &hunk, line)
         } else {
-            unstage(head, index, work, &hunk, line)
+            unstage(head, index, work, indent_heuristic, &hunk, line)
         };
         if next == index {
             return;
@@ -118,6 +194,7 @@ impl App {
             line,
             on,
             kind: DiffKind::Whole,
+            indent_heuristic,
         });
     }
 
@@ -138,11 +215,12 @@ impl App {
             return;
         };
         let (old, new) = (view.old.text.to_string(), view.new.text.to_string());
+        let indent_heuristic = view.indent_heuristic();
         let staging = kind == DiffKind::Unstaged;
         let next = if staging {
-            take_hunk(&old, &new, &hunk, line)
+            take_hunk(&old, &new, indent_heuristic, &hunk, line)
         } else {
-            drop_hunk(&old, &new, &hunk, line)
+            drop_hunk(&old, &new, indent_heuristic, &hunk, line)
         };
         // 暂存区是「更改」的左侧、「暂存的更改」的右侧。
         let current = if staging { &old } else { &new };
@@ -203,12 +281,14 @@ impl App {
             .commit
             .set_index_text(entry.path.clone(), Some(next));
         let path = entry.path.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.push_staging(StageJob::Part {
             path,
             hunk,
             line,
             on,
             kind,
+            indent_heuristic,
         });
     }
 
@@ -223,6 +303,9 @@ impl App {
     pub(in crate::app) fn apply_staging_view(&mut self) {
         let on = self.config.git_staging_area == Some(true);
         self.git.commit.set_staging(on);
+        if !on && let Some(root) = self.git.root.clone() {
+            self.git.commit.restore_picks_for(&root);
+        }
         self.sync_index_texts();
         // 没有选过「显示全部仓库」时它随样式开关：换到列出其他仓库的样式后读它们的状态。
         if self.commit_shows_others() {
@@ -275,6 +358,10 @@ impl App {
         let Some(entry) = entries.find(|e| e.path == path) else {
             return Vec::new();
         };
+        self.change_items(entry)
+    }
+
+    pub(in crate::app) fn change_items(&self, entry: &Entry) -> Vec<MenuEntry> {
         let mut items = Vec::new();
         // 暂存与取消暂存只在暂存区视图中提供：勾选式下界面上没有暂存区。
         let staging = self.git.commit.staging();
@@ -326,7 +413,15 @@ impl App {
                     line,
                     on,
                     kind,
-                } => write_part(git, root, &path, (&hunk, line), (on, kind)),
+                    indent_heuristic,
+                } => write_part(
+                    git,
+                    root,
+                    &path,
+                    (&hunk, line),
+                    (on, kind),
+                    indent_heuristic,
+                ),
             });
             let _ = sender.send(Outcome::Staged(result, root.to_path_buf()));
         });
@@ -354,7 +449,7 @@ impl App {
             self.pump_staging();
             return;
         }
-        self.git_refresh();
+        self.git_refresh_status();
         if std::mem::take(&mut self.git.commit.commit_queued) {
             self.git_commit_resumed();
         }
@@ -455,6 +550,7 @@ fn write_part(
     path: &Path,
     (hunk, line): (&LineHunk, Option<StageLine>),
     (on, kind): (bool, DiffKind),
+    indent_heuristic: bool,
 ) -> Result<(), String> {
     let cancel = Cancel::default();
     let name = winc_editor::display_name(path).into_owned();
@@ -472,10 +568,10 @@ fn write_part(
         None => String::new(),
     };
     let next = match (kind, on) {
-        (DiffKind::Whole, true) => stage(&head, &index, &disk, hunk, line),
-        (DiffKind::Whole, false) => unstage(&head, &index, &disk, hunk, line),
-        (DiffKind::Unstaged, _) => take_hunk(&index, &disk, hunk, line),
-        (DiffKind::Staged, _) => drop_hunk(&head, &index, hunk, line),
+        (DiffKind::Whole, true) => stage(&head, &index, &disk, indent_heuristic, hunk, line),
+        (DiffKind::Whole, false) => unstage(&head, &index, &disk, indent_heuristic, hunk, line),
+        (DiffKind::Unstaged, _) => take_hunk(&index, &disk, indent_heuristic, hunk, line),
+        (DiffKind::Staged, _) => drop_hunk(&head, &index, indent_heuristic, hunk, line),
     };
     if fresh && next.is_empty() {
         return git.unstage(root, &[path.to_path_buf()]);

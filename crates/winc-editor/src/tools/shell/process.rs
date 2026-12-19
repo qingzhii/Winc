@@ -1,25 +1,27 @@
 //! 运行外部程序：写入标准输入，同时收集标准输出和标准错误；超时或取消时连同它启动的子进程
 //! 一起终止。
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use winc_i18n::t;
 
+mod group;
+mod pipe;
+
+pub use group::Cancel;
+use group::{Group, Registration, spawn};
+use pipe::Pipe;
+
 /// 标准输出、标准错误各自允许收集的最大字节数（64 MiB，取自调参）。
 ///
 /// 任一路超过该值即视为失败（[`RunError::TooLarge`]）并终止进程组，防止失控的程序耗尽内存。
 pub(crate) const MAX_OUTPUT: usize = 64 << 20;
-/// 程序退出后，等待其遗留的子进程释放输出管道的时长（200 毫秒，取自调参）；超时后终止进程组。
-const GRACE: Duration = Duration::from_millis(200);
-/// 启动程序最多尝试的次数（次，取自调参）。
-const SPAWN_TRIES: u32 = 5;
 
 /// 程序的运行结果：退出状态和捕获的输出。
 #[derive(Debug)]
@@ -56,77 +58,6 @@ impl std::fmt::Display for RunError {
     }
 }
 
-/// 用于取消一次运行的句柄。
-///
-/// 取消在程序启动之前也有效：已经取消时不再启动程序，启动途中取消的立即被终止。
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>);
-
-#[derive(Debug, Default)]
-struct CancelState {
-    cancelled: bool,
-    /// 正在运行的程序的进程号；程序自成一个进程组，进程组号与进程号相同。
-    pid: Option<u32>,
-}
-
-impl Cancel {
-    /// 请求取消：标记为已取消，并终止正在运行的进程组。
-    pub fn cancel(&self) {
-        let mut state = self.lock();
-        state.cancelled = true;
-        if let Some(pid) = state.pid {
-            kill_group(pid);
-        }
-    }
-
-    /// 是否已经请求取消。
-    pub fn is_cancelled(&self) -> bool {
-        self.lock().cancelled
-    }
-
-    /// 是否成功登记了刚启动的程序；已经请求取消时，立即终止它的进程组并返回 `false`。
-    fn started(&self, pid: u32) -> bool {
-        let mut state = self.lock();
-        if state.cancelled {
-            kill_group(pid);
-            return false;
-        }
-        state.pid = Some(pid);
-        true
-    }
-
-    /// 清除登记的进程号，此后的取消不再杀进程组。
-    fn finished(&self) {
-        self.lock().pid = None;
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// 启动 `command`；程序文件暂时被占用（`ETXTBSY`）时稍等再试，最多试 [`SPAWN_TRIES`] 次。
-///
-/// 启动前去掉 `WSLENV` 中命令上没有设置的变量（见 `wsl::drop_unset`）。
-///
-/// 程序文件刚写完时，同时启动的另一个进程可能在 exec 之前仍继承着它的可写描述符。这种占用
-/// 只持续片刻，不能当作程序无法运行。
-fn spawn(command: &mut Command) -> std::io::Result<Child> {
-    /// Unix 上 `ETXTBSY` 的错误码。
-    const TEXT_BUSY: i32 = 26;
-    crate::wsl::drop_unset(command);
-    let mut tries = 1;
-    loop {
-        match command.spawn() {
-            Err(e) if cfg!(unix) && e.raw_os_error() == Some(TEXT_BUSY) && tries < SPAWN_TRIES => {
-                std::thread::sleep(Duration::from_millis(10 * u64::from(tries)));
-                tries += 1;
-            }
-            result => return result,
-        }
-    }
-}
-
 /// 运行 `command`，最多等待 `timeout`，返回退出状态和捕获的输出。
 ///
 /// 标准输入不继承 winc 自己的；程序自成一个进程组，超时、取消、输出过多时终止整个进程组。
@@ -158,23 +89,128 @@ pub(crate) fn run_watched(
     cancel: &Cancel,
     watch: Option<Watch>,
 ) -> Result<Output, RunError> {
-    // 已经取消时不启动：启动后再终止的，返回时它在 Windows 上的子进程可能还没退出，
-    // 仍占着工作目录中刚写的文件。
-    if cancel.is_cancelled() {
-        return Err(RunError::Cancelled);
-    }
     if let Some(dir) = command.get_current_dir()
         && winc_backend::is_remote(dir)
     {
         return run_remote(command, dir, input, timeout, cancel);
     }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(command, 0);
-    // Windows 上图形程序启动命令行工具时，默认会弹出控制台窗口；`CREATE_NO_WINDOW`（0x0800_0000）
-    // 可避免这一点。
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000);
-    let stdin = if input.is_empty() {
+    let watch = [watch.clone(), watch];
+    let feed = Feed::Once(input);
+    let (status, [stdout, stderr]) =
+        run_local(command, feed, timeout, cancel, watch, [Some(MAX_OUTPUT); 2]);
+    Ok(Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
+/// 和 [`run`] 相同，只在本机运行，标准输出最多收集 `stdout_limit` 字节，超过时返回
+/// [`RunError::TooLarge`]。
+///
+/// # Errors
+///
+/// 同 [`run`]。
+pub(crate) fn run_limited(
+    command: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+    cancel: &Cancel,
+    stdout_limit: usize,
+) -> Result<Output, RunError> {
+    let feed = Feed::Once(input);
+    let limits = [Some(stdout_limit), Some(MAX_OUTPUT)];
+    let (status, [stdout, stderr]) =
+        run_local(command, feed, timeout, cancel, [None, None], limits);
+    Ok(Output {
+        status: status?,
+        stdout,
+        stderr,
+    })
+}
+
+/// 流式写入子进程标准输入的回调。
+pub(crate) type StdinWriter = Box<dyn FnOnce(&mut dyn Write) + Send>;
+/// 流式消费子进程标准输出的回调。
+pub(crate) type StdoutSink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
+
+/// 和 [`run`] 相同，但标准输入由 `stdin_writer` 流式写入、标准输出直接交给 `stdout_sink`
+/// 消费，不把全文加载进内存。仅在本机运行，标准错误仍按 [`MAX_OUTPUT`] 捕获。
+///
+/// # Errors
+///
+/// 同 [`run`]；`stdout_sink` 返回错误时终止进程组并返回 [`RunError::Spawn`]。
+pub(crate) fn run_streaming(
+    command: &mut Command,
+    stdin_writer: Option<StdinWriter>,
+    stdout_sink: StdoutSink,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Result<(ExitStatus, Vec<u8>), RunError> {
+    command
+        .stdin(if stdin_writer.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped());
+    let (mut child, registration) = spawn(command, cancel)?;
+    let group = &registration.group;
+    let deadline = Instant::now() + timeout;
+
+    if let (Some(mut stdin), Some(write_fn)) = (child.stdin.take(), stdin_writer) {
+        thread::spawn(move || {
+            write_fn(&mut stdin);
+        });
+    }
+
+    let (sender, stdout) = mpsc::channel();
+    if let Some(pipe) = child.stdout.take() {
+        let pipe = Pipe::new(pipe, group);
+        thread::spawn(move || {
+            let _ = sender.send(pipe.consume(stdout_sink));
+        });
+    } else {
+        let _ = sender.send(Ok(()));
+    }
+    let stderr = pipe::capture(child.stderr.take(), group, None, Some(MAX_OUTPUT));
+    let (status, stdout_res, stderr) = registration.finish(child, deadline, Some(stdout), stderr);
+    if !matches!(status, Err(RunError::Cancelled | RunError::TooLarge))
+        && let Some(Err(err)) = stdout_res
+    {
+        return Err(if err.kind() == io::ErrorKind::FileTooLarge {
+            RunError::TooLarge
+        } else {
+            RunError::Spawn(err)
+        });
+    }
+    Ok((status?, stderr))
+}
+
+/// 交给程序的标准输入。
+pub enum Feed {
+    /// 写入这些字节后关闭，为空时接空设备。
+    Once(Vec<u8>),
+    /// 写入这些字节后保持打开，直到程序结束或这次运行返回。读标准输入的一端读到结束，即可知道
+    /// 本机一端的进程已经不在，例如经 `ssh` 或 `wsl.exe` 运行的命令在本机的进程被终止。
+    Held(Vec<u8>),
+}
+
+/// 在本机运行命令，`watch` 依次对应标准输出和标准错误，返回退出状态和两路输出。
+fn run_local(
+    command: &mut Command,
+    feed: Feed,
+    timeout: Duration,
+    cancel: &Cancel,
+    watch: [Option<Watch>; 2],
+    limits: [Option<usize>; 2],
+) -> (Result<ExitStatus, RunError>, [Vec<u8>; 2]) {
+    let failed = |error| (Err(error), Default::default());
+    let (input, held) = match feed {
+        Feed::Once(input) => (input, false),
+        Feed::Held(input) => (input, true),
+    };
+    let stdin = if input.is_empty() && !held {
         // 不继承 winc 自己的标准输入：从终端启动 winc 时，读标准输入的 hooks、凭据助手会一直
         // 等终端输入，直到超时。
         Stdio::null()
@@ -182,109 +218,31 @@ pub(crate) fn run_watched(
         Stdio::piped()
     };
     command.stdin(stdin).stdout(Stdio::piped());
-    let mut child = spawn(command).map_err(RunError::Spawn)?;
-    let pid = child.id();
+    let (mut child, registration) = match spawn(command, cancel) {
+        Ok(pair) => pair,
+        Err(error) => return failed(error),
+    };
+    let group = &registration.group;
     let deadline = Instant::now() + timeout;
-    let too_large = Arc::new(AtomicBool::new(false));
 
-    if !cancel.started(pid) {
-        let _ = child.wait();
-        return Err(RunError::Cancelled);
-    }
-    // 无论从哪条路径返回（包括等待输出超时而提前返回），都要清除登记的进程号：进程已被回收，
-    // 其号码可能被其他程序复用，之后再取消时不能去杀该进程组。
-    struct Finished<'a>(&'a Cancel);
-    impl Drop for Finished<'_> {
-        fn drop(&mut self) {
-            self.0.finished();
-        }
-    }
-    let finished = Finished(cancel);
-
+    // 保持标准输入打开的线程等它断开：这次运行返回时随之断开，线程关闭标准输入后结束。
+    let (_hold, release) = held.then(mpsc::channel::<()>).unzip();
     if let Some(mut stdin) = child.stdin.take() {
         // 输入与每路输出各占一个线程：先写完输入再读输出会互相等待而锁死。
         // 程序没读完输入就退出（报错或根本不读输入）时，写入会失败；忽略该错误，结果以退出状态
         // 为准。
         thread::spawn(move || {
             let _ = stdin.write_all(&input);
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
         });
     }
-    let readers: Vec<_> = [
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .map(|pipe| {
-        let (sender, receiver) = mpsc::channel();
-        let too_large = too_large.clone();
-        let watch = watch.clone();
-        if let Some(pipe) = pipe {
-            thread::spawn(move || {
-                let _ = sender.send(read_capped(pipe, pid, &too_large, watch.as_ref()));
-            });
-        } else {
-            let _ = sender.send(Vec::new());
-        }
-        receiver
-    })
-    .collect();
-
-    let (sender, exited) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait());
-    });
-
-    let mut timed_out = false;
-    let status = match exited.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(status) => status,
-        Err(_) => {
-            timed_out = true;
-            kill_group(pid);
-            exited.recv().map_err(|_| RunError::Timeout)?
-        }
-    };
-
-    // 程序退出后，输出管道可能仍被它遗留在后台的子进程占用：先等待 `GRACE`，仍未释放就终止
-    // 进程组，再最多等到 `deadline`（至少再等 `GRACE`）。
-    let mut outputs = Vec::new();
-    for receiver in &readers {
-        let output = match receiver.recv_timeout(GRACE) {
-            Ok(output) => output,
-            Err(_) => {
-                kill_group(pid);
-                let left = deadline.saturating_duration_since(Instant::now());
-                receiver
-                    .recv_timeout(left.max(GRACE))
-                    .map_err(|_| RunError::Timeout)?
-            }
-        };
-        outputs.push(output);
-    }
-    drop(finished);
-
-    if cancel.is_cancelled() {
-        return Err(RunError::Cancelled);
-    }
-    if timed_out {
-        return Err(RunError::Timeout);
-    }
-    if too_large.load(Ordering::Relaxed) {
-        return Err(RunError::TooLarge);
-    }
-    let status = status.map_err(RunError::Spawn)?;
-    let stderr = outputs.pop().unwrap_or_default();
-    let stdout = outputs.pop().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    let [stdout_watch, stderr_watch] = watch;
+    let stdout = pipe::capture(child.stdout.take(), group, stdout_watch, limits[0]);
+    let stderr = pipe::capture(child.stderr.take(), group, stderr_watch, limits[1]);
+    let (status, stdout, stderr) = registration.finish(child, deadline, Some(stdout), stderr);
+    (status, [stdout.unwrap_or_default(), stderr])
 }
 
 /// 把 `command` 的程序、参数和显式设置的环境变量换成在远端运行的命令，标准输入为 `input`。
@@ -357,12 +315,11 @@ impl Askpass {
             .output()
             .ok()
             .filter(|output| output.status.success())?;
-        let reply = output.stdout;
-        Some(
-            reply
-                .strip_suffix(b"\n")
-                .map_or(reply.clone(), <[u8]>::to_vec),
-        )
+        let mut reply = output.stdout;
+        if reply.last() == Some(&b'\n') {
+            reply.pop();
+        }
+        Some(reply)
     }
 }
 
@@ -420,72 +377,196 @@ fn exit_status(code: Option<i32>) -> ExitStatus {
     }
 }
 
-/// 读取管道直到关闭，最多读 [`MAX_OUTPUT`] 字节，返回已读到的内容；每读到一段先交给 `watch`。
-///
-/// 超过上限时设置 `too_large` 并终止进程组 `pid`。
-fn read_capped(
-    mut pipe: impl Read,
-    pid: u32,
-    too_large: &AtomicBool,
-    watch: Option<&Watch>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    // 每次读 64 KiB，与常见的管道缓冲区大小相当，读满一次的等待即可返回。
-    let mut buffer = vec![0; 64 << 10];
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) if out.len() + n > MAX_OUTPUT => {
-                too_large.store(true, Ordering::Relaxed);
-                kill_group(pid);
-                break;
-            }
-            Ok(n) => {
-                if let Some(watch) = watch {
-                    watch(&buffer[..n]);
-                }
-                out.extend_from_slice(&buffer[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-/// 向进程组 `pid` 发送 `SIGKILL`；进程组已不存在时没有效果。
-#[cfg(unix)]
-// 本文件中唯一的 `unsafe` 是下面对 `libc::kill` 的调用，因此只在此函数上放开 `unsafe_code`。
-#[allow(unsafe_code)]
-fn kill_group(pid: u32) {
-    // SAFETY: `libc::kill` 的参数都是整数，不涉及指针、生命周期或对齐，
-    // 任意参数值都不会造成内存不安全。`-pid` 表示向进程组发信号：程序以 `process_group(0)`
-    // 启动，组号等于它的进程号。进程组不存在时 `kill` 只返回错误，这里忽略返回值。
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-}
-
-/// 用 `taskkill /T /F` 终止进程 `pid` 及其启动的全部子进程。
-#[cfg(not(unix))]
-fn kill_group(pid: u32) {
-    let mut command = Command::new("taskkill");
-    command
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    // 不等它结束：取消可以在界面线程上发起。另起线程收回进程，不留下已结束而未收回的子进程。
-    if let Ok(mut child) = command.spawn() {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-}
-
 mod stream;
 pub(crate) use stream::{Stream, StreamError};
 
 #[cfg(all(test, unix))]
 mod tests;
+
+/// 插件命令允许接收的 UTF-8 输入和标准输出的字节上限。
+pub const PLUGIN_TEXT_LIMIT: usize = 16 << 20;
+
+/// 后台插件命令的结束方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundExit {
+    /// 程序自行退出，参数为退出码。
+    Code(i32),
+    /// 程序被信号终止，参数为信号编号。
+    Signal(i32),
+    /// 运行被取消，程序连同它启动的子进程一起被终止。
+    Cancelled,
+    /// 程序无法启动、超时或输出过多，参数为原因。
+    Failed(String),
+}
+
+/// 后台插件命令结束后要用到的标准输出。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// 全部内容，超过 [`PLUGIN_TEXT_LIMIT`] 时终止程序并以失败结束。
+    Whole,
+    /// 只要末尾这么多字节，输出的长度不受限制。
+    Tail(usize),
+    /// 不需要，输出的长度不受限制。
+    Nothing,
+}
+
+/// 后台插件命令保留的标准输出与失败原因。
+pub struct BackgroundOutput {
+    /// 按 [`Kept`] 保留的标准输出，无法解码的字节替换为 Unicode 替换字符。
+    pub stdout: String,
+    /// 只保留末尾时，之前是否还有输出。
+    pub cut: bool,
+    /// 失败时的原因及输出末尾。
+    pub failure: Option<String>,
+    /// 命令的结束方式。
+    pub exit: BackgroundExit,
+}
+
+/// 一路或两路输出的末尾，最多 `limit` 字节。
+struct Tail {
+    bytes: std::collections::VecDeque<u8>,
+    limit: usize,
+    /// 是否删去过更早的内容。
+    cut: bool,
+}
+
+impl Tail {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: std::collections::VecDeque::with_capacity(limit),
+            limit,
+            cut: false,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        let tail = &data[data.len().saturating_sub(self.limit)..];
+        let excess = (self.bytes.len() + tail.len()).saturating_sub(self.limit);
+        self.cut |= excess > 0 || tail.len() < data.len();
+        self.bytes.drain(..excess);
+        self.bytes.extend(tail);
+    }
+}
+
+/// 运行已配置的后台插件命令，写入标准输入 `feed`，标准输出按 `kept` 保留，标准错误不保留。
+/// `cancel` 取消时终止程序及其启动的子进程。
+///
+/// 运行途中每读到一段输出就在读取的线程上交给 `live`，第一个参数为 0 表示标准输出，为 1 表示
+/// 标准错误。
+pub fn capture_background(
+    command: &mut Command,
+    feed: Feed,
+    cancel: &Cancel,
+    kept: Kept,
+    live: impl Fn(usize, &[u8]) + Send + Sync + 'static,
+) -> BackgroundOutput {
+    use std::sync::{Mutex, PoisonError};
+
+    // 失败说明所附的两路输出末尾的字节数。
+    const FAILURE_TAIL: usize = 4096;
+    let last = Arc::new(Mutex::new(Tail::new(FAILURE_TAIL)));
+    let end = Arc::new(Mutex::new(Tail::new(match kept {
+        Kept::Tail(limit) => limit,
+        Kept::Whole | Kept::Nothing => 0,
+    })));
+    let live = Arc::new(live);
+    let watch = [0, 1].map(|pipe| {
+        let (last, end, live) = (Arc::clone(&last), Arc::clone(&end), Arc::clone(&live));
+        let watch: Watch = Arc::new(move |data: &[u8]| {
+            (last.lock().unwrap_or_else(PoisonError::into_inner)).push(data);
+            if pipe == 0 && matches!(kept, Kept::Tail(_)) {
+                (end.lock().unwrap_or_else(PoisonError::into_inner)).push(data);
+            }
+            live(pipe, data);
+        });
+        Some(watch)
+    });
+    command.stderr(Stdio::piped());
+    let limits = [(kept == Kept::Whole).then_some(PLUGIN_TEXT_LIMIT), None];
+    let timeout = Duration::from_secs(3600);
+    let (status, [mut stdout, _]) = run_local(command, feed, timeout, cancel, watch, limits);
+    let exit = match &status {
+        Ok(status) => match status.code() {
+            Some(code) => BackgroundExit::Code(code),
+            #[cfg(unix)]
+            None if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(status) => {
+                BackgroundExit::Signal(signal)
+            }
+            None => BackgroundExit::Failed(status.to_string()),
+        },
+        Err(RunError::Cancelled) => BackgroundExit::Cancelled,
+        Err(RunError::TooLarge) => {
+            BackgroundExit::Failed(t!("settings-plugin-command-output-too-large").to_owned())
+        }
+        // 工作目录不存在时系统报告的也是找不到文件，那时保留系统的说明。
+        Err(RunError::Spawn(error))
+            if error.kind() == io::ErrorKind::NotFound
+                && command.get_current_dir().is_none_or(Path::is_dir) =>
+        {
+            let program = command.get_program().to_string_lossy();
+            BackgroundExit::Failed(t!("terminal-start-not-found", program = program))
+        }
+        Err(error) => BackgroundExit::Failed(error.to_string()),
+    };
+    let failure = match status {
+        Ok(status) if status.success() => None,
+        failure => {
+            let reason = match (failure, &exit) {
+                (Ok(status), _) => status.to_string(),
+                (Err(_), BackgroundExit::Failed(reason)) => reason.clone(),
+                (Err(error), _) => error.to_string(),
+            };
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            let text = String::from_utf8_lossy(last.bytes.make_contiguous());
+            let text = text.trim();
+            Some(if text.is_empty() {
+                reason
+            } else {
+                format!("{reason}\n{text}")
+            })
+        }
+    };
+    let mut end = end.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Kept::Tail(_) = kept {
+        stdout = std::mem::take(&mut end.bytes).into();
+        // 删去的位置落在字符中间时，开头是这个字符余下的字节，一并删去。
+        let lead = stdout.iter().take_while(|&&byte| byte & 0xC0 == 0x80);
+        let lead = if end.cut { lead.count().min(3) } else { 0 };
+        stdout.drain(..lead);
+    }
+    BackgroundOutput {
+        stdout: String::from_utf8(stdout)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        cut: end.cut,
+        failure,
+        exit,
+    }
+}
+
+/// 列出选项候选值的命令的标准输出上限（256 KiB）。
+pub const LISTING_LIMIT: usize = 256 << 10;
+
+/// 运行列出选项候选值的命令，写入标准输入 `feed`，最多等待 `timeout`，返回收到的标准输出。
+/// 超时、取消或输出超过 [`LISTING_LIMIT`] 时终止进程组，输出超过上限时只保留其中完整的各行。
+pub fn capture_listing(
+    command: &mut Command,
+    feed: Feed,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Vec<u8> {
+    command.stderr(Stdio::null());
+    let limits = [Some(LISTING_LIMIT), Some(MAX_OUTPUT)];
+    let (status, [mut stdout, _]) = run_local(command, feed, timeout, cancel, [None, None], limits);
+    match status {
+        Err(RunError::Cancelled) => Vec::new(),
+        Err(RunError::TooLarge) => {
+            let end = stdout
+                .iter()
+                .rposition(|&byte| byte == b'\n')
+                .map_or(0, |at| at + 1);
+            stdout.truncate(end);
+            stdout
+        }
+        _ => stdout,
+    }
+}

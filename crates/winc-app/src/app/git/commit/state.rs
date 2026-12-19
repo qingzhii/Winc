@@ -32,7 +32,7 @@ impl CommitState {
             if unresolved > 0 {
                 return Some(t!("git-commit-blocker-conflicts", count = unresolved));
             }
-            if self.message.text().trim().is_empty() && !rebasing {
+            if self.message_unwritten() && !rebasing {
                 return Some(t!("git-commit-message-required").to_owned());
             }
             return None;
@@ -47,18 +47,18 @@ impl CommitState {
             && !status.entries.iter().any(Entry::conflicted)
             && others == 0;
         if nothing && !self.amend && status.operation.is_none() {
-            return Some(t!("git-commit-nothing-checked").to_owned());
+            return Some(t!("git-commit-nothing-staged").to_owned());
         }
-        if self.message.text().trim().is_empty() && !rebasing {
+        if self.message_unwritten() && !rebasing {
             return Some(t!("git-commit-message-required").to_owned());
         }
         None
     }
 
-    /// 把正在写的提交信息记到位置 `root` 名下；什么都没写时清掉记录。
+    /// 把正在写的提交信息记到位置 `root` 名下。什么都没写（只有没改过的模板）时清掉记录。
     pub(in crate::app) fn keep_draft(&mut self, root: PathBuf) {
         let text = self.draft_text();
-        if text.trim().is_empty() {
+        if self.unwritten_text(&text) {
             self.drafts.remove(&root);
         } else {
             self.drafts.insert(root, text);
@@ -140,13 +140,18 @@ impl CommitState {
         let all: HunkIds = (view.keys.iter().zip(&view.hunks))
             .map(|(&key, hunk)| (key, hunk.old.clone()))
             .collect();
+        let indent_heuristic = view.indent_heuristic();
         let mut cached = index.picks.borrow_mut();
-        if let Some((_, picks)) = cached.as_ref().filter(|(of, _)| *of == all) {
+        if let Some((_, _, picks)) = cached
+            .as_ref()
+            .filter(|(of, ih, _)| *of == all && *ih == indent_heuristic)
+        {
             return picks.clone();
         }
         let (head, work) = (view.old.text.to_string(), view.new.text.to_string());
-        let picks = winc_core::diff::staged_picks(&head, text, &work, &view.hunks);
-        *cached = Some((all, picks.clone()));
+        let picks =
+            winc_core::diff::staged_picks(&head, text, &work, indent_heuristic, &view.hunks);
+        *cached = Some((all, indent_heuristic, picks.clone()));
         picks
     }
 
@@ -186,7 +191,7 @@ impl CommitState {
 
     /// 组 `group` 是否收起。
     pub fn group_collapsed(&self, group: CommitGroup) -> bool {
-        self.collapsed[group.index()]
+        self.collapsed.contains(&group)
     }
 
     /// 是否平铺显示（不按目录排成树）。
@@ -196,19 +201,22 @@ impl CommitState {
 
     /// 组 `group` 里的目录 `dir`（相对仓库根目录）是否收起。
     pub fn dir_collapsed(&self, group: CommitGroup, dir: &Path) -> bool {
-        self.collapsed_dirs[group.index()].contains(dir)
+        self.collapsed_dirs
+            .get(&group)
+            .is_some_and(|dirs| dirs.contains(dir))
     }
 
     /// 收起或展开组 `group`。
     pub(super) fn toggle_group(&mut self, group: CommitGroup) {
-        let i = group.index();
-        self.collapsed[i] = !self.collapsed[i];
+        if !self.collapsed.remove(&group) {
+            self.collapsed.insert(group);
+        }
         self.layout += 1;
     }
 
     /// 收起或展开组 `group` 里的目录 `dir`。
     pub(super) fn toggle_dir(&mut self, group: CommitGroup, dir: PathBuf) {
-        let dirs = &mut self.collapsed_dirs[group.index()];
+        let dirs = self.collapsed_dirs.entry(group).or_default();
         if !dirs.remove(&dir) {
             dirs.insert(dir);
         }
@@ -224,16 +232,16 @@ impl CommitState {
         collapse: bool,
     ) {
         // 收起的目录下面的行不会排出来：先全部展开排一遍，才看得到各级目录。
-        let collapsed = std::mem::take(&mut self.collapsed_dirs[group.index()]);
+        let collapsed = self.collapsed_dirs.remove(&group).unwrap_or_default();
         let all = self.build_rows(status, root);
-        self.collapsed_dirs[group.index()] = collapsed;
+        self.collapsed_dirs.insert(group, collapsed);
         let under = all.iter().filter_map(|row| match row {
             CommitRow::Dir {
                 group: g, dir: d, ..
             } if *g == group && d.starts_with(dir) => Some(d.clone()),
             _ => None,
         });
-        let dirs = &mut self.collapsed_dirs[group.index()];
+        let dirs = self.collapsed_dirs.entry(group).or_default();
         for path in under {
             if collapse {
                 dirs.insert(path);
@@ -289,9 +297,11 @@ impl CommitState {
     }
 
     /// 全部收起，或者全部展开（连收起的目录一起展开）。
-    pub(super) fn collapse_all(&mut self, collapse: bool) {
-        self.collapsed = [collapse; CommitGroup::COUNT];
-        if !collapse {
+    pub(super) fn collapse_all(&mut self, root: Option<&Path>, collapse: bool) {
+        if collapse {
+            self.collapsed = self.groups_for(root).into_iter().collect();
+        } else {
+            self.collapsed.clear();
             self.forget_dirs();
             self.other_collapsed_dirs.clear();
         }
@@ -300,7 +310,7 @@ impl CommitState {
 
     /// 清除收起的目录记录（换了目录，它们是旧仓库的）。
     pub(in crate::app) fn forget_dirs(&mut self) {
-        self.collapsed_dirs.iter_mut().for_each(HashSet::clear);
+        self.collapsed_dirs.clear();
         self.layout += 1;
     }
 
@@ -320,13 +330,18 @@ impl CommitState {
         on.then_some(true)
     }
 
-    /// 一组的勾选状态，含义同 [`CommitState::members_state`]。
-    pub fn group_state(&self, status: &Status, group: CommitGroup) -> Option<bool> {
+    /// 仓库 `root` 中一组的勾选状态，含义同 [`CommitState::members_state`]。
+    pub fn group_state_in(
+        &self,
+        root: Option<&Path>,
+        status: &Status,
+        group: CommitGroup,
+    ) -> Option<bool> {
         self.tri_state(
             status
                 .entries
                 .iter()
-                .filter(|e| group.holds(e, self.staging)),
+                .filter(|e| self.group_holds(root, group, e)),
         )
     }
 
@@ -338,23 +353,27 @@ impl CommitState {
 
     /// 排列表：每组一行标题，没收起的组下面按目录排成树（或者平铺）。
     ///
-    /// 空的组不显示。`root` 是仓库的根目录，文件的路径按它算相对路径。
+    /// 无自定义列表时空的组不显示；存在自定义列表时，默认列表和各自定义列表即使为空也显示，
+    /// 以便切换活动列表或移入文件。`root` 是仓库的根目录，文件的路径按它算相对路径。
     pub(in crate::app::git) fn build_rows(&self, status: &Status, root: &Path) -> CommitRows {
         let mut out = CommitRows::default();
-        for group in CommitGroup::ALL {
+        let has_custom = !self.staging && self.has_custom_changelists(root);
+        for group in self.groups_for(Some(root)) {
             let files: Vec<(usize, &Path)> = status
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| group.holds(e, self.staging))
+                .filter(|(_, e)| self.group_holds(Some(root), group, e))
                 .map(|(i, e)| (i, e.path.strip_prefix(root).unwrap_or(&e.path)))
                 .collect();
-            if files.is_empty() {
+            let keep_empty =
+                has_custom && matches!(group, CommitGroup::Changes | CommitGroup::Custom(_));
+            if files.is_empty() && !keep_empty {
                 continue;
             }
             out.push_group(group);
             let start = out.members.len();
-            if self.collapsed[group.index()] {
+            if self.collapsed.contains(&group) {
                 out.members.extend(files.iter().map(|&(index, _)| index));
             } else if self.flat {
                 // 平铺：每个文件一行，按选定的方式排。
@@ -364,7 +383,7 @@ impl CommitState {
             } else {
                 self.push_level(status, group, Path::new(""), files, 0, &mut out);
             }
-            out.groups[group.index()] = start..out.members.len();
+            out.groups.push((group, start..out.members.len()));
         }
         out
     }
@@ -416,7 +435,7 @@ impl CommitState {
             } else {
                 self.push_level(status, group, &full, sub, depth + 1, out);
             }
-            out.dirs[group.index()].insert(full, start..out.members.len());
+            out.dirs.insert((group, full), start..out.members.len());
         }
         self.sort_files(status, &mut files);
         out.push_files(&files, group, depth);
@@ -427,8 +446,8 @@ impl CommitState {
 pub(in crate::app::git) struct IndexText {
     /// 暂存区中的内容；不是 UTF-8 文本时为 `None`，该文件只能按文件暂存。
     text: Option<String>,
-    /// 最近一次算出的暂存状态，以及当时的各段改动。
-    picks: RefCell<Option<(HunkIds, Vec<Pick>)>>,
+    /// 最近一次算出的暂存状态、各段改动与当时的缩进启发式开关。
+    picks: RefCell<Option<(HunkIds, bool, Vec<Pick>)>>,
 }
 
 /// 一份差异中各段改动的键和在上次提交中的行区间：两者都相同时差异没有变化。
@@ -439,7 +458,7 @@ type HunkIds = Vec<(u64, Range<usize>)>;
 pub(crate) enum CommitScope {
     /// 暂存区中 `n` 个文件的内容。
     Staged(usize),
-    /// 没有暂存任何内容：全部已跟踪文件的改动，共 `n` 个文件。
+    /// 没有暂存任何内容：先暂存全部更改（含未跟踪的文件）再提交，共 `n` 个文件。
     All(usize),
     /// 没有可以提交的内容。
     Nothing,
@@ -450,13 +469,26 @@ impl CommitScope {
     pub(crate) fn of(status: &Status) -> CommitScope {
         let plain = || status.entries.iter().filter(|e| !e.conflicted());
         let staged = plain().filter(|e| e.staged.is_some()).count();
-        let tracked = plain().filter(|e| !e.untracked()).count();
-        match (staged, tracked) {
+        match (staged, plain().count()) {
             (0, 0) => CommitScope::Nothing,
-            (0, tracked) => CommitScope::All(tracked),
+            (0, all) => CommitScope::All(all),
             (staged, _) => CommitScope::Staged(staged),
         }
     }
+}
+
+/// 一次提交中「暂存全部更改」进行到哪一步（见 [`CommitScope::All`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StageAll {
+    /// 尚未询问。
+    #[default]
+    Unasked,
+    /// 确认框开着，等待回答。
+    Asking,
+    /// 已在确认框中同意。
+    Agreed,
+    /// 已经暂存过：写入后仍然没有可以提交的内容时不再重复。
+    Done,
 }
 
 /// 文件 `entry` 是否可以按段、按行暂存：冲突中的文件、被删除的文件和目录只能整个暂存。

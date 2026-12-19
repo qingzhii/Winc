@@ -176,10 +176,12 @@ fn lay_diagram(
         cell: None,
         preedit: false,
         line_numbers: false,
+        code_wrap: true,
         tall: f32::INFINITY,
         repeat: 0,
         toggles: HashMap::new(),
         bleed: (0.0, 0.0),
+        heading_number: None,
     };
     let env = Env {
         color: cx.colors.text,
@@ -228,7 +230,7 @@ fn draw_items(
             }
             Item::Corners { rect, color, radii } => {
                 let r = Rect::new(left + rect.x, top + rect.y, rect.w, rect.h);
-                frame.rect_corners(r, *radii, *color, clip);
+                frame.rect_clipped(r, *radii, *color, clip);
             }
             Item::Path {
                 strokes,

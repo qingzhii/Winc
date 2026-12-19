@@ -17,6 +17,7 @@ mod page;
 mod presets;
 mod spec;
 mod table;
+mod target;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,7 @@ pub use page::*;
 pub use presets::Preset;
 pub use spec::*;
 pub use table::*;
+pub use target::*;
 
 /// 操作系统，决定快捷键的默认键位和显示写法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +54,7 @@ impl Os {
 /// 修饰键的位集合。
 ///
 /// `META` 在 macOS 上是 ⌘，在其他系统上是 Win / Super 键。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Mods(u8);
 
 impl Mods {
@@ -104,7 +106,7 @@ impl std::ops::BitOr for Mods {
 /// （如 `=` 表示 Shift 加 `=`，而不是 `+`）。
 ///
 /// 没有参数的变体对应同名的非字符键（回车、退格、方向键等）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     /// 字符键，字母为小写。
     Char(char),
@@ -246,7 +248,7 @@ pub fn us_char(key: PhysicalKey) -> Option<char> {
 }
 
 /// 一次按键：一个键加上修饰键。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Stroke {
     /// 不含修饰键的键。
     pub key: KeyCode,
@@ -397,7 +399,10 @@ impl Stroke {
 
 fn function_key(named: &NamedKey) -> Option<u8> {
     use NamedKey::*;
-    let keys = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    let keys = [
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24,
+    ];
     keys.iter().position(|k| k == named).map(|i| i as u8 + 1)
 }
 
@@ -521,6 +526,16 @@ impl When {
         self.mask() & other.mask() != 0
     }
 
+    /// 是否严格窄于范围 `other`：`self` 覆盖的区域全部在 `other` 内，且 `other` 还覆盖其他区域。
+    ///
+    /// 严格更窄的绑定与宽范围绑定可共用同一个键：在窄范围内优先执行窄范围的绑定，
+    /// 在其余区域执行宽范围的绑定。
+    pub fn strictly_narrows(self, other: When) -> bool {
+        let a = self.mask();
+        let b = other.mask();
+        a != b && (a & b) == a
+    }
+
     /// 是否覆盖焦点所在的区域 `context`。
     pub fn covers(self, context: Context) -> bool {
         self.mask() & context.bit() != 0
@@ -562,10 +577,12 @@ pub enum Group {
     Tree,
     /// 视图。
     View,
+    /// 已启用插件提供的命令、片段和对话框，排在内置命令的各组之后。
+    Plugins,
 }
 
 impl Group {
-    /// 全部分组，顺序与页面中从上到下一致。
+    /// 内置命令的全部分组，顺序与页面中从上到下一致。
     pub const ALL: [Group; 6] = [
         Group::General,
         Group::File,
@@ -591,15 +608,20 @@ impl Group {
             Group::Find => t!("cmd-group-find"),
             Group::Tree => t!("cmd-group-tree"),
             Group::View => t!("cmd-group-view"),
+            Group::Plugins => t!("cmd-group-plugins"),
         }
     }
 }
 
-/// 当前的键位表及按分组列出的「快捷键」页的行。
+/// 「快捷键」页按分组列出的行。
+pub type PageRows = std::sync::Arc<[(Group, Vec<Row>)]>;
+
+/// 当前的键位表及「快捷键」页的行。
 struct Active {
     preset: Preset,
     table: std::sync::Arc<[Binding]>,
-    rows: std::sync::Arc<[(Group, Vec<Row>)]>,
+    /// 各界面语言的行，首次读取时生成：鼠标键的名称随语言不同。
+    rows: [std::sync::OnceLock<PageRows>; winc_i18n::Locale::COUNT],
 }
 
 /// 当前的键位表；尚未调用 [`install`] 时为默认方案。
@@ -616,11 +638,10 @@ thread_local! {
 /// 改用方案 `preset` 和用户改过的键 `custom` 合成的键位表；同一进程中的各窗口共用。
 pub fn install(preset: Preset, custom: &Custom) {
     let table: std::sync::Arc<[Binding]> = custom.apply(preset, Os::CURRENT).into();
-    let rows = rows(&table, Os::CURRENT).into();
     let active = std::sync::Arc::new(Active {
         preset,
         table,
-        rows,
+        rows: Default::default(),
     });
     #[cfg(not(test))]
     {
@@ -659,8 +680,11 @@ pub fn current_preset() -> Preset {
 }
 
 /// 返回当前的绑定表按分组列出的全部命令的快捷键（见 [`rows`]）。
-pub fn current_rows() -> std::sync::Arc<[(Group, Vec<Row>)]> {
-    active().rows.clone()
+pub fn current_rows() -> PageRows {
+    let active = active();
+    let slot = &active.rows[winc_i18n::locale().index()];
+    slot.get_or_init(|| rows(&active.table, Os::CURRENT).into())
+        .clone()
 }
 
 /// 一次按键查找的结果。

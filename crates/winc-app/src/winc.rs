@@ -5,6 +5,11 @@
 //! 送回的按发出它的窗口（[`WindowKey`]），属于整个应用的事件交给当前窗口。每处理完一个事件，
 //! 本层统一办理跨窗口的事情：新建窗口、切到前台（[`Request`]）、同步设置、去掉关掉的窗口。
 
+mod plugin_runs;
+mod plugin_watch;
+mod quit;
+mod settings;
+pub use settings::{EditorRequest, LspSettingsAction};
 mod theme_watch;
 
 use std::cell::{Cell, RefCell};
@@ -14,7 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use cpui_render::FontSystem;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopClosed, EventLoopProxy};
@@ -28,6 +32,7 @@ use crate::bench::Bench;
 use crate::cli::Target;
 use crate::instance::{AppLock, Listener};
 use crate::theme::Themes;
+use quit::Quitting;
 
 /// 窗口在本进程里的编号：建 [`App`] 时就定下（那时系统窗口还没建，没有 [`WindowId`]），
 /// 后台任务送回的事件靠它找回自己的窗口。
@@ -84,6 +89,21 @@ impl WindowProxy {
     }
 }
 
+/// 打开独立设置窗口时的目标位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTarget {
+    /// 打开设置（如已打开则切到前台）。
+    Default,
+    /// 打开并切到指定分类页。
+    Page(crate::layout::SettingsPage),
+    /// 打开并定位到指定设置项。
+    Setting(crate::layout::Setting),
+    /// 打开并切到指定插件详情页。
+    Plugin(usize),
+    /// 打开「快捷键」页并直接开始编辑指定命令的快捷键。
+    Shortcut(crate::keymap::RowId),
+}
+
 /// 窗口要本层代做的事：新建窗口、切换到其他窗口等窗口自身无法完成的操作，先记录下来，
 /// 由 [`Winc`] 在处理完当前事件后执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +112,16 @@ pub enum Request {
     NewWindow(Option<PathBuf>),
     /// 新建一个窗口并在其中打开指定文件。
     NewWindowFile(PathBuf),
+    /// 打开或聚焦全局单例的独立「设置」窗口。
+    OpenSettings(SettingsTarget),
+    /// 设置窗口撤销了某个（或全部）Git 仓库的信任，同步通知所有打开的编辑窗口立即生效。
+    GitUntrust(Option<PathBuf>),
+    /// 从独立设置窗口把语言服务器操作交给编辑窗口。
+    LspFromSettings(WindowKey, Option<WindowKey>, LspSettingsAction),
+    /// 从独立设置窗口把操作交给最近活跃的主编辑窗口（没有主编辑窗口时新建一个）。
+    InEditor(EditorRequest),
+    /// 「打开」面板选中了不在本窗口目录中的文件，按 [`Winc::window_for`] 另选窗口打开它。
+    OpenOutside(PathBuf),
     /// 新建一个窗口，把窗口 `.0` 交出的文档 `.1` 放进去；不能新建窗口时交还窗口 `.0`。
     MoveToNewWindow(WindowKey, Handoff),
     /// 启动时为上次开着的目录新建窗口：用该目录记下的大小和位置，不相对当前窗口错开。
@@ -100,6 +130,11 @@ pub enum Request {
     Focus(WindowKey, Option<String>),
     /// 窗口 `.0` 修改了最近列表（见 `App::change_recent`）：其他窗口做同样的修改。
     Recent(Option<WindowKey>, crate::app::RecentChange),
+    /// 通知其他窗口更新语言服务器项目的自动启动例外。
+    LspProjectsExcluded(Option<WindowKey>, Vec<PathBuf>),
+    /// 窗口 `.0` 中的安装命令在目录 `.1` 所在的主机上运行结束：其他窗口刷新查找程序所用的
+    /// `PATH`，并重新查找插件页的程序。
+    ProgramsInstalled(Option<WindowKey>, PathBuf),
     /// 文件或目录从 `.0` 移到了 `.1`（在一个窗口剪切、到另一个窗口粘贴）：各窗口里打开的
     /// 文件、最近的文件、文件树跟着更新。
     Moved(PathBuf, PathBuf),
@@ -208,6 +243,10 @@ pub struct Shared {
     pub(crate) lsp_asked: RefCell<std::collections::HashSet<String>>,
     /// 各窗口共用的语言服务器进程：每个根目录和命令只启动一个进程。
     pub(crate) lsp: Rc<RefCell<crate::app::lsp::Hub>>,
+    /// 各窗口共同使用的语言服务器许可。
+    pub(crate) lsp_policy: crate::app::lsp::Policy,
+    /// 各窗口共用的保存后命令运行记录。
+    pub(crate) plugin_save_runs: RefCell<crate::app::plugins::save_commands::SaveRuns>,
     /// 各窗口打开的目录；每处理完一个事件刷新一次。
     roots: RefCell<Vec<(WindowKey, PathBuf)>>,
     /// 各窗口加入工作区的附加目录；与 `roots` 一同刷新。
@@ -268,6 +307,11 @@ pub(crate) fn real_path(path: &Path) -> PathBuf {
 }
 
 impl Shared {
+    /// 首次从启动状态取得许可；之后所有窗口共用同一份内存状态。
+    pub(crate) fn lsp_policy(&self, state: &State) -> &RefCell<winc_config::LspState> {
+        self.lsp_policy.state(&state.lsp)
+    }
+
     /// 记下事件循环结束后进程以失败状态退出，例如 `--wait` 没有可等的标签。
     pub fn fail_on_exit(&self) {
         self.failed.set(true);
@@ -392,27 +436,6 @@ struct Slot {
     active_at: u64,
 }
 
-/// ⌘Q 退出全部窗口的进度：正在问的窗口，和还没问的。
-#[derive(Debug, Default)]
-struct Quitting {
-    asking: Option<Asking>,
-    rest: Vec<WindowKey>,
-    /// 已同意退出的各窗口同意时会丢失的修改（[`App::unsaved_on_quit`]）。
-    ///
-    /// 别的窗口还在询问时，已同意退出的窗口仍可编辑；全部同意后与当时比较，又有修改的窗口
-    /// 重新询问。
-    agreed: Vec<(WindowKey, Vec<(winc_editor::DocumentId, u64)>)>,
-}
-
-/// 正在请其退出的窗口。
-#[derive(Debug, Clone, Copy)]
-struct Asking {
-    key: WindowKey,
-    /// 请求该窗口退出时它正在进行另一项询问（例如关闭标签时的保存确认），退出请求被推迟：
-    /// 该询问结束后再次请求，不视为用户取消了退出。
-    deferred: bool,
-}
-
 /// 整个应用：所有窗口，和当前是哪个（最近获得焦点或按下鼠标的）。
 pub struct Winc {
     /// 事件循环的代理；测试中没有事件循环，为 `None`。
@@ -433,13 +456,19 @@ pub struct Winc {
     theme_watcher: Option<theme_watch::ThemeWatcher>,
     /// 上一次读取主题目录时的问题，内容不变时不重复提示。
     theme_problems: Vec<String>,
+    plugin_watcher: Option<plugin_watch::PluginWatch>,
+    plugin_catalog: Option<Arc<crate::app::plugins::PluginCatalog>>,
     /// 正在进行的退出：当前在问的窗口和还没问的窗口；没有在退出时为 `None`。
     quitting: Option<Quitting>,
-    /// 在整个应用的套接字上等之后启动的 `winc` 交来的目录和文件（见 `instance`）；另一个
-    /// winc 已经在等、或者不能新建窗口时没有。
-    launches: Option<(Listener, AppLock)>,
+    /// 现场已经记下、窗口已经隐藏，进程只在等语言服务器退出（见 [`Winc::leave_screen`]）。
+    left_screen: bool,
+    /// 等之后启动的 `winc` 交来的目录和文件（见 `instance`）；持有锁时在整个应用的套接字上
+    /// 等，否则只等本进程终端中的 `winc --wait`。不能新建窗口时没有。
+    launches: Option<(Listener, Option<AppLock>)>,
     /// 文件树中拖动的各项此刻经过的其他窗口（见 [`Request::DragOver`]）；没有时为 `None`。
     dragged_over: Option<WindowKey>,
+    /// 运行期间上一次记入状态文件的各窗口的目录，当前窗口的在最前（见 [`Winc::record_windows`]）。
+    recorded_windows: Vec<PathBuf>,
 }
 
 impl Winc {
@@ -461,31 +490,41 @@ impl Winc {
             template,
             theme_watcher: None,
             theme_problems: Vec::new(),
+            plugin_watcher: None,
+            plugin_catalog: None,
             quitting: None,
+            left_screen: false,
             launches: None,
             dragged_over: None,
+            recorded_windows: Vec::new(),
         }
     }
 
-    /// 开始在整个应用的套接字上等之后启动的 `winc`（见 `instance`）。
+    /// 开始等待之后启动的 `winc`（见 `instance`）。
     ///
-    /// 另一个 winc 已经拿着锁、不能新建窗口（临时打开、测量）或没有事件循环时不等，各自开
-    /// 各自的。
-    pub fn listen_for_launches(&mut self) {
+    /// `lock` 是启动时已拿到的整个应用的锁（见 [`crate::instance::claim`]）。没有时，`shared`
+    /// 为真则再尝试获取。持有锁时在整个应用的套接字上等，否则只在本进程自己的套接字上等本进程
+    /// 终端中的 `winc --wait`。不能新建窗口（临时打开、测量）或没有事件循环时不等。
+    pub fn listen_for_launches(&mut self, shared: bool, lock: Option<AppLock>) {
         let (Some(_), Some(proxy)) = (&self.template, self.proxy.clone()) else {
             return;
         };
-        let Some(lock) = AppLock::acquire() else {
-            return;
-        };
-        let listener = Listener::bind_app(move |launch, answer| {
+        let open = move |launch, answer| {
             let event = UserEvent::Launched(Box::new(launch), answer);
             let _ = proxy.send_event(Envelope {
                 to: Recipient::Active,
                 event,
             });
+        };
+        let lock = lock.or_else(|| shared.then(AppLock::acquire).flatten());
+        let listener = match lock {
+            Some(_) => Listener::bind_app(open),
+            None => Listener::bind_own(open),
+        };
+        self.launches = listener.map(|listener| {
+            listener.advertise();
+            (listener, lock)
         });
-        self.launches = listener.map(|listener| (listener, lock));
     }
 
     /// 启动时把上次退出时其他窗口开着的目录 `folders` 也各开一个窗口（还在的），最后把第一个
@@ -536,8 +575,17 @@ impl Winc {
 
     /// 加入编号为 `key` 的窗口，接上共用的状态；第一个窗口同时是当前窗口。
     pub fn add(&mut self, key: WindowKey, mut app: App) {
+        if let Some(source) = self.active_key().and_then(|key| self.by_key(key)) {
+            app.config_notice(source.user_config_problems());
+        }
+        if app.plugins_enabled()
+            && let Some(catalog) = &self.plugin_catalog
+        {
+            app.receive_plugins(Some(Arc::clone(catalog)));
+        }
         app.link.key = Some(key);
         app.link.shared = Rc::clone(&self.shared);
+        self.shared.lsp_policy(&app.state);
         app.ask_on_quit = Arc::clone(&self.shared.ask_on_quit);
         (app.clipboard).share_writes(Arc::clone(&self.shared.clipboard_writes));
         self.active.get_or_insert(key);
@@ -593,8 +641,26 @@ impl Winc {
             .or(self.windows.first().map(|slot| slot.key))
     }
 
+    /// 最近活跃的主编辑窗口（排除独立设置窗口）；`visible_only` 为真时仅匹配未隐藏窗口。
+    pub(super) fn recent_editor_key(&self, visible_only: bool) -> Option<WindowKey> {
+        let active = self.active_key();
+        self.windows
+            .iter()
+            .filter(|slot| {
+                !slot.app.is_settings_window() && (!visible_only || !slot.app.window.hidden)
+            })
+            .max_by_key(|slot| (Some(slot.key) == active, slot.active_at))
+            .map(|slot| slot.key)
+    }
+
+    /// 最近活跃的主编辑窗口（含隐藏窗口）。
+    pub(super) fn active_editor_key(&self) -> Option<WindowKey> {
+        self.recent_editor_key(false)
+    }
+
     /// 处理完一个事件后的收尾：同步设置、移除已关闭的窗口、`--wait` 等待结束时开始退出、推进
-    /// 退出流程，最后刷新共用的状态。
+    /// 退出流程，最后刷新共用的状态。没有要本层做的事时记下开着的窗口（见
+    /// [`Self::record_windows`]）。
     ///
     /// 返回窗口要本层做的事，和是否该结束事件循环。
     fn settle(&mut self) -> (Vec<Request>, bool) {
@@ -606,16 +672,37 @@ impl Winc {
         }
         let exit = self.advance_quit();
         self.refresh_shared();
-        // 菜单栏的命令菜单随当前窗口的键位、语言和模块开关变化。
+        // 菜单栏的命令菜单随当前窗口的键位、语言和模块开关变化，菜单项的快捷键让出当前窗口
+        // 中组合键即将按下的按键。
         #[cfg(target_os = "macos")]
-        if let Some(app) = self.active_key().and_then(|key| self.by_key(key)) {
-            app.sync_command_menus();
+        match self.active_key().and_then(|key| self.by_key(key)) {
+            Some(app) => {
+                app.sync_command_menus();
+                app.sync_chord_menu_keys();
+            }
+            None => App::clear_chord_menu_keys(),
         }
         let mut requests = std::mem::take(&mut *self.shared.requests.borrow_mut());
         // 移动、拖动不用事件循环，在这里就告诉各窗口；发起移动的窗口已经更新过，再做一次没有
         // 变化。放下之后切到放下的窗口：移动前的确认、之后的操作都在那里进行。
         let mut dropped = None;
         requests.retain(|request| match request {
+            Request::LspProjectsExcluded(from, roots) => {
+                for slot in &mut self.windows {
+                    if Some(slot.key) != *from {
+                        slot.app.receive_lsp_project_exclusions(roots);
+                    }
+                }
+                false
+            }
+            Request::ProgramsInstalled(from, folder) => {
+                for slot in &mut self.windows {
+                    if Some(slot.key) != *from {
+                        slot.app.receive_programs_installed(folder);
+                    }
+                }
+                false
+            }
             Request::Recent(from, change) => {
                 for slot in &mut self.windows {
                     if Some(slot.key) != *from {
@@ -645,6 +732,10 @@ impl Winc {
             _ => true,
         });
         requests.extend(dropped.map(|key| Request::Focus(key, None)));
+        // 启动时恢复的窗口经请求建立：请求都做完后再记，不会只记下一部分窗口。
+        if requests.is_empty() && !exit {
+            self.record_windows();
+        }
         (requests, exit)
     }
 
@@ -700,6 +791,7 @@ impl Winc {
             }
             slot.config_rev = slot.app.store.config_rev;
         }
+        self.sync_plugin_watch();
     }
 
     /// 关掉（隐藏）的窗口在还有别的窗口时去掉：macOS 上只有最后一个窗口关掉时留着，点程序坞
@@ -708,127 +800,30 @@ impl Winc {
     /// 关掉之前目录的现场、未保存内容的备份都已记下，语言服务器的关闭握手由各窗口共用的
     /// [`Shared::lsp`] 完成。
     fn drop_closed(&mut self) {
-        if self.windows.iter().all(|slot| slot.app.window.hidden) {
+        // 独立设置窗口关闭后总是直接移除，不留在隐藏槽位里。
+        self.windows
+            .retain(|slot| !(slot.app.is_settings_window() && slot.app.window.hidden));
+        if self
+            .windows
+            .iter()
+            .filter(|slot| !slot.app.is_settings_window())
+            .all(|slot| slot.app.window.hidden)
+        {
             return;
         }
         self.windows.retain(|slot| !slot.app.window.hidden);
-    }
-
-    /// 推进退出流程：有窗口请求退出（⌘Q，`Closing::quit_requested`）时逐个请求其他窗口退出，
-    /// 由各窗口自行完成保存询问；全部窗口均已退出时返回 `true`，此时应结束事件循环。
-    ///
-    /// 任一窗口在询问期间选择「取消」时终止整个退出流程，已经同意退出的窗口保持打开。窗口正在
-    /// 进行其他询问（关闭标签时的保存确认）时，等该询问结束后再请求它退出。
-    fn advance_quit(&mut self) -> bool {
-        if self.quitting.is_none() {
-            if !self
-                .windows
-                .iter()
-                .any(|slot| slot.app.closing.quit_requested)
-            {
-                return false;
-            }
-            // 当前窗口最后退：下次启动打开的是它的目录（`State::last`）。从末尾往前问，当前窗口
-            // 排在最前。
-            let active = self.active_key();
-            let mut rest: Vec<WindowKey> = (self.windows.iter())
-                .filter(|slot| !slot.app.closing.quit_requested)
-                .map(|slot| slot.key)
-                .collect();
-            rest.sort_by_key(|key| Some(*key) != active);
-            let (asking, agreed) = (None, Vec::new());
-            self.quitting = Some(Quitting {
-                asking,
-                rest,
-                agreed,
-            });
-        }
-        loop {
-            let Some(quitting) = &mut self.quitting else {
-                return false;
-            };
-            for slot in &self.windows {
-                let known = quitting.agreed.iter().any(|(key, _)| *key == slot.key);
-                if slot.app.closing.quit_requested && !known {
-                    (quitting.agreed).push((slot.key, slot.app.unsaved_on_quit()));
-                }
-            }
-            if let Some(asking) = quitting.asking {
-                let Some(app) = self.windows.iter().find(|s| s.key == asking.key) else {
-                    quitting.asking = None;
-                    continue;
-                };
-                let app = &app.app;
-                if app.closing.quit_requested {
-                    quitting.asking = None;
-                    continue;
-                }
-                if app.closing_pending() {
-                    return false;
-                }
-                if !asking.deferred {
-                    self.cancel_quit();
-                    return false;
-                }
-                // 推迟退出请求的那次询问已经结束：再次请求退出。
-                self.ask_to_quit(asking.key);
-                continue;
-            }
-            let Some(key) = quitting.rest.pop() else {
-                // 同意之后又有修改的窗口：撤回它的同意，重新询问。
-                let edited = quitting.agreed.iter().position(|(key, unsaved)| {
-                    let slot = self.windows.iter().find(|slot| slot.key == *key);
-                    slot.is_some_and(|slot| slot.app.unsaved_on_quit() != *unsaved)
-                });
-                let Some(edited) = edited else {
-                    if let Some(slot) = self.windows.first_mut() {
-                        slot.app.stop_all_lsp();
-                    }
-                    return !self.shared.lsp.borrow().running();
-                };
-                let (key, _) = quitting.agreed.remove(edited);
-                if let Some(slot) = self.windows.iter_mut().find(|slot| slot.key == key) {
-                    slot.app.closing.quit_requested = false;
-                }
-                self.ask_to_quit(key);
-                continue;
-            };
-            self.ask_to_quit(key);
-        }
-    }
-
-    /// 请窗口 `key` 退出，记为正在问的窗口。
-    ///
-    /// 该窗口正在进行其他询问（例如关闭标签时的保存确认）时，退出请求不会打断该询问，
-    /// 记为推迟。
-    fn ask_to_quit(&mut self, key: WindowKey) {
-        let deferred = self.by_key(key).is_some_and(|app| {
-            app.request_quit();
-            !app.closing.quit_requested && app.closing_pending() && !app.quit_pending()
-        });
-        if let Some(quitting) = &mut self.quitting {
-            quitting.asking = Some(Asking { key, deferred });
-        }
-    }
-
-    /// 终止退出流程：已经同意退出的窗口保持打开，标签不关闭，备份继续写入。
-    fn cancel_quit(&mut self) {
-        self.quitting = None;
-        // 为重新启动、完成更新而发起的退出（`relaunch::request`、`updates::restart`）被取消后，
-        // 之后的退出不再重新启动，也不再启动新版本。
-        crate::relaunch::cancel();
-        #[cfg(not(target_os = "macos"))]
-        crate::updates::cancel_restart();
-        for slot in &mut self.windows {
-            slot.app.closing.quit_requested = false;
-        }
     }
 
     /// 刷新共用的状态里各窗口的目录、已打开文档的路径和窗口个数。
     ///
     /// 每个事件之后都调用（包括鼠标移动），目录没变时不重建列表。
     fn refresh_shared(&mut self) {
-        self.shared.count.set(self.windows.len());
+        let editors = self
+            .windows
+            .iter()
+            .filter(|slot| !slot.app.is_settings_window())
+            .count();
+        self.shared.count.set(editors);
         let windows =
             || (self.windows.iter()).filter_map(|slot| Some((slot.key, slot.app.system_window()?)));
         let same = {
@@ -927,6 +922,23 @@ impl Winc {
                             app.open_path(&file);
                         }
                     }
+                    Request::OpenSettings(target) => {
+                        self.open_settings_window(event_loop, target);
+                    }
+                    Request::GitUntrust(target) => {
+                        for slot in &mut self.windows {
+                            if !slot.app.is_settings_window() {
+                                slot.app.apply_git_untrust(target.as_deref());
+                            }
+                        }
+                    }
+                    Request::LspFromSettings(settings, editor, action) => {
+                        self.lsp_from_settings(Some(event_loop), settings, editor, action);
+                    }
+                    Request::InEditor(request) => self.in_editor(event_loop, request),
+                    Request::OpenOutside(file) => {
+                        self.open_targets(event_loop, &[Target::path(file)], (&[], &[]), None);
+                    }
                     Request::MoveToNewWindow(from, documents) => {
                         // 不能新建窗口（临时打开）时放回原来的窗口，文档不会丢。
                         let key = self.new_window(event_loop, None, None, true);
@@ -948,6 +960,8 @@ impl Winc {
                     }
                     // 已在 `settle` 里处理。
                     Request::Recent(..)
+                    | Request::LspProjectsExcluded(..)
+                    | Request::ProgramsInstalled(..)
                     | Request::Moved(..)
                     | Request::DragOver(..)
                     | Request::DropOn(..) => {}
@@ -988,9 +1002,14 @@ impl Winc {
             diffs,
             merges,
             token,
+            wait,
             ..
         } = launch;
-        self.open_targets(event_loop, &targets, (&diffs, &merges), token);
+        let key = self.open_targets(event_loop, &targets, (&diffs, &merges), token);
+        // 对方在等这些标签关闭：通道交给打开它们的窗口，没有窗口时随即丢弃。
+        if let Some(app) = key.filter(|_| wait).and_then(|key| self.by_key(key)) {
+            app.wait_for_tabs(&targets, answer);
+        }
     }
 
     /// 把 `--add` 的目录 `folders` 加到当前窗口（最近使用的本机窗口，见 [`Self::local_window`]）。
@@ -1063,17 +1082,18 @@ impl Winc {
     /// 的文件按右侧的文件选窗口），开始三路合并 `merges`（结果文件已在 `targets` 中），并把该窗口
     /// 切到前台。
     ///
-    /// `token` 是新启动的 winc 交来的激活令牌（见 [`App::set_activation`]）。
+    /// `token` 是新启动的 winc 交来的激活令牌（见 [`App::set_activation`]）。返回打开它们的窗口；
+    /// 打开远端项目时返回 `None`。
     fn open_targets(
         &mut self,
         event_loop: &ActiveEventLoop,
         targets: &[Target],
         (diffs, merges): (&[crate::cli::Diff], &[crate::cli::Merge]),
         mut token: Option<String>,
-    ) {
+    ) -> Option<WindowKey> {
         if let Some(open) = crate::cli::remote_open(targets) {
             self.open_remote(event_loop, open, token);
-            return;
+            return None;
         }
         let rights = diffs.iter().map(|diff| Target::path(diff.right.clone()));
         let chosen: Vec<Target> = targets.iter().cloned().chain(rights).collect();
@@ -1081,10 +1101,7 @@ impl Winc {
             Ok(key) => key,
             Err(folder) => {
                 self.new_window(event_loop, folder, token.take(), true);
-                let Some(key) = self.active_key() else {
-                    return;
-                };
-                key
+                self.active_key()?
             }
         };
         self.activate(key);
@@ -1094,6 +1111,7 @@ impl Winc {
             app.open_diffs(diffs);
             app.start_merges(merges);
         }
+        Some(key)
     }
 
     /// 打开 `ssh://` 参数指定的远端项目 `open`：开着该目录的窗口、停在开始页上的空窗口或新建的
@@ -1128,7 +1146,8 @@ impl Winc {
     ///
     /// - 有目录：开着它的窗口；没有时用停在开始页上的空窗口，在其中打开目录。
     /// - 只有本机的文件：开着其所在目录的窗口，其次是本机窗口（见 [`Self::local_window`]），
-    ///   不打开文件所在的目录；没有本机窗口时返回 `Err(None)`。
+    ///   不打开文件所在的目录。设置了 `editor.openFilesInNewWindow` 时其次只考虑没有打开目录的
+    ///   本机窗口。没有这样的窗口时返回 `Err(None)`。
     /// - 只有远端主机上的文件：开着其所在目录的窗口，其次是当前窗口。
     /// - 没有目标：当前窗口。
     fn window_for(&mut self, targets: &[Target]) -> Result<WindowKey, Option<PathBuf>> {
@@ -1153,12 +1172,22 @@ impl Winc {
             .filter(|file| !winc_backend::is_remote(file));
         if let (None, Some(file)) = (&folder, local) {
             let inside = self.shared.window_containing(file);
-            return inside.or_else(|| self.local_window()).ok_or(None);
+            let apart = self
+                .windows
+                .first()
+                .is_some_and(|slot| slot.app.config.open_files_in_new_window == Some(true));
+            let fallback = || match apart {
+                true => self.recent_local(|app| app.editor.root().is_none()),
+                false => self.local_window(),
+            };
+            return inside.or_else(fallback).ok_or(None);
         }
         let key = match (&folder, &file) {
             (Some(folder), _) => self.shared.window_with(&root(folder), None),
-            (None, Some(file)) => (self.shared.window_containing(file)).or(self.active_key()),
-            (None, None) => self.active_key(),
+            (None, Some(file)) => {
+                (self.shared.window_containing(file)).or(self.active_editor_key())
+            }
+            (None, None) => self.active_editor_key(),
         };
         if let Some(key) = key {
             return Ok(key);
@@ -1175,11 +1204,15 @@ impl Winc {
     /// 本机的窗口（不是 [`App::is_remote_window`]），当前窗口优先，其次是最近成为当前窗口的；
     /// 没有时返回 `None`。
     fn local_window(&self) -> Option<WindowKey> {
+        self.recent_local(|_| true)
+    }
+
+    /// 满足 `keep` 的本机窗口，当前窗口优先，其次是最近成为当前窗口的。没有时返回 `None`。
+    fn recent_local(&self, keep: impl Fn(&App) -> bool) -> Option<WindowKey> {
         let active = self.active_key();
-        let local = self
-            .windows
-            .iter()
-            .filter(|slot| !slot.app.is_remote_window());
+        let local = (self.windows.iter()).filter(|slot| {
+            !slot.app.is_settings_window() && !slot.app.is_remote_window() && keep(&slot.app)
+        });
         let recent = local.max_by_key(|slot| (Some(slot.key) == active, slot.active_at));
         recent.map(|slot| slot.key)
     }
@@ -1187,7 +1220,7 @@ impl Winc {
     /// 什么都没开（见 [`App::is_blank`]）的窗口，当前窗口优先；没有时返回 `None`。
     fn blank_window(&self) -> Option<WindowKey> {
         let active = self.active_key();
-        let blank = |slot: &&Slot| slot.app.is_blank();
+        let blank = |slot: &&Slot| !slot.app.is_settings_window() && slot.app.is_blank();
         let blanks = self.windows.iter().filter(blank);
         blanks
             .min_by_key(|slot| Some(slot.key) != active)
@@ -1237,7 +1270,7 @@ impl Winc {
             if let Some(app) = self.by_key(key) {
                 match &folder {
                     Some(folder) => app.open_folder_now(folder),
-                    None => app.start_with_new_file(),
+                    None => app.show_startup_view(),
                 }
                 app.set_activation(token);
                 app.raise();
@@ -1259,7 +1292,8 @@ impl Winc {
         });
         let (config, cascade, fonts) = from.unwrap_or_default();
         // 同一进程中新开的窗口复用来源窗口的字体和字形缓存，两者配置相同，无需重新加载。
-        let fonts = match fonts.map_or_else(|| FontSystem::new(&font_set(&config)), Ok) {
+        let fonts = match fonts.map_or_else(|| crate::app::new_font_system(&font_set(&config)), Ok)
+        {
             Ok(fonts) => fonts,
             Err(e) => {
                 eprintln!("winc: 无法初始化渲染：{e}");
@@ -1268,6 +1302,7 @@ impl Winc {
         };
         let mut editor = Editor::default();
         editor.tab_width = config.tab_width.unwrap_or(editor.tab_width);
+        editor.set_indent_defaults(config.insert_spaces, config.tab_width);
         let (key, proxy) = self.reserve();
         let mut app = App::new(editor, proxy, Bench::off(), config, fonts, template.themes);
         app.watch_git_output();
@@ -1278,13 +1313,15 @@ impl Winc {
             .map(State::load_from)
             .unwrap_or_default();
         app.vim_restore_history();
-        app.git.commit.set_flat(!app.state.commit_tree);
+        app.git.commit.set_flat(!app.git_commit_tree_on());
         let sort = crate::app::CommitSort::from_key(&app.state.commit_sort);
         app.git.commit.set_sort(sort);
         app.restore_panel_width();
         app.editor.diff_unified = app.config.diff_inline == Some(true);
         (app.editor).set_align_columns(app.config.align_columns != Some(false));
+        (app.editor).set_render_controls(app.render_control_characters());
         app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
+        app.editor.diff_indent_heuristic = app.config.diff_indent_heuristic != Some(false);
         app.apply_preview_state();
         app.store.state_path = template.state_path;
         app.backup.root = template.backup_root;
@@ -1295,7 +1332,7 @@ impl Winc {
         let app = self.by_key(key)?;
         match &folder {
             Some(folder) => app.open_folder_now(folder),
-            None => app.start_with_new_file(),
+            None => app.show_startup_view(),
         }
         app.set_activation(token);
         app.resumed(event_loop);
@@ -1303,37 +1340,12 @@ impl Winc {
         Some(key)
     }
 
-    /// 退出时记下其他窗口开着的目录（`State::others`），下次启动时各开一个窗口；当前窗口打开了
-    /// 目录时由它自己记入 `State::last`，没有打开目录时记下其中的标签（`State::standalone`）。
-    ///
-    /// 设置里关掉了「恢复上次的窗口」时不记。
-    fn remember_windows(&mut self) {
-        let Some(path) = self.template.as_ref().and_then(|t| t.state_path.clone()) else {
-            return;
-        };
-        let active = self.active_key();
-        let current = self.windows.iter().find(|slot| Some(slot.key) == active);
-        let reopen = current.is_none_or(|slot| slot.app.config.restore_folder != Some(false));
-        let standalone = current
-            .filter(|_| reopen)
-            .and_then(|slot| slot.app.standalone_session());
-        let others: Vec<PathBuf> = (self.windows.iter())
-            .filter(|slot| reopen && Some(slot.key) != active)
-            .filter_map(|slot| slot.app.session_key())
-            .collect();
-        let (_, result) = State::update(&path, &State::default(), |state| {
-            state.others = others;
-            state.standalone = standalone;
-        });
-        if let Err(e) = result {
-            eprintln!("winc: 无法记下开着的窗口：{e}");
-        }
-    }
-
     /// 各窗口下一次要醒来的时刻里最早的一个。
     fn next_wake(&mut self) -> Option<Instant> {
+        let lsp = self.shared.lsp.borrow_mut().stop_idle(Instant::now());
+        self.deliver_lsp();
         let wakes = self.windows.iter_mut().filter_map(|slot| slot.app.tick());
-        wakes.min()
+        wakes.chain(lsp).min()
     }
 }
 
@@ -1342,6 +1354,7 @@ impl ApplicationHandler<Envelope> for Winc {
         for slot in &mut self.windows {
             slot.app.resumed(event_loop);
         }
+        self.sync_plugin_watch();
         self.after_event(event_loop);
     }
 
@@ -1368,13 +1381,30 @@ impl ApplicationHandler<Envelope> for Winc {
                     slot.app.request_redraw();
                 }
             }
+            // Windows 的每个窗口都会收到系统广播，门户则只发一次。
+            UserEvent::SystemThemeChanged(theme) if cfg!(windows) => {
+                if let Some(app) = self.recipient(envelope.to) {
+                    app.system_theme_changed(theme);
+                }
+            }
             UserEvent::SystemThemeChanged(theme) => {
                 for slot in &mut self.windows {
                     slot.app.system_theme_changed(theme);
                 }
             }
+            UserEvent::WindowControlsChanged(controls) => {
+                for slot in &mut self.windows {
+                    slot.app.set_window_controls(controls.clone());
+                }
+            }
             // 语言服务器由各窗口共用：取出事件后在收尾时交给各窗口。
             UserEvent::Lsp(wake) => self.shared.lsp.borrow_mut().drain(Some(wake)),
+            UserEvent::LspInstallChecked(result) => self.lsp_install_checked(envelope.to, &result),
+            UserEvent::PluginCommandFinished(done) => {
+                self.plugin_command_finished(event_loop, envelope.to, done);
+            }
+            UserEvent::PluginsLoaded(started, catalog) => self.apply_plugins(started, catalog),
+            UserEvent::RefreshPlugins => self.refresh_plugin_watch(),
             UserEvent::ThemesLoaded(started, loaded) => {
                 let (themes, problems) = *loaded;
                 self.apply_theme_reload(started, themes, problems);
@@ -1450,16 +1480,11 @@ impl ApplicationHandler<Envelope> for Winc {
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
-    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-        // 当前窗口最后记现场：下次启动打开的是它的目录（`State::last`）。
-        let active = self.active_key();
-        self.windows.sort_by_key(|slot| Some(slot.key) == active);
-        for slot in &mut self.windows {
-            slot.app.exiting(event_loop);
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // 隐藏窗口时已经记过现场的不再写入：其间启动的新进程可能已经更新状态文件。
+        if !self.left_screen {
+            self.record_exit();
         }
-        // 各窗口退出时提交的现场先写完：进程结束前文件里是全的，下面的写入也排在它们之后。
-        winc_config::state_writer::flush();
-        self.remember_windows();
         winc_backend::remote::stop_port_forwards();
     }
 }

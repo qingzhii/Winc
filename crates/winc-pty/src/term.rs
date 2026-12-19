@@ -8,6 +8,7 @@
 mod blocks;
 mod control;
 mod editing;
+mod graphics;
 mod history;
 mod perform;
 mod record;
@@ -39,13 +40,22 @@ const MAX_OSC: usize = 2 << 20;
 /// 解析器即可释放缓冲。普通的 OSC（标题、目录、链接）远小于该阈值，不受影响。
 const SHRINK_OSC: usize = 64 << 10;
 
-/// 读到 OSC 时的处理阶段。
+/// iTerm2 内联图片协议的 OSC 前缀（`ESC ] 1337;File=...`）。
+const OSC_ITERM2_PREFIX: &[u8] = b"1337;File=";
+
+/// 读到 OSC / APC 时的处理阶段。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Osc {
-    /// 不在 OSC 中。
+    /// 不在 OSC 或 APC 中。
     Outside,
-    /// 上一段以 ESC 结尾，下一个字节为「]」时进入 OSC。
+    /// 上一段以 ESC 结尾，下一个字节为「]」进入 OSC，为「_」进入 APC。
     Escaped,
+    /// 刚收到 `ESC ]`，正在匹配 [`OSC_ITERM2_PREFIX`]（已匹配的字节数）。
+    Prefix(u8),
+    /// 处于 iTerm2 图片协议 OSC（`ESC ] 1337;File=...`）中，载荷暂存在 `Terminal::apc`。
+    Iterm2,
+    /// iTerm2 OSC 中遇到 ESC：下一个字节为「\」时完成一条图片指令。
+    Iterm2Escaped,
     /// 超过 [`SHRINK_OSC`] 的 OSC 以 ESC 结尾：下一个字节为「\」时 OSC 完整结束并更换解析器。
     LongEscaped,
     /// 处于 OSC 中，附带已交给 `vte` 的字节数。
@@ -54,6 +64,16 @@ enum Osc {
     Discard,
     /// 丢弃期间遇到 ESC：下一个字节为「\」时是字符串结束符（ST）的后一半，同样丢弃。
     DiscardEscaped,
+    /// 刚收到 `ESC _`，等待判断是否为 Kitty 图形协议（`G`）。
+    ApcStart,
+    /// 处于 Kitty 图形协议 APC（`ESC _ G ...`）中，载荷暂存在 `Terminal::apc`。
+    ApcKitty,
+    /// Kitty APC 中遇到 ESC：下一个字节为「\」时完成一条图形指令。
+    ApcKittyEscaped,
+    /// 非 Kitty 或超长的 APC，丢弃剩余字节直到 ST / CAN / SUB。
+    ApcDiscard,
+    /// 丢弃 APC 期间遇到 ESC。
+    ApcDiscardEscaped,
 }
 
 /// 一个终端。
@@ -62,8 +82,10 @@ pub struct Terminal {
     parser: vte::Parser,
     /// 屏幕、回滚缓冲、命令块、模式和待发数据。
     emu: Emulator,
-    /// OSC 的读取阶段。
+    /// OSC / APC 的读取阶段。
     osc: Osc,
+    /// 接收中的 Kitty 图形协议 APC 载荷（不含 `ESC _ G` 与 `ESC \`）。
+    apc: Vec<u8>,
 }
 
 impl Terminal {
@@ -75,12 +97,14 @@ impl Terminal {
             parser: vte::Parser::new(),
             emu: Emulator::new(cols.max(1), rows.max(1), scrollback),
             osc: Osc::Outside,
+            apc: Vec::new(),
         }
     }
 
     /// 终端里的进程退出了：程序报告的运行中、等用户处理的状态随之结束。
     pub fn process_exited(&mut self) {
         self.emu.end_transient_status();
+        self.emu.graphics.abort_chunk();
     }
 
     /// 取走上次调用以来重复序列（`CSI b`）写入的格数。
@@ -114,9 +138,88 @@ impl Terminal {
                     if bytes[0] == b']' {
                         self.parser.advance(&mut self.emu, &bytes[..1]);
                         bytes = &bytes[1..];
-                        self.osc = Osc::Inside(0);
+                        self.osc = Osc::Prefix(0);
+                    } else if bytes[0] == b'_' {
+                        self.parser.advance(&mut self.emu, &bytes[..1]);
+                        bytes = &bytes[1..];
+                        self.osc = Osc::ApcStart;
                     } else {
                         self.osc = Osc::Outside;
+                    }
+                }
+                Osc::Prefix(matched) => {
+                    let idx = usize::from(matched);
+                    if bytes[0] == OSC_ITERM2_PREFIX[idx] {
+                        bytes = &bytes[1..];
+                        if idx + 1 == OSC_ITERM2_PREFIX.len() {
+                            self.apc.clear();
+                            self.osc = Osc::Iterm2;
+                        } else {
+                            self.osc = Osc::Prefix(matched + 1);
+                        }
+                    } else {
+                        if idx > 0 {
+                            self.parser
+                                .advance(&mut self.emu, &OSC_ITERM2_PREFIX[..idx]);
+                        }
+                        self.osc = Osc::Inside(idx);
+                    }
+                }
+                Osc::Iterm2 => {
+                    let end = bytes.iter().position(ends);
+                    let take = end.unwrap_or(bytes.len());
+                    if self.apc.len() + take > graphics::MAX_KITTY_APC {
+                        self.apc = Vec::new();
+                        self.parser.advance(&mut self.emu, &[CAN]);
+                        bytes = &bytes[take..];
+                        self.osc = Osc::Discard;
+                        continue;
+                    }
+                    self.apc.extend_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                    if let Some(b) = bytes.first().copied() {
+                        bytes = &bytes[1..];
+                        match b {
+                            0x07 => {
+                                self.parser.advance(&mut self.emu, &[CAN]);
+                                let payload = std::mem::take(&mut self.apc);
+                                self.emu.handle_iterm2_image(&payload);
+                                if payload.capacity() <= SHRINK_OSC {
+                                    self.apc = payload;
+                                    self.apc.clear();
+                                }
+                                self.osc = Osc::Outside;
+                            }
+                            ESC => self.osc = Osc::Iterm2Escaped,
+                            _ => {
+                                self.apc.clear();
+                                if self.apc.capacity() > SHRINK_OSC {
+                                    self.apc = Vec::new();
+                                }
+                                self.parser.advance(&mut self.emu, &[CAN]);
+                                self.osc = Osc::Outside;
+                            }
+                        }
+                    }
+                }
+                Osc::Iterm2Escaped => {
+                    if bytes[0] == b'\\' {
+                        bytes = &bytes[1..];
+                        self.parser.advance(&mut self.emu, &[CAN]);
+                        let payload = std::mem::take(&mut self.apc);
+                        self.emu.handle_iterm2_image(&payload);
+                        if payload.capacity() <= SHRINK_OSC {
+                            self.apc = payload;
+                            self.apc.clear();
+                        }
+                        self.osc = Osc::Outside;
+                    } else {
+                        self.apc.clear();
+                        if self.apc.capacity() > SHRINK_OSC {
+                            self.apc = Vec::new();
+                        }
+                        self.parser.advance(&mut self.emu, &[ESC]);
+                        self.osc = Osc::Escaped;
                     }
                 }
                 Osc::Inside(len) => {
@@ -180,6 +283,93 @@ impl Terminal {
                         self.osc = Osc::Outside;
                     } else {
                         // 不是 ST：该 ESC 是下一个序列的开头，补交给 `vte`。
+                        self.parser.advance(&mut self.emu, &[ESC]);
+                        self.osc = Osc::Escaped;
+                    }
+                }
+                Osc::ApcStart => {
+                    let b = bytes[0];
+                    bytes = &bytes[1..];
+                    match b {
+                        b'G' => {
+                            self.apc.clear();
+                            self.osc = Osc::ApcKitty;
+                        }
+                        ESC => self.osc = Osc::ApcDiscardEscaped,
+                        CAN | 0x1a => {
+                            self.parser.advance(&mut self.emu, &[CAN]);
+                            self.osc = Osc::Outside;
+                        }
+                        _ => self.osc = Osc::ApcDiscard,
+                    }
+                }
+                Osc::ApcKitty => {
+                    let end = bytes.iter().position(|&b| matches!(b, ESC | CAN | 0x1a));
+                    let take = end.unwrap_or(bytes.len());
+                    if self.apc.len() + take > graphics::MAX_KITTY_APC {
+                        self.apc = Vec::new();
+                        self.emu.graphics.abort_chunk();
+                        bytes = &bytes[take..];
+                        self.osc = Osc::ApcDiscard;
+                        continue;
+                    }
+                    self.apc.extend_from_slice(&bytes[..take]);
+                    bytes = &bytes[take..];
+                    if let Some(b) = bytes.first().copied() {
+                        bytes = &bytes[1..];
+                        if b == ESC {
+                            self.osc = Osc::ApcKittyEscaped;
+                        } else {
+                            self.apc.clear();
+                            if self.apc.capacity() > SHRINK_OSC {
+                                self.apc = Vec::new();
+                            }
+                            self.emu.graphics.abort_chunk();
+                            self.parser.advance(&mut self.emu, &[CAN]);
+                            self.osc = Osc::Outside;
+                        }
+                    }
+                }
+                Osc::ApcKittyEscaped => {
+                    if bytes[0] == b'\\' {
+                        bytes = &bytes[1..];
+                        // 用 CAN 让 `vte` 从 SosPmApcString 回到 Ground，无任何副作用。
+                        self.parser.advance(&mut self.emu, &[CAN]);
+                        let payload = std::mem::take(&mut self.apc);
+                        self.emu.handle_kitty_graphics(&payload);
+                        if payload.capacity() <= SHRINK_OSC {
+                            self.apc = payload;
+                            self.apc.clear();
+                        }
+                        self.osc = Osc::Outside;
+                    } else {
+                        self.apc.clear();
+                        if self.apc.capacity() > SHRINK_OSC {
+                            self.apc = Vec::new();
+                        }
+                        self.emu.graphics.abort_chunk();
+                        self.parser.advance(&mut self.emu, &[ESC]);
+                        self.osc = Osc::Escaped;
+                    }
+                }
+                Osc::ApcDiscard => {
+                    let Some(at) = bytes.iter().position(|&b| matches!(b, ESC | CAN | 0x1a)) else {
+                        return;
+                    };
+                    if bytes[at] == ESC {
+                        self.osc = Osc::ApcDiscardEscaped;
+                    } else {
+                        self.parser.advance(&mut self.emu, &[CAN]);
+                        self.osc = Osc::Outside;
+                    }
+                    bytes = &bytes[at + 1..];
+                }
+                Osc::ApcDiscardEscaped => {
+                    if bytes[0] == b'\\' {
+                        bytes = &bytes[1..];
+                        self.parser.advance(&mut self.emu, &[CAN]);
+                        self.osc = Osc::Outside;
+                    } else {
                         self.parser.advance(&mut self.emu, &[ESC]);
                         self.osc = Osc::Escaped;
                     }
@@ -289,6 +479,22 @@ impl Terminal {
     /// 返回回滚缓冲中绝对行号在 `start..end` 内的行，以及实际第一行的行号。
     pub fn history(&self, start: u64, end: u64) -> (u64, Vec<Line>) {
         self.emu.history.get(start, end)
+    }
+
+    /// 返回绝对行号在 `start..end` 内的行，以及实际第一行的行号：回滚缓冲的和主屏上的。
+    ///
+    pub fn lines_between(&self, start: u64, end: u64) -> (u64, Vec<Line>) {
+        let (first, mut lines) = self.history(start, end);
+        let top = self.emu.history.range().1;
+        let rows = &self.emu.primary.rows;
+        let screen = start.max(top)..end.min(top + rows.len() as u64);
+        let first = if lines.is_empty() {
+            screen.start
+        } else {
+            first
+        };
+        lines.extend(screen.map(|number| rows[(number - top) as usize].to_line()));
+        (first, lines)
     }
 
     /// 返回屏幕上第 `row` 行的内容。
@@ -543,6 +749,8 @@ struct Emulator {
     titles: Vec<String>,
     /// 程序报告的状态（OSC 7501）。
     status: status::Records,
+    /// Kitty 图形协议状态。
+    graphics: graphics::Graphics,
 }
 
 impl Emulator {
@@ -590,6 +798,7 @@ impl Emulator {
             title: String::new(),
             titles: Vec::new(),
             status: status::Records::default(),
+            graphics: graphics::Graphics::default(),
         };
         emu.reset_tabs();
         emu.damage.clear(rows);

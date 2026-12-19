@@ -1,10 +1,16 @@
-//! 光标移动：按字素、按词、按行，上下移动时保持目标显示列。
+//! 光标移动：按字素、按词、按行、按段落，上下移动时保持目标显示列。
 //!
 //! 位置都是 `char` 偏移，行号从 0 起。
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text::{CellLayout, Lines, leading_whitespace};
+
+mod paragraph;
+
+pub use paragraph::{is_blank_line, paragraph_edge, paragraph_line};
 
 /// 查找字素边界时向前或向后最多读取的字符数（字符）。
 ///
@@ -106,6 +112,35 @@ impl WordClass {
     }
 }
 
+/// 默认的 ASCII 分词符集合（与 VS Code `editor.wordSeparators` 默认值及内置规则一致）。
+pub const DEFAULT_WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
+/// 是否启用了自定义分词符（`editor.wordSeparators`）。
+static CUSTOM_SEPARATORS: AtomicBool = AtomicBool::new(false);
+/// 自定义模式下各 ASCII 字符是否为分词符（`WordClass::Punct`）。
+static ASCII_SEPARATORS: [AtomicBool; 128] = [const { AtomicBool::new(false) }; 128];
+
+/// 设置自定义分词符集合；传入 `None` 或空字符串时恢复内置分词规则。
+///
+/// 空白字符始终归为 [`WordClass::Space`]；非 ASCII 标点与中日韩文字保留既有边界规则，
+/// 避免直接粘贴纯 ASCII 分词符字符串时破坏中文等语言的分词体验。
+pub fn set_word_separators(separators: Option<&str>) {
+    let Some(separators) = separators.filter(|s| !s.is_empty()) else {
+        CUSTOM_SEPARATORS.store(false, Ordering::Release);
+        return;
+    };
+    let mut table = [false; 128];
+    for ch in separators.chars() {
+        if ch.is_ascii() && !ch.is_whitespace() {
+            table[ch as usize] = true;
+        }
+    }
+    for (slot, flag) in ASCII_SEPARATORS.iter().zip(table) {
+        slot.store(flag, Ordering::Relaxed);
+    }
+    CUSTOM_SEPARATORS.store(true, Ordering::Release);
+}
+
 /// 返回字符 `c` 按词移动时所属的类别。
 ///
 /// 各类文字的码位区间依据 Unicode 的区块划分（`Blocks.txt`），只对字母和数字生效，区块中的标点
@@ -114,7 +149,15 @@ pub fn word_class(c: char) -> WordClass {
     if c.is_whitespace() {
         return WordClass::Space;
     }
-    if c.is_ascii_alphanumeric() || c == '_' {
+    if CUSTOM_SEPARATORS.load(Ordering::Acquire) {
+        if c.is_ascii() {
+            return if ASCII_SEPARATORS[c as usize].load(Ordering::Relaxed) {
+                WordClass::Punct
+            } else {
+                WordClass::Word
+            };
+        }
+    } else if c.is_ascii_alphanumeric() || c == '_' {
         return WordClass::Word;
     }
     if !c.is_alphanumeric() {
@@ -138,7 +181,8 @@ pub fn word_class(c: char) -> WordClass {
 
 /// 返回 `pos` 向左移动一个词后的位置：先跳过空白，再跳过同一类字符，停在词首。
 ///
-/// 类别见 [`WordClass`]。在行首时等同于 [`prev_grapheme`]，即跳到上一行行末。
+/// 类别见 [`WordClass`]。跳过空白后紧邻的是单个标点、且标点左侧紧邻词时，连同该词一起跳过，
+/// 停在词首。在行首时等同于 [`prev_grapheme`]，即跳到上一行行末。
 pub fn prev_word(text: &impl Lines, pos: usize) -> usize {
     let (line, col) = text.pos_to_line_col(pos);
 
@@ -147,7 +191,8 @@ pub fn prev_word(text: &impl Lines, pos: usize) -> usize {
     }
 
     let content = text.line_content(line);
-    let mut chars = content.slice().chars_at(col).reversed().peekable();
+    let slice = content.slice();
+    let mut chars = slice.chars_at(col).reversed().peekable();
     let mut i = col;
 
     while chars
@@ -158,7 +203,16 @@ pub fn prev_word(text: &impl Lines, pos: usize) -> usize {
     }
 
     if let Some(&c) = chars.peek() {
-        let class = word_class(c);
+        let mut class = word_class(c);
+
+        if class == WordClass::Punct && i >= 2 {
+            let beyond = word_class(slice.char(i - 2));
+            if beyond.is_word() {
+                chars.next();
+                i -= 1;
+                class = beyond;
+            }
+        }
 
         while chars.next_if(|&c| word_class(c) == class).is_some() {
             i -= 1;
@@ -170,14 +224,15 @@ pub fn prev_word(text: &impl Lines, pos: usize) -> usize {
 
 /// 返回 `pos` 向右移动一个词后的位置：先跳过空白，再跳过同一类字符，停在词尾。
 ///
-/// 类别见 [`WordClass`]。行中其后只有空白时停在行末；在行末时等同于 [`next_grapheme`]，
-/// 即跳到下一行行首。
+/// 类别见 [`WordClass`]。跳过空白后紧邻的是单个标点、且标点右侧紧邻词时，连同该词一起跳过，
+/// 停在词尾。行中其后只有空白时停在行末。在行末时等同于 [`next_grapheme`]，即跳到下一行行首。
 pub fn next_word(text: &impl Lines, pos: usize) -> usize {
     let (line, col) = text.pos_to_line_col(pos);
     let content = text.line_content(line);
     let slice = content.slice();
+    let len = slice.len_chars();
 
-    if col >= slice.len_chars() {
+    if col >= len {
         return next_grapheme(text, pos);
     }
 
@@ -192,7 +247,16 @@ pub fn next_word(text: &impl Lines, pos: usize) -> usize {
     }
 
     if let Some(&c) = chars.peek() {
-        let class = word_class(c);
+        let mut class = word_class(c);
+
+        if class == WordClass::Punct && i + 1 < len {
+            let beyond = word_class(slice.char(i + 1));
+            if beyond.is_word() {
+                chars.next();
+                i += 1;
+                class = beyond;
+            }
+        }
 
         while chars.next_if(|&c| word_class(c) == class).is_some() {
             i += 1;

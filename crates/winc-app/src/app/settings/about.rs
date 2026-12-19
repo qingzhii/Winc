@@ -59,11 +59,8 @@ impl App {
     /// 返回边长 `size`（物理像素）的产品图标（RGBA），首次用到或缩放改变时从应用图标的 SVG
     /// 渲染并留存。
     pub(crate) fn product_logo(&mut self, size: u32) -> &[u8] {
-        const LOGO: &str = crate::app::setup::ICON;
         if self.settings.logo.as_ref().is_none_or(|&(s, _)| s != size) {
-            let rgba = winc_preview::svg::load(LOGO, None, None)
-                .map(|picture| picture.render(size, size).rgba)
-                .unwrap_or_default();
+            let rgba = super::app_icon::render(self.app_icon(), size);
             self.settings.logo = Some((size, rgba));
         }
         self.settings.logo.as_ref().map_or(&[], |(_, rgba)| rgba)
@@ -111,7 +108,11 @@ impl App {
         if setting == Setting::ReleaseNotes {
             return self.settings_open_release_notes();
         }
-        let Some(url) = crate::layout::about_link(setting) else {
+        let url = match setting {
+            Setting::PluginRequired(..) => self.plugin_required_url(setting),
+            _ => crate::layout::about_link(setting),
+        };
+        let Some(url) = url else {
             return;
         };
         if let Err(e) = crate::system::open_url(&url) {

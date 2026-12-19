@@ -4,14 +4,14 @@
 //! 绘制由 `view` 子模块完成；可点击区域在绘制时记录到 `DiffState::hits`，悬停与点击均据此判定目标。
 //!
 //! 右侧对应工作区文件时可直接编辑：右侧即编辑器中该文件的文档，光标、选区与撤销记录都属于该文档。
-//! 在右侧点击放置光标后，按键与编辑命令转给该文档执行；文件未打开时先在后台打开一个标签，执行后重新
-//! 比较。左侧（`HEAD`）只读。
+//! 编辑命令交给光标所在侧的源文档，执行后重新比较。文件比较的两侧都可以有源文档。
 
 mod caret;
 mod edit;
 mod files;
 mod find;
 mod fold;
+mod image;
 mod navigate;
 mod open;
 mod pointer;
@@ -19,7 +19,7 @@ pub(in crate::app) use pointer::DragView;
 mod split;
 mod sticky;
 mod transfer;
-pub(super) use transfer::Transfers;
+pub(super) use transfer::{ClosedCompareSide, Transfers};
 
 use crate::app::scroll::set_scroll_line;
 use std::path::Path;
@@ -31,7 +31,9 @@ use winc_core::{Lines, Selection, movement};
 
 use cpui_render::Rect;
 use winc_editor::background;
-use winc_editor::diff_view::{Compared, DiffView, LEFT, RIGHT, ReadSelection, SideRow};
+use winc_editor::diff_view::{
+    BlameVersion, Compared, DiffView, LEFT, RIGHT, ReadSelection, SideRow,
+};
 use winc_editor::{Document, DocumentId, FoldCommand};
 use winc_i18n::t;
 use winit::keyboard::{Key, NamedKey};
@@ -197,6 +199,8 @@ pub enum DiffTarget {
     NextFile,
     /// 在编辑区打开差异对应的工作区文件。
     OpenFile,
+    /// 切换两侧图片适应窗格或按原始尺寸显示。
+    ImageZoom,
     /// 逐行追溯一栏中的一行：（侧，行号，从 0 起）。悬停提示提交，点击在日志中选中它。
     Blame(usize, usize),
     /// 切换单栏显示和并排显示。
@@ -287,8 +291,8 @@ struct DiffSpot {
     source: usize,
     /// 右侧文档中的行号（从 0 起）。
     line: usize,
-    /// 显示列（从 0 起），制表符按当前 Tab 宽度展开。
-    cell: usize,
+    /// 行内定点位置。
+    units: usize,
     /// 是否位于最后一行下方。
     past_end: bool,
 }
@@ -397,6 +401,16 @@ impl App {
             DiffTarget::PreviousFile => self.step_diff_file(false),
             DiffTarget::NextFile => self.step_diff_file(true),
             DiffTarget::OpenFile => self.open_diff_file(),
+            DiffTarget::ImageZoom => {
+                if let Some(image) = self
+                    .editor
+                    .active_mut()
+                    .and_then(|doc| doc.diff.as_deref_mut())
+                    .and_then(|view| view.image.as_deref_mut())
+                {
+                    image.fit = !image.fit;
+                }
+            }
             DiffTarget::Blame(side, line) => self.click_diff_blame(side, line),
             DiffTarget::FilesToggle => self.toggle_log_files_panel(),
             DiffTarget::FilesLayout => self.toggle_diff_files_layout(),
@@ -412,8 +426,14 @@ impl App {
             DiffTarget::BannerBack => self.git_show_log(),
             DiffTarget::Layout => self.settings_toggle(crate::layout::Setting::DiffInline),
             DiffTarget::Combined => self.toggle_combined_diff(),
-            // 与设置中的「折叠未更改的内容」是同一项：所有差异一起折叠或展开。
-            DiffTarget::Collapse => self.settings_toggle(crate::layout::Setting::DiffCollapse),
+            // 与设置中的「折叠未更改的内容」是同一项：所有差异一起折叠或展开。各段已逐段全部
+            // 展开时开关显示「折叠」，只重新折叠本标签，设置本已是折叠。
+            DiffTarget::Collapse => match self.editor.active().and_then(|d| d.diff.as_deref()) {
+                Some(view) if view.collapses() && !view.shows_folds() => {
+                    self.refold_diff(DiffView::fold_all);
+                }
+                _ => self.settings_toggle(crate::layout::Setting::DiffCollapse),
+            },
             DiffTarget::Fold(gap) => {
                 self.finish_diff_fold(true);
                 if let Some(view) = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut()) {
@@ -544,8 +564,13 @@ impl App {
             None if entry.unstaged.is_none() => work.clone(),
             None => return,
         };
-        let pick =
-            winc_core::diff::staged_picks(&head, &index, &work, std::slice::from_ref(&target));
+        let pick = winc_core::diff::staged_picks(
+            &head,
+            &index,
+            &work,
+            self.editor.diff_indent_heuristic,
+            std::slice::from_ref(&target),
+        );
         let staged = match (&pick[0], line) {
             (Pick::Apply, _) => true,
             (Pick::Skip, _) | (Pick::Lines(_), None) => false,
@@ -559,7 +584,7 @@ impl App {
         self.stage_part(&entry, [&head, &index, &work], (target, line), !staged);
     }
 
-    /// 返回右侧对应的、已读好的文档下标；未打开且 `open` 为 `true` 时建一个不切换过去的标签。
+    /// 返回已读好的源文档下标；`open` 为真时按需创建文档。
     ///
     /// 本机文件就地读取；远端文件在后台读取，读好之前返回 `None`（见
     /// [`App::diff_source_loaded`]）。读取失败的文档不作为右侧。
@@ -571,7 +596,7 @@ impl App {
             .position(|d| d.path.as_deref() == Some(path));
         let index = match found {
             Some(index) => index,
-            None if open => self.editor.open_pending(path),
+            None if open => self.editor.open_document_pending(path),
             None => return None,
         };
         if winc_backend::is_remote(path) {
@@ -583,7 +608,7 @@ impl App {
         if doc.is_pending() || doc.unsupported.is_some() {
             return None;
         }
-        (found.is_some() || doc.text_editable()).then_some(index)
+        (!open || doc.text_editable()).then_some(index)
     }
 
     /// 使差异标签 `index` 的右侧与编辑器中的文档同步。
@@ -611,7 +636,7 @@ impl App {
             return;
         };
         let source = &self.editor.documents[source];
-        let (revision, dirty) = (source.revision, source.is_dirty());
+        let (revision, dirty, encoding) = (source.revision, source.is_dirty(), source.encoding);
         let Some(rope) = source.text().rope().cloned() else {
             return;
         };
@@ -619,7 +644,17 @@ impl App {
         let Some(view) = self.editor.documents[index].diff.as_deref_mut() else {
             return;
         };
+        // 另存为其他编码时，缓冲区版本号和文字都可能不变。
+        if let Some(blame) = &mut view.new.blame
+            && let BlameVersion::Worktree(current) = &mut blame.version
+        {
+            *current = encoding;
+        }
         if view.source == Some(revision) {
+            let title = worktree_title(dirty);
+            if view.new.title != title {
+                view.new.title = title.to_owned();
+            }
             return;
         }
         // 不超过 `REDIFF_IN_PLACE` 行的文档同步比较；更大的文档在后台比较，同一标签同一时刻
@@ -640,8 +675,9 @@ impl App {
         }
         let old = view.old.text.clone();
         let sender = self.diff.rediff.results.0.clone();
+        let indent_heuristic = view.indent_heuristic();
         background::spawn(move || {
-            let compared = Compared::new(&old, &rope);
+            let compared = Compared::new_with(&old, &rope, indent_heuristic);
             let _ = sender.send(Rediffed {
                 id,
                 path,
@@ -672,8 +708,12 @@ impl App {
             let Some(view) = view else {
                 continue;
             };
-            // 比较期间左侧已变化（`HEAD` 变化、标签内容被替换），或已应用更新的结果时，丢弃该结果。
-            if view.source.is_some_and(|s| s >= done.revision) || view.old.text != done.old {
+            // 比较期间左侧已变化（`HEAD` 变化、标签内容被替换）、缩进启发式开关已变，或已应用
+            // 更新的结果时，丢弃该结果。
+            if view.source.is_some_and(|s| s >= done.revision)
+                || view.old.text != done.old
+                || done.compared.indent_heuristic() != view.indent_heuristic()
+            {
                 continue;
             }
             view.apply(done.new, done.compared);
@@ -837,11 +877,8 @@ impl App {
     fn in_diff_source<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
         let index = self.editor.active?;
         let view = self.editor.documents[index].diff.as_deref()?;
-        if !view.editing {
-            return None;
-        }
         let id = self.editor.documents[index].id;
-        let path = view.new.path.clone()?;
+        let path = view.editing_path()?.to_owned();
         let source = self.diff_source(&path, true)?;
         // 编辑后光标不一定仍在跳转到的那一段，因此清除当前段标记。
         if let Some(view) = self.editor.documents[index].diff.as_deref_mut() {
@@ -871,12 +908,15 @@ impl App {
         let resizing = self.text_width_changing();
         let (editor, cell) = (self.layout.editor, self.metrics.cell);
         let line_height = self.fonts.line_height;
+        let controls = self.render_control_characters();
         let Some(doc) = self.editor.active_mut() else {
             return false;
         };
         let Some(view) = doc.diff.as_deref_mut() else {
             return false;
         };
+        view.set_render_controls(controls);
+        view.set_advance(self.metrics.advance);
         if resizing && wrap && view.is_wrapping() {
             return true;
         }
@@ -912,29 +952,28 @@ impl App {
             return;
         };
         let tab_width = self.editor.active_tab_width();
-        let path = self.editor.documents[index]
-            .diff
-            .as_deref()
-            .and_then(|v| v.new.path.clone());
-        let (caret_col, caret_cell) = path
+        let view = self.editor.documents[index].diff.as_deref();
+        let side = view.and_then(|v| v.editing).unwrap_or(RIGHT);
+        let path = view.and_then(DiffView::editing_path).map(Path::to_owned);
+        let (caret_col, caret_units) = path
             .and_then(|p| self.diff_source(&p, false))
             .map(|s| {
                 let doc = &self.editor.documents[s];
                 let (line, col) = doc.text().pos_to_line_col(doc.selection.head);
-                (col, doc.col_to_cell(line, col, tab_width))
+                (col, doc.col_to_x(line, col, tab_width))
             })
             .unwrap_or((0, 0));
-        self.diff_scroll_to(index, RIGHT, (line, caret_col), caret_cell);
+        self.diff_scroll_to(index, side, (line, caret_col), caret_units);
     }
 
     /// 滚动标签 `index` 中的差异，使第 `side` 侧（行，列）处的光标可见；所在行被折叠时先
-    /// 展开。`caret_cell` 是光标所在的显示列。
+    /// 展开。`caret_units` 是光标的行内定点位置。
     fn diff_scroll_to(
         &mut self,
         index: usize,
         side: usize,
         (line, caret_col): (usize, usize),
-        caret_cell: usize,
+        caret_units: usize,
     ) {
         let visible = self.visible_lines().saturating_sub(2).max(1);
         let cell = self.metrics.cell;
@@ -980,7 +1019,7 @@ impl App {
         let x = if wrapping {
             doc.scroll_x
         } else {
-            caret_cell as f32 * cell
+            self.metrics.text_x(0.0).x(caret_units)
         };
         if x < doc.scroll_x {
             doc.scroll_x = (x - cell * 4.0).max(0.0);
@@ -988,19 +1027,6 @@ impl App {
             doc.scroll_x = x - width + cell * 6.0;
         }
         self.clamp_scroll();
-    }
-
-    /// 在差异标签中执行查找 `f`，查找范围是右侧的工作区文件。
-    ///
-    /// 查找转给右侧文档执行，光标放到右侧，跳到的匹配即右侧的选区，差异随之滚动。
-    ///
-    /// 右侧不可编辑时（文件已删除，或比较的不是 Git 差异）返回 `None` 且不做任何改动。
-    pub(super) fn in_diff_search<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> Option<R> {
-        let view = self.editor.active_mut()?.diff.as_deref_mut()?;
-        view.new.path.as_ref()?;
-        view.editing = true;
-        view.read_selection = None;
-        self.in_diff_source(f)
     }
 
     /// 当前标签是否为差异。
@@ -1101,7 +1127,7 @@ impl App {
         let Some(view) = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut()) else {
             return;
         };
-        view.editing = source.is_some();
+        view.editing = source.map(|_| RIGHT);
         view.read_selection = None;
         if source.is_none() {
             let (side, line) = if view.new.text.len_chars() > 0 {
@@ -1140,14 +1166,42 @@ impl App {
         self.clamp_scroll();
         self.request_redraw();
     }
+
+    /// 切换差异缩进启发式（`editor.diffIndentHeuristic`）：更新所有已打开的差异标签、
+    /// 合并差异视图和三栏合并视图的对齐结果。
+    pub(in crate::app) fn apply_diff_indent_heuristic(&mut self) {
+        let on = self.config.diff_indent_heuristic != Some(false);
+        self.editor.diff_indent_heuristic = on;
+        for doc in &mut self.editor.documents {
+            if let Some(view) = doc.diff.as_deref_mut() {
+                view.set_indent_heuristic(on);
+            }
+        }
+        self.apply_combined_indent_heuristic(on);
+        self.git.changes.recompute_marks();
+        if let Some(panes) = self.git.merge.panes.as_mut() {
+            panes.aligned = None;
+            panes.aligning = None;
+        }
+        self.relayout();
+        self.clamp_scroll();
+        self.request_redraw();
+    }
 }
 
-/// 按键 `key` 是否修改文字；方向键、翻页键只移动光标，不为此打开文件。
-pub(crate) fn edits_text(key: &Key) -> bool {
-    matches!(
-        key,
-        Key::Named(NamedKey::Enter | NamedKey::Backspace | NamedKey::Delete | NamedKey::Tab)
-    )
+/// 按键 `event` 是否修改文字：删除键，以及不带 `⌘`、`Ctrl`（`control`）的回车、`Tab` 与键入的
+/// 字符。方向键、翻页键只移动光标，不为此打开文件。
+fn edits_text(event: &super::input::keyboard::EditorKey, control: bool) -> bool {
+    match event.key {
+        Key::Named(NamedKey::Backspace | NamedKey::Delete) => true,
+        Key::Named(NamedKey::Enter | NamedKey::Tab) => !control,
+        _ => {
+            !control
+                && event
+                    .text
+                    .is_some_and(|t| !t.is_empty() && !t.contains(char::is_control))
+        }
+    }
 }
 
 /// 返回右侧（工作区）的标题。
@@ -1191,7 +1245,7 @@ impl DiffHScroll {
             0.0
         } else {
             // 按两侧最长的一行、较窄一侧文字区的宽度限制，末尾留出 8 个字符的空白。
-            let widest = view.widest(tab_width) as f32 * cell;
+            let widest = view.widest_units(tab_width) as f32 * (cell / winc_core::text::SUB as f32);
             (widest - left.w.min(right.w) + DIFF_TEXT_PAD + cell * 8.0).max(0.0)
         };
         let right = Rect::new(
@@ -1222,8 +1276,11 @@ impl App {
         diff_parts(self.layout.editor, view, self.metrics.cell, share)
     }
 
-    /// 返回当前差异标签的横向滚动范围和轨道；当前标签不是差异时返回 `None`。
+    /// 返回当前差异标签或合并差异的横向滚动范围和轨道；当前标签两者都不是时返回 `None`。
     pub(crate) fn diff_hscroll(&self) -> Option<DiffHScroll> {
+        if let Some(bars) = self.combined_hscroll() {
+            return Some(bars);
+        }
         let view = self.editor.active()?.diff.as_deref()?;
         let parts = self.diff_parts(view);
         let tab_width = self.editor.active_tab_width();
@@ -1260,7 +1317,12 @@ pub(crate) fn diff_parts(area: Rect, view: &DiffView, cell: f32, share: Option<f
         files_w,
         (area.bottom() - banner.bottom()).max(0.0),
     );
-    let editor = Rect::new(area.x + files_w, area.y, area.w - files_w, area.h);
+    let editor = Rect::new(
+        area.x + files_w,
+        area.y,
+        (area.w - files_w).max(0.0),
+        area.h,
+    );
     let header = Rect::new(editor.x, banner.bottom(), editor.w, DIFF_HEADER);
     let body = Rect::new(
         editor.x,
@@ -1268,6 +1330,9 @@ pub(crate) fn diff_parts(area: Rect, view: &DiffView, cell: f32, share: Option<f
         editor.w,
         (editor.bottom() - header.bottom()).max(0.0),
     );
+    if view.image.is_some() {
+        return image::parts(banner, files, full, header, body);
+    }
     let lines = view.old.text.len_lines().max(view.new.text.len_lines());
     let digits = lines.to_string().len().max(2) as f32;
     let gutter_w = (digits * cell + 2.0 * DIFF_GUTTER_PAD).round();
@@ -1360,14 +1425,14 @@ pub(crate) fn diff_parts(area: Rect, view: &DiffView, cell: f32, share: Option<f
         body,
         panes: [
             DiffPane {
-                rect: column(editor.x, left_blame.right() - editor.x),
+                rect: column(editor.x, (left_blame.right() - editor.x).max(0.0)),
                 gutter: left_gutter,
                 number_end: left_gutter.right() - inner_pad,
                 blame: left_blame,
                 text: left_text,
             },
             DiffPane {
-                rect: column(right_blame.x, editor.right() - right_blame.x),
+                rect: column(right_blame.x, (editor.right() - right_blame.x).max(0.0)),
                 gutter: right_gutter,
                 number_end: right_gutter.right() - DIFF_SPLIT_NUMBER_GAP,
                 blame: right_blame,
@@ -1390,7 +1455,11 @@ pub(crate) fn diff_parts(area: Rect, view: &DiffView, cell: f32, share: Option<f
 /// 差异能否按段替换：两个文件的比较可以互相复制，Git 差异的右侧是工作区的文件且左侧不为空
 /// （新文件替换会清空整个文件）时可以用左侧替换右侧。
 pub(crate) fn replaces_hunks(view: &DiffView) -> bool {
-    view.file_pair.is_some() || view.new.path.is_some() && view.old.text.len_chars() != 0
+    if view.file_pair.is_some() {
+        !view.old.missing && !view.new.missing
+    } else {
+        view.new.path.is_some() && view.old.text.len_chars() != 0
+    }
 }
 
 /// 差异视图的界面状态：切换、定位时的过渡，以及后台的重新比较。
@@ -1411,6 +1480,8 @@ pub struct DiffState {
     pub(crate) rediff: RediffState,
     /// 等右侧的远端文档读好后再替换的改动：差异标签、文件路径和改动的序号。
     pub(crate) revert_after_load: Option<(DocumentId, std::path::PathBuf, usize)>,
+    /// 右侧的远端文档读好前输入的文字：差异标签、文件路径和文字。
+    pub(crate) type_after_load: Option<(DocumentId, std::path::PathBuf, String)>,
 }
 
 /// 返回差异 `view` 中各处改动的键和在左侧的行区间，按块勾选时据此识别各处改动。

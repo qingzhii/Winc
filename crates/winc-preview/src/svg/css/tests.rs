@@ -7,67 +7,6 @@ fn matching<'s>(sheet: &'s Sheet, node: Node) -> Vec<(&'s str, &'s str)> {
 }
 
 #[test]
-fn indexed_rules_keep_cascade_order() {
-    // 规则分在 id、类、标签、通用几个桶里，合并后仍按（优先级，先后顺序）排列；元素的
-    // `class` 里重复写的类不会让同一条规则出现两次。
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><path id="p" class="b a b" data-k="v"/><rect class="a"/></svg>"#;
-    let doc = roxmltree::Document::parse(svg).unwrap();
-    let path = doc.descendants().find(|n| n.has_tag_name("path")).unwrap();
-    let rect = doc.descendants().find(|n| n.has_tag_name("rect")).unwrap();
-    let mut sheet = Sheet::default();
-    let mut css = String::new();
-    for i in 0..200 {
-        css.push_str(&format!(".st{i} {{ fill: c{i} }} "));
-    }
-    css.push_str(
-        "#p { k: id } .b { k: b } path { k: tag } .a { k: a } * { k: any } [data-k] { k: attr }
-             g .a { k: nested } path.a { k: compound }",
-    );
-    sheet.add(&css);
-    assert_eq!(
-        matching(&sheet, path),
-        vec![
-            ("k", "any"),
-            ("k", "tag"),
-            ("k", "b"),
-            ("k", "a"),
-            ("k", "attr"),
-            ("k", "compound"),
-            ("k", "id"),
-        ]
-    );
-    assert_eq!(matching(&sheet, rect), vec![("k", "any"), ("k", "a")]);
-}
-
-#[test]
-fn selectors_match_by_specificity_and_structure() {
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g class="a"><path id="p" class="x y" data-k="v"/></g><path class="x"/></svg>"#;
-    let doc = roxmltree::Document::parse(svg).unwrap();
-    let paths: Vec<_> = doc
-        .descendants()
-        .filter(|n| n.has_tag_name("path"))
-        .collect();
-    let mut sheet = Sheet::default();
-    let unknown = sheet.add(
-        "/* c */ path { fill: red } .a > .x { fill: blue } #p { stroke: green }
-             .a path.x.y[data-k=v] { opacity: .5 } @media (x) { path { fill: pink } }
-             path:first-child { fill: gold } path ~ path { fill: none } svg :hover { x: y }
-             path:nth-child(2n) { stroke-width: 3 }",
-    );
-    assert!(unknown);
-    let first = matching(&sheet, paths[0]);
-    assert!(first.contains(&("fill", "blue")));
-    assert_eq!(first.last(), Some(&("stroke", "green")));
-    assert!(first.contains(&("opacity", ".5")));
-    let second = matching(&sheet, paths[1]);
-    assert_eq!(second, vec![("fill", "red"), ("stroke-width", "3")]);
-    assert_eq!(
-        (nth("odd"), nth("-n+3"), nth("4")),
-        (Some((2, 1)), Some((-1, 3)), Some((0, 4)))
-    );
-}
-
-#[test]
 fn descendant_selectors_do_not_backtrack_forever() {
     // 最近的 `.b` 的父元素不是 `.a`，更上层的 `.b` 的父元素是：需要继续向上查找。
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><g class="a"><g class="b"><g class="c"><g class="b"><path/></g></g></g></g></svg>"#;

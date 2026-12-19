@@ -89,11 +89,21 @@ pub(super) struct Original {
     pub(super) crlf: bool,
     /// 最长一行的字节数（不含 `\n`）。
     pub(super) longest_line: u64,
+    /// 建索引时内容开头的最多 4 KiB。
+    ///
+    /// `tail` 只能发现末尾未变，当文件被整个重写且新内容的末尾恰好与旧内容相同时，`tail`
+    /// 仍然匹配，但行索引已经失效。同时核对开头可排除这种情况：整个重写后开头通常也不同；
+    /// 文件大于 8 KiB 时开头和末尾合计覆盖 8 KiB，更难以同时伪造。
+    pub(super) head: Vec<u8>,
     /// 建索引时内容末尾的最多 4 KiB。
     ///
     /// 发现外部修改时文件已经改变，`Original` 里只剩当时的行索引。`grow` 用这份记录确认
     /// 原有的末尾没有变动；重新读取文件得到的已是修改后的内容，无法用于比较。
     pub(super) tail: Vec<u8>,
+    /// 最近换算过的字符位置：字符偏移到（字节偏移，所在行号），见 [`MEMO_CAP`]。
+    ///
+    /// 原文的内容不变，这些位置就一直有效：末尾追加的内容不改变已有字符的位置。
+    memo: Mutex<std::collections::BTreeMap<u64, (u64, u64)>>,
 }
 
 /// 一段内容的扫描结果。
@@ -127,9 +137,20 @@ impl Original {
             mirror: self.mirror.as_ref().map(Mirror::try_clone).transpose()?,
             checkpoints: self.checkpoints.clone(),
             marks: self.marks.clone(),
+            head: self.head.clone(),
             tail: self.tail.clone(),
+            memo: Mutex::default(),
             ..*self
         })
+    }
+
+    /// 记下第 `char` 个字符在（字节偏移 `byte`，所在行号 `line`）。
+    fn remember(&self, char: u64, byte: u64, line: u64) {
+        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if memo.len() >= MEMO_CAP {
+            memo.clear();
+        }
+        memo.insert(char, (byte, line));
     }
 
     /// 原文实际所在的文件：远端的原文是远端的文件，否则是 `file`。
@@ -137,6 +158,19 @@ impl Original {
         self.mirror
             .as_ref()
             .map_or(&self.file, |mirror| &mirror.remote)
+    }
+
+    /// 原有内容的开头（最多 4 KiB）是否与建索引时记录的 `head` 相同；远端的原文与远端的文件
+    /// 比较。
+    ///
+    /// 与 [`tail_intact`] 配合使用：仅核对末尾时，整体重写但末尾恰好相同的文件无法发现；
+    /// 同时核对开头，可排除这种情况，避免对失效的行索引继续使用。
+    pub(super) fn head_intact(&self) -> bool {
+        let check = self.head.len();
+        let mut now = vec![0; check];
+        self.source()
+            .read_full(self.base, &mut now)
+            .is_ok_and(|n| n == check && now == self.head)
     }
 
     /// 原有内容的末尾（最多 4 KiB）是否与建索引时记录的 `tail` 相同；远端的原文与远端的文件
@@ -173,7 +207,9 @@ impl Original {
             utf8: true,
             crlf: false,
             longest_line: 0,
+            head: Vec::new(),
             tail: Vec::new(),
+            memo: Mutex::default(),
         };
         original.index(workers, progress)?;
         Ok(original)
@@ -182,6 +218,7 @@ impl Original {
     /// 把内容切成约 `count` 段并行扫描，再按顺序合并各段的检查点。
     fn index(&mut self, count: u64, progress: Option<&ReadProgress>) -> io::Result<()> {
         let bounds = segment_bounds(&self.file, self.base, self.len, count)?;
+        let stride = CheckpointStride::for_len(self.len);
 
         // 每段使用一个后台线程；线程不能借用 `self.file`，因此克隆文件句柄后以 `Arc` 共享。
         let file = Arc::new(self.file.try_clone()?);
@@ -189,7 +226,14 @@ impl Original {
         let bounds: Arc<[u64]> = bounds.into();
         let progress = progress.cloned();
         let segments = crate::background::split(parts, parts, move |i| {
-            scan_segment(&file, base, bounds[i], bounds[i + 1], progress.as_ref())
+            scan_segment(
+                &file,
+                base,
+                bounds[i],
+                bounds[i + 1],
+                stride,
+                progress.as_ref(),
+            )
         })
         .into_iter()
         .collect::<io::Result<Vec<_>>>()?;
@@ -215,8 +259,12 @@ impl Original {
 
         self.crlf = segments.iter().find_map(|s| s.first_crlf).unwrap_or(false);
         self.len = segments.last().map_or(0, |s| s.end);
-        // 记录内容末尾的最多 4 KiB，供 `grow` 与文件当前的末尾比较。
+        // 记录内容开头和末尾的最多 4 KiB，供 `grow` 与文件当前的内容比较。
         let check = self.len.min(4 << 10) as usize;
+        let mut head = vec![0; check];
+        if self.file.read_full(self.base, &mut head).is_ok() {
+            self.head = head;
+        }
         let mut tail = vec![0; check];
         if self
             .file
@@ -306,28 +354,37 @@ impl Original {
         {
             at = mark;
         }
+        // 记住的位置比检查点更近时从它开始；每帧换算同样的位置，往往正好命中。
+        let near = (self.memo.lock().unwrap_or_else(PoisonError::into_inner))
+            .range(..=char)
+            .next_back()
+            .map(|(&char, &(byte, line))| Checkpoint { line, byte, char });
+        if let Some(near) = near.filter(|near| near.byte > at.byte) {
+            at = near;
+        }
         let mut buf = [0u8; PROBE];
 
         while at.char < char {
-            let chunk = self.read_aligned(at.byte, &mut buf);
+            let need = usize::try_from(char - at.char).unwrap_or(usize::MAX);
+            // 目标通常离检查点不远：只读装得下这些字符的字节，不必读满整块再校验。
+            let want = need.saturating_mul(4).clamp(MIN_LOCATE_READ, PROBE);
+            let chunk = self.read_aligned(at.byte, &mut buf[..want]);
 
             if chunk.is_empty() {
                 break;
             }
 
-            let need = (char - at.char) as usize;
-            let chars = char_count(chunk) as usize;
-            let take = if chars > need {
-                byte_of_char(chunk, need)
-            } else {
-                chunk.len()
-            };
+            let (take, chars) = take_chars(chunk, need);
 
             at.line += memchr::memchr_iter(b'\n', &chunk[..take]).count() as u64;
-            at.char += need.min(chars) as u64;
+            at.char += chars as u64;
             at.byte += take as u64;
         }
 
+        // 文件被截短而没有到达目标时，位置不可靠，不记。
+        if at.char == char {
+            self.remember(char, at.byte, at.line);
+        }
         (at.byte, at.line)
     }
 }
@@ -349,7 +406,7 @@ fn segment_bounds(file: &Handle, base: u64, len: u64, count: u64) -> io::Result<
 
     for k in 1..count {
         let last = *bounds.last().expect("至少有起点");
-        let mut at = (len * k / count).max(last);
+        let mut at = (((u128::from(len) * u128::from(k)) / u128::from(count)) as u64).max(last);
 
         while at < len {
             let n = file.read_full(base + at, &mut buf[..(len - at).min(PROBE as u64) as usize])?;
@@ -376,6 +433,26 @@ fn segment_bounds(file: &Handle, base: u64, len: u64, count: u64) -> io::Result<
     Ok(bounds)
 }
 
+/// 检查点步长：4 GiB 以内保持默认 4 KiB / 64 KiB，超大文件按大小自适应放大，
+/// 把检查点内存控制在约 24 MiB 以内（1M 条 × 24 B）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CheckpointStride {
+    min_bytes: u64,
+    max_bytes: u64,
+}
+
+impl CheckpointStride {
+    pub(super) fn for_len(len: u64) -> Self {
+        const MAX_CHECKPOINTS: u64 = 1 << 20;
+        let min_bytes = (len / MAX_CHECKPOINTS).max(CHECKPOINT_MIN_BYTES);
+        let max_bytes = min_bytes.saturating_mul(16).max(CHECKPOINT_BYTES);
+        Self {
+            min_bytes,
+            max_bytes,
+        }
+    }
+}
+
 /// 扫描内容中 `from..to`（字节偏移）这一段：设置检查点、统计换行和字符、找出最长的行、校验 UTF-8。
 ///
 /// `from` 必须是行首。
@@ -384,10 +461,11 @@ pub(super) fn scan_segment(
     base: u64,
     from: u64,
     to: u64,
+    stride: CheckpointStride,
     progress: Option<&ReadProgress>,
 ) -> io::Result<Segment> {
-    // 相邻检查点至少相距 `CHECKPOINT_MIN_BYTES`，个数不超过这个上界：一次分配到位，不扩容。
-    let mut checkpoints = Vec::with_capacity(((to - from) / CHECKPOINT_MIN_BYTES) as usize + 1);
+    // 相邻检查点至少相距 `stride.min_bytes`，个数不超过这个上界：一次分配到位，不扩容。
+    let mut checkpoints = Vec::with_capacity(((to - from) / stride.min_bytes) as usize + 1);
     let mut last = Checkpoint {
         line: 0,
         byte: from,
@@ -458,9 +536,8 @@ pub(super) fn scan_segment(
                 line_start = at + 1;
 
                 let bytes = line_start - last.byte;
-                if (segment.newlines - last.line >= CHECKPOINT_LINES
-                    && bytes >= CHECKPOINT_MIN_BYTES)
-                    || bytes >= CHECKPOINT_BYTES
+                if (segment.newlines - last.line >= CHECKPOINT_LINES && bytes >= stride.min_bytes)
+                    || bytes >= stride.max_bytes
                 {
                     segment.chars += count(&chunk[counted..=i]);
                     counted = i + 1;
@@ -479,12 +556,12 @@ pub(super) fn scan_segment(
                 progress.add(take as u64);
             }
 
-            // 块尾位于一行中间，且距这一行最近的记录已超过 `CHECKPOINT_BYTES`：在块尾记录位置。
+            // 块尾位于一行中间，且距这一行最近的记录已超过 `stride.max_bytes`：在块尾记录位置。
             let recorded = segment
                 .marks
                 .last()
                 .map_or(last.byte, |m| m.byte.max(last.byte));
-            if segment.end > line_start && segment.end - recorded >= CHECKPOINT_BYTES {
+            if segment.end > line_start && segment.end - recorded >= stride.max_bytes {
                 segment.marks.push(Checkpoint {
                     line: segment.newlines,
                     byte: segment.end,

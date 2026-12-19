@@ -6,16 +6,16 @@
 
 use ropey::RopeSlice;
 
-use crate::text::{Behind, GapCursor, Gaps, char_cells};
+use crate::text::{Behind, CellRule, GapCursor, Gaps, SUB, char_cells, control_label};
 
 /// 一行断开后的各段起止：后续各段的起始位置，以及后续各段的缩进宽度。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Breaks {
     /// 第二段起各段的开头（行内的字符序号，从 0 起），严格递增。
     pub starts: Vec<usize>,
-    /// 后续各段的缩进宽度（显示列）。
+    /// 后续各段的缩进宽度（定点单位）。
     pub indent: usize,
-    /// 第一段的缩进宽度（显示列）：整行的结果为 0；只含一行中部若干段的结果（见
+    /// 第一段的定点缩进宽度，整行为 0，行中窗口（见
     /// [`breaks_from`]）为 `indent`。
     pub head: usize,
 }
@@ -54,6 +54,11 @@ impl Breaks {
 
     /// 返回第 `row` 段开头的缩进宽度（显示列）。
     pub fn indent_of(&self, row: usize) -> usize {
+        self.indent_units(row) / SUB
+    }
+
+    /// 返回指定段开头的定点缩进宽度。
+    pub fn indent_units(&self, row: usize) -> usize {
         if row == 0 { self.head } else { self.indent }
     }
 }
@@ -66,14 +71,13 @@ const MAX_INDENT_SHARE: usize = 2;
 
 /// 按 `width` 个显示列把 `chars` 断开，返回分段结果。
 ///
-/// `chars` 是该行的字符（不含换行符），`width` 小于 1 时按 1 处理，
-/// `tab_width` 是制表位宽度（显示列）。
+/// `chars` 是该行的字符（不含换行符），`width` 小于 1 时按 1 处理，`rule` 给出列宽规则。
 ///
 /// # Panics
 ///
-/// `chars` 含制表符且 `tab_width` 为 0 时 panic。
-pub fn breaks(chars: &[char], width: usize, tab_width: usize) -> Breaks {
-    breaks_gapped(chars, width, tab_width, Gaps::NONE)
+/// `chars` 含制表符且 `rule.tab_width` 为 0 时 panic。
+pub fn breaks(chars: &[char], width: usize, rule: impl Into<CellRule>) -> Breaks {
+    breaks_gapped(chars, width, rule, Gaps::NONE)
 }
 
 /// 同 [`breaks`]，各字符之前另有虚拟宽度 `gaps`（见 [`Gaps`]）：虚拟内容与其后的字符在同一段。
@@ -82,17 +86,23 @@ pub fn breaks(chars: &[char], width: usize, tab_width: usize) -> Breaks {
 ///
 /// # Panics
 ///
-/// `chars` 含制表符且 `tab_width` 为 0 时 panic。
-pub fn breaks_gapped(chars: &[char], width: usize, tab_width: usize, gaps: Gaps<'_>) -> Breaks {
-    let width = width.max(1);
+/// `chars` 含制表符且 `rule.tab_width` 为 0 时 panic。
+pub fn breaks_gapped(
+    chars: &[char],
+    width: usize,
+    rule: impl Into<CellRule>,
+    gaps: Gaps<'_>,
+) -> Breaks {
+    let rule = rule.into();
+    let width = width.max(1).saturating_mul(SUB);
     // 整行放得下时无需分段，返回 `Breaks::default()`（缩进记为 0）。调用方通常已测量过行宽，
     // 此处仍测量到超出行宽为止，使结果不依赖调用方的判断；该测量的代价不超过一段的宽度。
     let mut total = 0;
     let mut behind = Behind::default();
     let mut cursor = GapCursor::new(gaps, 0);
     for (i, &c) in chars.iter().enumerate() {
-        total += cursor.at(i);
-        total += behind.cells(c, total, tab_width);
+        total += cursor.at(i) * SUB;
+        total += behind.units(c, total, rule);
         if total > width {
             break;
         }
@@ -104,9 +114,10 @@ pub fn breaks_gapped(chars: &[char], width: usize, tab_width: usize, gaps: Gaps<
     let lead = chars.iter().take_while(|&&c| c == ' ' || c == '\t').count();
     let lead_cells = chars[..lead]
         .iter()
-        .fold(0, |cell, &c| cell + char_cells(c, cell, tab_width));
-    let indent = if lead_cells * MAX_INDENT_SHARE <= width {
-        lead_cells
+        .fold(0, |cell, &c| cell + char_cells(c, cell, rule));
+    let lead_units = lead_cells * SUB;
+    let indent = if lead_units * MAX_INDENT_SHARE <= width {
+        lead_units
     } else {
         0
     };
@@ -116,37 +127,48 @@ pub fn breaks_gapped(chars: &[char], width: usize, tab_width: usize, gaps: Gaps<
         indent,
         head: 0,
     };
-    cut_rows(chars, Some(lead), (width, tab_width), gaps, &mut out);
+    cut_rows(chars, Some(lead), (width, rule), gaps, &mut out);
     out
 }
 
 /// 按 `width` 个显示列把一行中部的字符 `chars` 断开，返回分段结果，位置相对 `chars` 的开头。
 ///
-/// `chars` 从该行某个后续段的开头起，各段都按 `indent` 个显示列缩进。`chars` 在该行的某个断点
+/// `chars` 从该行某个后续段的开头起，各段都按 `indent` 个定点单位缩进。`chars` 在该行的某个断点
 /// 或行尾结束时，结果与对整行调用 [`breaks`] 所得的对应部分相同：每段的断点只取决于该段开头
 /// 之后的字符。长行因此可以只计算屏幕上可见的若干段，不必从行首断起。
 ///
 /// # Panics
 ///
-/// `chars` 含制表符且 `tab_width` 为 0 时 panic。
-pub fn breaks_from(chars: &[char], width: usize, tab_width: usize, indent: usize) -> Breaks {
+/// `chars` 含制表符且 `rule.tab_width` 为 0 时 panic。
+pub fn breaks_from(
+    chars: &[char],
+    width: usize,
+    rule: impl Into<CellRule>,
+    indent: usize,
+) -> Breaks {
     let mut out = Breaks {
         starts: Vec::new(),
         indent,
         head: indent,
     };
-    cut_rows(chars, None, (width.max(1), tab_width), Gaps::NONE, &mut out);
+    cut_rows(
+        chars,
+        None,
+        (width.max(1).saturating_mul(SUB), rule.into()),
+        Gaps::NONE,
+        &mut out,
+    );
     out
 }
 
-/// 从 `chars` 的开头起逐段断开，断点追加到 `out.starts`；`(width, tab_width)` 为行宽与制表位
-/// 宽度，`gaps` 为各字符之前的虚拟宽度。
+/// 从 `chars` 的开头起逐段断开，断点追加到 `out.starts`；`(width, rule)` 为行宽与列宽规则，
+/// `gaps` 为各字符之前的虚拟宽度。
 ///
 /// `lead` 是行首缩进的字符数，表示 `chars` 从行首起；为 `None` 时 `chars` 从某个后续段的开头起。
 fn cut_rows(
     chars: &[char],
     lead: Option<usize>,
-    (width, tab_width): (usize, usize),
+    (width, rule): (usize, CellRule),
     gaps: Gaps<'_>,
     out: &mut Breaks,
 ) {
@@ -158,14 +180,14 @@ fn cut_rows(
             _ => (out.indent, None),
         };
         let cut = if gaps.is_empty() {
-            row_cut(&chars[start..], offset, lead, width, tab_width)
+            row_cut(&chars[start..], offset, lead, width, rule)
         } else {
             let rest = Spaced {
                 chars: &chars[start..],
                 gaps,
                 offset: start,
             };
-            row_cut(&rest, offset, lead, width, tab_width)
+            row_cut(&rest, offset, lead, width, rule)
         };
         let cut = match cut {
             RowCut::Rest => break,
@@ -185,7 +207,7 @@ fn cut_rows(
 }
 
 /// 按 `width` 个显示列把一行文字 `text` 断开，对第二段起每一段开头的字符序号（行内，从 0 起）
-/// 依次调用 `each`，返回后续各段的缩进宽度（显示列）。
+/// 依次调用 `each`，返回后续各段的缩进宽度（定点单位）。
 ///
 /// 断点和缩进与 [`breaks`] 的结果相同，但不为整行建立字符表：每段只查看段首之后约一个行宽
 /// 的内容，全是 ASCII 字符时按字节计算。用于只需段数和少数断点的场合，
@@ -193,20 +215,21 @@ fn cut_rows(
 ///
 /// # Panics
 ///
-/// `text` 含制表符且 `tab_width` 为 0 时 panic。
+/// `text` 含制表符且 `rule.tab_width` 为 0 时 panic。
 pub fn each_break(
     text: &str,
     width: usize,
-    tab_width: usize,
+    rule: impl Into<CellRule>,
     mut each: impl FnMut(usize),
 ) -> usize {
-    let width = width.max(1);
+    let rule = rule.into();
+    let width = width.max(1).saturating_mul(SUB);
     let bytes = text.as_bytes();
     // 整行放得下时没有断点，缩进记为 0，与 `breaks` 相同。
     let mut total = 0;
     let mut behind = Behind::default();
     for c in text.chars() {
-        total += behind.cells(c, total, tab_width);
+        total += behind.units(c, total, rule);
         if total > width {
             break;
         }
@@ -217,11 +240,12 @@ pub fn each_break(
 
     let blank = |b: &&u8| matches!(**b, b' ' | b'\t');
     let lead = bytes.iter().take_while(blank).count();
-    let lead_cells = bytes[..lead].iter().fold(0, |cell, &b| {
-        cell + char_cells(char::from(b), cell, tab_width)
-    });
-    let indent = if lead_cells * MAX_INDENT_SHARE <= width {
-        lead_cells
+    let lead_cells = bytes[..lead]
+        .iter()
+        .fold(0, |cell, &b| cell + char_cells(char::from(b), cell, rule));
+    let lead_units = lead_cells * SUB;
+    let indent = if lead_units * MAX_INDENT_SHARE <= width {
+        lead_units
     } else {
         0
     };
@@ -234,18 +258,18 @@ pub fn each_break(
             0 => (0, Some(lead)),
             _ => (indent, None),
         };
-        // 一段最多容纳 `width` 个有宽度的字符，查看 `width + 1` 个字符通常足以确定断点；
+        // 按每个字符占一格估算窗口，额外读取一个字符以确定断点。
         // 段内含不占宽度的字符时可能不足，此时加倍后重试。
-        let mut want = width + 1;
+        let mut want = width / SUB + 1;
         let (chars, len, cut) = loop {
             let end = (at + want).min(bytes.len());
             let (cut, len, whole) = if bytes[at..end].is_ascii() {
-                let cut = row_cut(&Ascii(&bytes[at..end]), offset, lead, width, tab_width);
+                let cut = row_cut(&Ascii(&bytes[at..end]), offset, lead, width, rule);
                 (cut, None, end == bytes.len())
             } else {
                 window.clear();
                 window.extend(text[at..].chars().take(want));
-                let cut = row_cut(&window[..], offset, lead, width, tab_width);
+                let cut = row_cut(&window[..], offset, lead, width, rule);
                 (cut, Some(&window), window.len() < want)
             };
             let chars = match cut {
@@ -279,10 +303,10 @@ trait RowChars {
     fn len(&self) -> usize;
     /// 第 `i` 个字符。
     fn at(&self, i: usize) -> char;
-    /// 第 `i` 个字符从显示列 `cell` 起占的显示列数；emoji 序列中的字符按它前面的两个字符计。
-    fn cells(&self, i: usize, cell: usize, tab_width: usize) -> usize {
+    /// 返回字符从定点位置起占用的宽度，计入所属的表情序列。
+    fn units(&self, i: usize, cell: usize, rule: CellRule) -> usize {
         let back = |n: usize| i.checked_sub(n).map(|k| self.at(k));
-        Behind::after(back(2), back(1)).cells(self.at(i), cell, tab_width)
+        Behind::after(back(2), back(1)).units(self.at(i), cell, rule)
     }
 }
 
@@ -315,10 +339,10 @@ impl RowChars for Spaced<'_> {
         self.chars[i]
     }
 
-    /// 虚拟宽度加上字符本身从虚拟内容之后起占的显示列数。
-    fn cells(&self, i: usize, cell: usize, tab_width: usize) -> usize {
-        let gap = self.gaps.at(self.offset + i);
-        gap + self.chars.cells(i, cell + gap, tab_width)
+    /// 先计入虚拟宽度，再从新位置计算字符的定点宽度。
+    fn units(&self, i: usize, cell: usize, rule: CellRule) -> usize {
+        let gap = self.gaps.at(self.offset + i) * SUB;
+        gap + self.chars.units(i, cell + gap, rule)
     }
 }
 
@@ -334,12 +358,15 @@ impl RowChars for Ascii<'_> {
         char::from(self.0[i])
     }
 
-    /// 与 [`char_cells`] 的结果相同（见测试 `ascii_cells_match_char_cells`）：可打印字符占
-    /// 1 个显示列，控制字符不占宽度，不必查 Unicode 宽度表。
-    fn cells(&self, i: usize, cell: usize, tab_width: usize) -> usize {
+    /// 可打印字符占一格，控制字符按标签计宽。
+    fn units(&self, i: usize, cell: usize, rule: CellRule) -> usize {
         match self.0[i] {
-            b'\t' => tab_width - cell % tab_width,
-            0x20..=0x7e => 1,
+            b'\t' => {
+                let stop = rule.tab_width * SUB;
+                stop - cell % stop
+            }
+            0x20..=0x7e => SUB,
+            b if rule.controls => control_label(char::from(b)).map_or(0, str::len) * SUB,
             _ => 0,
         }
     }
@@ -364,13 +391,13 @@ fn row_cut<C: RowChars + ?Sized>(
     offset: usize,
     lead: Option<usize>,
     width: usize,
-    tab_width: usize,
+    rule: CellRule,
 ) -> RowCut {
     // 向后测量到放不下的字符为止，`fits` 记录放得下的最后位置；
     // 回退查找断点时从 `fits` 开始，无需重新计算宽度。
     let (mut cell, mut end, mut fits) = (offset, 0, 0);
     while end < chars.len() {
-        let w = chars.cells(end, cell, tab_width);
+        let w = chars.units(end, cell, rule);
         // 每段至少放一个字符，否则行宽小于该字符的宽度时无法前进。
         if cell + w > width && end > 0 {
             break;
@@ -457,7 +484,7 @@ fn is_wide(c: char) -> bool {
 /// 是否为不能放在一行开头的字符（行首禁则），即不能断在该字符之前。
 ///
 /// 依据中文排版的避头尾规则：收尾标点、后引号、后括号不能出现在行首；小假名同理。
-fn no_line_start(c: char) -> bool {
+pub fn no_line_start(c: char) -> bool {
     matches!(
         c,
         '，' | '。'
@@ -499,7 +526,7 @@ fn no_line_start(c: char) -> bool {
 /// 是否为不能放在一行末尾的字符（行尾禁则），即不能断在该字符之后。
 ///
 /// 依据中文排版的避头尾规则：开引号、开括号不能留在行末。
-fn no_line_end(c: char) -> bool {
+pub fn no_line_end(c: char) -> bool {
     matches!(
         c,
         '（' | '【' | '「' | '『' | '《' | '〈' | '“' | '‘' | '(' | '[' | '{' | '$' | '￥' | '#'
@@ -510,8 +537,13 @@ fn no_line_end(c: char) -> bool {
 ///
 /// `chars` 与 `breaks` 对应同一段文字：整行及 [`breaks`] 的结果，或一行中部的若干段及
 /// [`breaks_from`] 的结果。
-pub fn cell_in_row(chars: RopeSlice<'_>, breaks: &Breaks, col: usize, tab_width: usize) -> usize {
-    cell_in_row_gapped(chars, breaks, col, tab_width, Gaps::NONE)
+pub fn cell_in_row(
+    chars: RopeSlice<'_>,
+    breaks: &Breaks,
+    col: usize,
+    rule: impl Into<CellRule>,
+) -> usize {
+    cell_in_row_gapped(chars, breaks, col, rule, Gaps::NONE)
 }
 
 /// 同 [`cell_in_row`]，各字符之前另有虚拟宽度 `gaps`，`breaks` 须为按同一组虚拟宽度断开的结果
@@ -520,20 +552,30 @@ pub fn cell_in_row_gapped(
     chars: RopeSlice<'_>,
     breaks: &Breaks,
     col: usize,
-    tab_width: usize,
+    rule: impl Into<CellRule>,
+    gaps: Gaps<'_>,
+) -> usize {
+    row_units(
+        chars,
+        breaks,
+        col,
+        rule.into().with_advance(super::Advance::GRID),
+        gaps,
+    ) / SUB
+}
+
+/// 返回光标在段内的定点位置，含缩进和先前的虚拟宽度。
+pub fn row_units(
+    chars: RopeSlice<'_>,
+    breaks: &Breaks,
+    col: usize,
+    rule: CellRule,
     gaps: Gaps<'_>,
 ) -> usize {
     let row = breaks.row_of(col);
     let start = breaks.start_of(row);
-    let mut cell = breaks.indent_of(row);
-    // 从段首开始测量，不从行首逐个跳过前面各段的字符：长行靠后的各段每帧都需要测量。
-    let mut behind = Behind::default();
-    let mut cursor = GapCursor::new(gaps, start);
-    for (i, c) in chars.chars_at(start).take(col - start).enumerate() {
-        cell += cursor.at(start + i);
-        cell += behind.cells(c, cell, tab_width);
-    }
-    cell
+    let segment = chars.chars_at(start).take(col - start);
+    super::Units { rule, gaps }.end_units(segment, breaks.indent_units(row), start)
 }
 
 #[cfg(test)]

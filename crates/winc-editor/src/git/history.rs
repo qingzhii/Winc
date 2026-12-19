@@ -2,7 +2,57 @@
 
 use super::*;
 
+/// 按说明或作者筛选时为提交图遍历的历史长度上限（个提交），超出时不画图。
+///
+/// 画图使筛选多遍历两次历史。在 10 万个提交的本机仓库上实测各约 0.3 s，遍历结果每个提交约
+/// 85 字节；取 5 万使额外耗时约 0.3 s。
+const GRAPH_LIMIT: usize = 50_000;
+
+/// 远端仓库的 [`GRAPH_LIMIT`]：遍历结果经连接传回，上限时每次筛选约 0.9 MB。
+const REMOTE_GRAPH_LIMIT: usize = 10_000;
+
 impl Git {
+    /// 日志作者候选，按提交数排序。同名作者用邮箱区分。
+    ///
+    /// # Errors
+    ///
+    /// 命令出错、超时或取消时返回原因。
+    pub fn log_authors(&self, root: &Path, cancel: &Cancel) -> Result<Vec<String>, String> {
+        let mut command = self.command(root);
+        command
+            .args(["shortlog", "-sne"])
+            .args(ALL_REVISIONS)
+            .arg("--");
+        let out = self.run(&mut command, LOG_TIMEOUT, cancel)?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|line| line.split_once('\t').map(|(_, author)| author.to_owned()))
+            .collect())
+    }
+
+    /// 仅从提交树列出文件和目录，不遍历工作区或读取文件。
+    ///
+    /// # Errors
+    ///
+    /// 命令出错、超时或取消时返回原因。
+    pub fn log_paths(&self, root: &Path, cancel: &Cancel) -> Result<Vec<String>, String> {
+        let mut command = self.command(root);
+        command.args(["log", "-1", "--format=%H", "--ignore-missing", "HEAD", "--"]);
+        let head = self.run(&mut command, LOG_TIMEOUT, cancel)?;
+        let head = String::from_utf8_lossy(&head);
+        if head.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut command = self.command(root);
+        command.args(["ls-tree", "-rtz", "--name-only", head.trim()]);
+        let out = self.run(&mut command, LOG_TIMEOUT, cancel)?;
+        Ok(out
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_owned))
+            .collect())
+    }
+
     /// 返回 `path` 在 `HEAD` 里的内容，见 [`Git::content_at`]。
     ///
     /// `HEAD` 里没有该文件（包括还没有提交过）时返回 `Ok(None)`。
@@ -37,13 +87,29 @@ impl Git {
 
     /// 日志：按 `query` 筛过的提交，孩子在前，按时间排，用 [`LogStream::next`] 一批一批地读。
     ///
-    /// 不指定分支时是所有分支、远程分支、标签（不含储藏）能走到的提交，文件历史只用当前分支。
+    /// 不指定分支时是 `HEAD`、所有分支、远程分支、标签能走到的提交（不含储藏和其他命名空间的
+    /// 引用），文件历史只用当前分支。
     /// `git log` 进程一直开着，从它停下的地方继续读；重新起进程时要走过跳过的提交，越翻越慢。
     ///
     /// # Errors
     ///
     /// 文件不在仓库里、`git` 无法启动时返回原因；`git` 报的错在读第一批时返回。
     pub fn log_stream(&self, root: &Path, query: &LogQuery) -> Result<LogStream, String> {
+        self.log_stream_cancellable(root, query, &Cancel::default())
+    }
+
+    /// 同 [`Git::log_stream`]，`cancel` 取消时终止本机的 `git log`：另一个线程上正在读的一批随即
+    /// 返回错误。远端仓库的 `git log` 不随之终止，读完这一批为止。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Git::log_stream`]，已经取消时同样返回原因。
+    pub fn log_stream_cancellable(
+        &self,
+        root: &Path,
+        query: &LogQuery,
+        cancel: &Cancel,
+    ) -> Result<LogStream, String> {
         // 固定的提交优先；否则筛选文字形如提交号时，按提交号找到的提交排在最前面。
         let pinned = match &query.pin {
             Some(oid) => self.commit_by_hash(root, oid),
@@ -51,23 +117,10 @@ impl Git {
         };
         let mut command = self.command(root);
         command.args(["log", "--date-order", "--decorate=full", "--no-color"]);
-        let text = query.text.trim();
-        if !text.is_empty() || !query.authors.is_empty() {
-            command.args(["--regexp-ignore-case", "--fixed-strings"]);
-        }
-        if !text.is_empty() {
-            command.arg(format!("--grep={text}"));
-        }
-        // 几个 `--author` 之间是「或」：任一作者的提交都列出。
-        for author in &query.authors {
-            command.arg(format!("--author={author}"));
-        }
+        add_filters(&mut command, query);
         // 按路径筛选：父提交改写成往下最近一个也改过这些路径的提交，`%P` 写的是改写后的。
         if query.rewrites_parents() {
             command.arg("--parents");
-        }
-        if let Some(days) = query.since_days {
-            command.arg(format!("--since={days}.days.ago"));
         }
         command.arg(LOG_DATE).arg(LOG_FORMAT);
         // 按行范围查找时文件写在 `-L` 里，不能再写路径；`-s` 不输出每个提交改了这段的哪些地方。
@@ -89,37 +142,76 @@ impl Git {
             }
             None => {}
         }
-        // 选项都在前面，最后是从哪些提交往回走、看哪个文件。分支名前面加 `--end-of-options`：
-        // 叫 `-x` 的分支也不会被当成选项。
-        match (query.branches.as_slice(), query.branch_scope, &query.path) {
-            ([], BranchScope::All, Some(_)) => {
-                command.arg("HEAD");
-            }
-            ([], BranchScope::All, None) => {
-                command.args(["--exclude=refs/stash", "--all"]);
-            }
-            ([], BranchScope::Local, _) => {
-                command.arg("--branches");
-            }
-            ([], BranchScope::Remote, _) => {
-                command.arg("--remotes");
-            }
-            (branches, _, _) => {
-                command.arg("--end-of-options").args(branches);
-            }
-        }
+        add_revisions(&mut command, query);
+        // `--` 分隔版本与路径：存在与分支同名的目录或文件时，`git` 不会因无法区分版本与路径而
+        // 报错；以 `-` 开头的路径规格也不会被当作选项。
+        command.arg("--");
         if let Some(path) = query.path.as_ref().filter(|_| range.is_none()) {
-            command.arg("--").arg(slash_path(root, path)?);
-        } else if query.path.is_none() && !query.paths.is_empty() {
-            // 路径规格写在 `--` 之后：以 `-` 开头的也不会被当成选项。
-            command.arg("--").args(&query.paths);
+            command.arg(slash_path(root, path)?);
+        } else if query.path.is_none() {
+            command.args(&query.paths);
         }
-        let stream = process::Stream::spawn(&mut command).map_err(|e| describe(&e))?;
+        // 按提交号找到的提交固定排在最前面，打乱了父子顺序，不画图。
+        let links = match query.skips_commits() && !query.graphless() && pinned.is_none() {
+            true => self.filtered_links(root, query, cancel),
+            false => HashMap::new(),
+        };
+        let stream =
+            process::Stream::spawn_cancellable(&mut command, cancel).map_err(|e| describe(&e))?;
         Ok(LogStream {
             stream,
             pinned,
             skip: None,
+            links,
         })
+    }
+
+    /// 返回按说明或作者筛选时各提交在提交图中向下的连线。
+    ///
+    /// 历史超过 `GRAPH_LIMIT`（远端仓库为 `REMOTE_GRAPH_LIMIT`）个提交或查询失败时返回空表，
+    /// 日志照常列出而不画提交图。
+    fn filtered_links(
+        &self,
+        root: &Path,
+        query: &LogQuery,
+        cancel: &Cancel,
+    ) -> HashMap<String, Box<[Link]>> {
+        let limit = match winc_backend::is_remote(root) {
+            true => REMOTE_GRAPH_LIMIT,
+            false => GRAPH_LIMIT,
+        };
+        // 列出的提交用 `git log` 取，与日志本身的匹配一致：作者按 `.mailmap` 映射后的身份匹配，
+        // `rev-list` 不做映射。
+        let list = |shown: bool| {
+            let mut command = self.command(root);
+            if shown {
+                command.args(["log", "--format=%H"]);
+                add_filters(&mut command, query);
+            } else {
+                command.args(["rev-list", "--date-order", "--parents"]);
+                command.arg(format!("--max-count={}", limit + 1));
+            }
+            add_revisions(&mut command, query);
+            command.arg("--").args(&query.paths);
+            let out = self.run(&mut command, LOG_TIMEOUT, cancel).ok()?;
+            Some(String::from_utf8_lossy(&out).into_owned())
+        };
+        let Some(all) = list(false) else {
+            return HashMap::new();
+        };
+        let history: Vec<(&str, Vec<&str>)> = (all.lines())
+            .filter_map(|line| {
+                let mut oids = line.split_whitespace();
+                Some((oids.next()?, oids.collect()))
+            })
+            .collect();
+        // 超过上限时不再遍历第二次。
+        let Some(shown) = (history.len() <= limit).then(|| list(true)).flatten() else {
+            return HashMap::new();
+        };
+        (winc_core::graph::links(&history, &shown.lines().collect()).into_iter())
+            .map(|(oid, links)| (oid.to_owned(), links.into()))
+            .collect()
     }
 
     /// 筛选文字形如提交号（4 位以上的十六进制）且能解析为某个提交时，返回该提交。
@@ -249,25 +341,54 @@ impl Git {
         Ok(names.into_iter().map(|(_, n)| n.to_owned()).collect())
     }
 
-    /// 提交 `oid` 是否在不筛选的日志中：能从某个分支、远程分支、标签（不含储藏）或 `HEAD`
-    /// 走到，与 [`Git::log_stream`] 列出的范围相同。
+    /// 提交 `oid` 是否在不筛选的日志中：能从某个分支、远程分支、标签或 `HEAD` 走到，与
+    /// [`Git::log_stream`] 列出的范围相同。
     ///
     /// # Errors
     ///
     /// Git 查询失败时返回原因。
     pub fn in_log(&self, root: &Path, oid: &str, cancel: &Cancel) -> Result<bool, String> {
         let mut command = self.command(root);
-        command.args(["for-each-ref", "--format=%(refname)", "--contains"]);
-        command.arg(oid);
-        let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
-        let listed = String::from_utf8_lossy(&stdout)
-            .lines()
-            .any(|name| !name.is_empty() && name != "refs/stash");
-        if listed {
+        // 只需要知道是否至少有一个引用包含该提交：`--count=1` 命中首个分支即停止，避免遍历上千标签。
+        command.args([
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+        ]);
+        command.args([oid, "refs/heads", "refs/remotes", "refs/tags"]);
+        if !self.run(&mut command, SHOW_TIMEOUT, cancel)?.is_empty() {
             return Ok(true);
         }
         // 分离的 `HEAD` 不是引用，单独判断。
         Ok(self.is_ancestor(root, oid, "HEAD", cancel))
+    }
+
+    /// 返回文件 `path` 在当前历史中最近一次提交之前的那个提交号（`git log -n 2` 的第二条）。
+    ///
+    /// 文件未提交或历史上只有一次提交时返回 `Ok(None)`。
+    ///
+    /// # Errors
+    ///
+    /// 路径不在仓库内或 `git` 运行失败、超时、被取消时返回原因。
+    pub fn previous_revision(
+        &self,
+        root: &Path,
+        path: &Path,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, String> {
+        let rel = slash_path(root, path)?;
+        let mut command = self.command(root);
+        command.args(["log", "--format=%H", "-n", "2", "--"]);
+        command.arg(&rel);
+        let out = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .lines()
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
     }
 
     /// 提交 `ancestor` 是否为 `descendant` 的祖先（或同一个提交）；查询失败时视为不是。
@@ -457,9 +578,7 @@ impl Git {
             .arg(relative)
             .stderr(Stdio::piped());
         match process::run(&mut command, input, LOG_TIMEOUT, cancel) {
-            Ok(output) if output.status.success() => {
-                Ok(parse_blame(&String::from_utf8_lossy(&output.stdout)))
-            }
+            Ok(output) if output.status.success() => Ok(parse_blame(&output.stdout)),
             Ok(output) => Err(failure(&output.stderr)),
             Err(e) => Err(describe(&e)),
         }
@@ -495,12 +614,109 @@ impl Git {
         oid: &str,
         cancel: &Cancel,
     ) -> Result<Vec<CommitFile>, String> {
+        let mut files = self.diff_tree(root, parent, oid, &[], cancel)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// 返回版本 `rev` 与当前工作区之间改动的文件及各文件的增删行数，按路径排序。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub fn worktree_diff_files(
+        &self,
+        root: &Path,
+        rev: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
+        let mut command = self.command(root);
+        command.args([
+            "diff",
+            "-M",
+            "-l200",
+            "-z",
+            "--raw",
+            "--numstat",
+            "--end-of-options",
+            rev,
+            "--",
+        ]);
+        let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let mut files = parse_diff_tree(&stdout, root);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// 返回版本 `old`（`None` 为空树）到 `new` 之间，`paths`（绝对路径）这几个文件的改动及增删
+    /// 行数，按路径排序；没有改动的文件不在其中。
+    ///
+    /// 与打开这些文件的差异时对照的两个版本相同，行数因此与差异一致。改名的文件要把改名前后
+    /// 的路径都列在 `paths` 里，才能认出是改名。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub fn files_between(
+        &self,
+        root: &Path,
+        old: Option<&str>,
+        new: &str,
+        paths: &[PathBuf],
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
+        // 没有路径时不加路径参数，会取回两个版本之间的全部改动。
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let old = match old {
+            Some(old) => old.to_owned(),
+            None => self.empty_tree(root, cancel)?,
+        };
+        let mut files = Vec::new();
+        for batch in super::pathspec::path_batches(root, paths) {
+            files.extend(self.diff_tree(root, Some(&old), new, &batch, cancel)?);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    /// 空树的对象号。
+    ///
+    /// 不写死：SHA-1 和 SHA-256 的仓库里空树的对象号不同。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub(super) fn empty_tree(&self, root: &Path, cancel: &Cancel) -> Result<String, String> {
+        let mut command = self.command(root);
+        command.args(["hash-object", "-t", "tree", "--stdin"]);
+        let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let oid = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if oid.is_empty() {
+            return Err("git hash-object returned no object id".to_owned());
+        }
+        Ok(oid)
+    }
+
+    /// `git diff-tree` 取 `parent`（根提交为 `None`）到 `oid` 改动的文件和行数，未排序；
+    /// `specs` 非空时只取这些路径参数（[`super::pathspec::relative_all`]）下的。
+    fn diff_tree(
+        &self,
+        root: &Path,
+        parent: Option<&str>,
+        oid: &str,
+        specs: &[std::ffi::OsString],
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
         // 文件和行数一次取齐：`--raw` 的各条在前，`--numstat` 的各条按同样的顺序跟在后面。
+        // `-l200` 限定重命名检测上限，避免万级文件改动的大提交触发 O(N²) 耗时超时。
         let mut command = self.command(root);
         command.args([
             "diff-tree",
             "-r",
             "-M",
+            "-l200",
             "-z",
             "--no-commit-id",
             "--raw",
@@ -512,10 +728,9 @@ impl Git {
             // 根提交和空树比；不写空树的对象号：SHA-1 和 SHA-256 的仓库里该对象号不同。
             None => command.args(["--root", "--end-of-options", oid]),
         };
+        command.arg("--").args(specs);
         let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
-        let mut files = parse_diff_tree(&stdout, root);
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(files)
+        Ok(parse_diff_tree(&stdout, root))
     }
 
     /// 文件 `path` 在版本 `rev`（提交号、分支名……；空字符串是暂存区）里的内容，套用检出时
@@ -571,5 +786,62 @@ impl Git {
         command.args(["rev-parse", "--verify", "--quiet"]);
         command.arg(format!("{rev}^{{tree}}"));
         self.run(&mut command, SHOW_TIMEOUT, cancel).is_ok()
+    }
+}
+
+/// 追加日志按说明、作者和日期筛选的选项。
+fn add_filters(command: &mut Command, query: &LogQuery) {
+    let text = query.text.trim();
+    if query.skips_commits() {
+        command.args(["--regexp-ignore-case", "--fixed-strings"]);
+    }
+    if !text.is_empty() {
+        command.arg(format!("--grep={text}"));
+    }
+    // 几个 `--author` 之间是「或」：任一作者的提交都列出。作者按 `.mailmap` 映射后的身份匹配，
+    // 与列表中显示的一致（`LOG_FORMAT`）。
+    command.arg("--use-mailmap");
+    for author in &query.authors {
+        command.arg(format!("--author={author}"));
+    }
+    if let Some(days) = query.since_days {
+        command.arg(format!("--since={days}.days.ago"));
+    }
+    if query.first_parent {
+        command.arg("--first-parent");
+    }
+}
+
+/// 所有分支和标签，含游离的 HEAD；允许仓库还没有提交。
+const ALL_REVISIONS: [&str; 5] = [
+    "--ignore-missing",
+    "--branches",
+    "--remotes",
+    "--tags",
+    "HEAD",
+];
+
+/// 追加日志从哪些提交往回查找；其后只能是 `--` 和路径。
+///
+/// 分支名前面加 `--end-of-options`：叫 `-x` 的分支不会被当成选项。
+fn add_revisions(command: &mut Command, query: &LogQuery) {
+    match (query.branches.as_slice(), query.branch_scope, &query.path) {
+        ([], BranchScope::All, Some(_)) => {
+            command.arg("HEAD");
+        }
+        ([], BranchScope::All, None) => {
+            command.args(ALL_REVISIONS);
+        }
+        ([], BranchScope::Local, _) => {
+            command.arg("--branches");
+        }
+        ([], BranchScope::Remote, _) => {
+            command.arg("--remotes");
+        }
+        (branches, _, _) => {
+            command
+                .args(["--ignore-missing", "--end-of-options"])
+                .args(branches);
+        }
     }
 }

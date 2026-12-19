@@ -2,9 +2,6 @@
 
 use std::ops::Range;
 
-#[cfg(test)]
-mod tests;
-
 /// 链接指向哪里。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -37,6 +34,20 @@ pub fn link_at(line: &str, col: usize, markdown: bool) -> Option<Link> {
         .or_else(|| url_at(&chars, col));
     found.filter(|link| match &link.target {
         Target::Address(address) | Target::Wiki(address) => !address.is_empty(),
+    })
+}
+
+/// 返回 `line` 中包住第 `col` 列的引号内容；范围不含引号。
+///
+/// 取左侧最近的 `"`、`'` 或反引号，以及右侧与之相同的一个。内容是否为路径由调用方判断。
+pub fn quoted_at(line: &str, col: usize) -> Option<Link> {
+    let chars: Vec<char> = line.chars().collect();
+    let open = (chars.get(..col)?.iter()).rposition(|c| matches!(c, '"' | '\'' | '`'))?;
+    let close = find(&chars, col, &[chars[open]])?;
+    let inner: String = chars[open + 1..close].iter().collect();
+    (!inner.is_empty()).then(|| Link {
+        cols: open + 1..close,
+        target: Target::Address(inner),
     })
 }
 

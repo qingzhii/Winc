@@ -36,28 +36,36 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "DEEIX"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "TradChinese"
 
 ; The optional section that lists winc under the supported file types.
 LangString FileTypesSection ${LANG_ENGLISH} "Associate file types"
 LangString FileTypesSection ${LANG_SIMPCHINESE} "关联文件类型"
+LangString FileTypesSection ${LANG_TRADCHINESE} "關聯檔案類型"
 LangString FileTypesText ${LANG_ENGLISH} "Lists Winc among the programs for source and text files. A type opened with Winc by default then shows its own document icon. Windows may ask once which program to use for these files."
 LangString FileTypesText ${LANG_SIMPCHINESE} "把 Winc 列为源代码和文本文件的可选程序。设为默认程序的类型会显示各自的文档图标。Windows 可能会询问一次用哪个程序打开这些文件。"
+LangString FileTypesText ${LANG_TRADCHINESE} "把 Winc 列為原始碼和文字檔案的可選程式。設為預設程式的類型會顯示各自的文件圖示。Windows 可能會詢問一次要用哪個程式開啟這些檔案。"
 
 ; The optional section that adds winc to the Explorer context menu.
 LangString ContextMenuSection ${LANG_ENGLISH} "Explorer context menu"
 LangString ContextMenuSection ${LANG_SIMPCHINESE} "资源管理器右键菜单"
+LangString ContextMenuSection ${LANG_TRADCHINESE} "檔案總管右鍵選單"
 LangString ContextMenuText ${LANG_ENGLISH} "Adds Open with Winc to the context menu of files and Open in Winc to that of folders. It can be turned off later in Winc's settings."
 LangString ContextMenuText ${LANG_SIMPCHINESE} "在文件的右键菜单中加入“通过 Winc 打开”，在文件夹的右键菜单中加入“在 Winc 中打开”。之后可以在 Winc 的设置中关闭。"
+LangString ContextMenuText ${LANG_TRADCHINESE} "在檔案的右鍵選單中加入「透過 Winc 開啟」，在資料夾的右鍵選單中加入「在 Winc 中開啟」。之後可以在 Winc 的設定中關閉。"
 
 ; Explorer context menu labels, in the installer's language.
 LangString OpenFileVerb ${LANG_ENGLISH} "Open with Winc"
 LangString OpenFileVerb ${LANG_SIMPCHINESE} "通过 Winc 打开"
+LangString OpenFileVerb ${LANG_TRADCHINESE} "透過 Winc 開啟"
 LangString OpenFolderVerb ${LANG_ENGLISH} "Open in Winc"
 LangString OpenFolderVerb ${LANG_SIMPCHINESE} "在 Winc 中打开"
+LangString OpenFolderVerb ${LANG_TRADCHINESE} "在 Winc 中開啟"
 
 ; Asked while Winc runs from the installation folder (see WaitForWinc).
 LangString WincRunning ${LANG_ENGLISH} "Winc is running. Close all Winc windows and try again."
 LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 Winc 窗口后重试。"
+LangString WincRunning ${LANG_TRADCHINESE} "Winc 正在執行。請關閉所有 Winc 視窗後重試。"
 
 ; Types winc can open, listed under Applications\winc.exe\SupportedTypes: winc appears in
 ; "Open with" > "Choose another app" for them. Nothing is written under the types themselves unless
@@ -67,15 +75,27 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
 ; Registry keys ignore case; upper case gives the "JSON File" name the shell shows for a type.
 ; The second argument names the type's document icon in the icons folder (release/windows/icons).
 !macro ForEachFileType Action
+  !insertmacro ${Action} ADA code
+  !insertmacro ${Action} ADB code
+  !insertmacro ${Action} ADOC text
+  !insertmacro ${Action} ADS code
+  !insertmacro ${Action} ASCIIDOC text
   !insertmacro ${Action} ASD code
   !insertmacro ${Action} ASH script
+  !insertmacro ${Action} ASL code
+  !insertmacro ${Action} ASM code
   !insertmacro ${Action} ASTRO markup
   !insertmacro ${Action} ATOM markup
+  !insertmacro ${Action} AWK script
   !insertmacro ${Action} AXAML markup
+  !insertmacro ${Action} BAS code
   !insertmacro ${Action} BASH script
+  !insertmacro ${Action} BAZEL python
   !insertmacro ${Action} BB code
+  !insertmacro ${Action} BIB markup
   !insertmacro ${Action} BZL python
   !insertmacro ${Action} C c
+  !insertmacro ${Action} CADDYFILE config
   !insertmacro ${Action} CC c
   !insertmacro ${Action} CFG config
   !insertmacro ${Action} CJ code
@@ -87,6 +107,7 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} CLS markup
   !insertmacro ${Action} CMAKE code
   !insertmacro ${Action} CODE-WORKSPACE project
+  !insertmacro ${Action} COMP code
   !insertmacro ${Action} CONF config
   !insertmacro ${Action} CPP c
   !insertmacro ${Action} CPPM c
@@ -97,16 +118,23 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} CSX code
   !insertmacro ${Action} CTS typescript
   !insertmacro ${Action} CU c
+  !insertmacro ${Action} CUE code
   !insertmacro ${Action} CUH c
   !insertmacro ${Action} CXX c
+  !insertmacro ${Action} D code
   !insertmacro ${Action} DART code
   !insertmacro ${Action} DESKTOP config
+  !insertmacro ${Action} DI code
   !insertmacro ${Action} DIFF text
   !insertmacro ${Action} DOCKERFILE config
+  !insertmacro ${Action} DPK code
+  !insertmacro ${Action} DPR code
   !insertmacro ${Action} DTS code
   !insertmacro ${Action} DTSI code
   !insertmacro ${Action} DTX markup
   !insertmacro ${Action} EDN code
+  !insertmacro ${Action} EL code
+  !insertmacro ${Action} ELM code
   !insertmacro ${Action} ENV config
   !insertmacro ${Action} EPUB text
   !insertmacro ${Action} ERL code
@@ -114,14 +142,30 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} ETS code
   !insertmacro ${Action} EX code
   !insertmacro ${Action} EXS code
+  !insertmacro ${Action} F code
+  !insertmacro ${Action} F03 code
+  !insertmacro ${Action} F08 code
+  !insertmacro ${Action} F18 code
+  !insertmacro ${Action} F77 code
+  !insertmacro ${Action} F90 code
+  !insertmacro ${Action} F95 code
   !insertmacro ${Action} FISH script
+  !insertmacro ${Action} FOR code
+  !insertmacro ${Action} FRAG code
   !insertmacro ${Action} FS code
   !insertmacro ${Action} FSI code
   !insertmacro ${Action} FSPROJ markup
   !insertmacro ${Action} FSX code
+  !insertmacro ${Action} FX code
+  !insertmacro ${Action} FXH code
+  !insertmacro ${Action} G4 code
+  !insertmacro ${Action} GAWK script
   !insertmacro ${Action} GD code
   !insertmacro ${Action} GEMSPEC code
   !insertmacro ${Action} GEOJSON json
+  !insertmacro ${Action} GEOM code
+  !insertmacro ${Action} GLEAM code
+  !insertmacro ${Action} GLSL code
   !insertmacro ${Action} GO go
   !insertmacro ${Action} GODOT config
   !insertmacro ${Action} GQL code
@@ -130,8 +174,13 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} GRAPHQLS code
   !insertmacro ${Action} GROOVY code
   !insertmacro ${Action} H c
+  !insertmacro ${Action} HAML markup
+  !insertmacro ${Action} HANDLEBARS markup
+  !insertmacro ${Action} HBS markup
   !insertmacro ${Action} HCL code
   !insertmacro ${Action} HH c
+  !insertmacro ${Action} HLSL code
+  !insertmacro ${Action} HLSLI code
   !insertmacro ${Action} HPP c
   !insertmacro ${Action} HRL code
   !insertmacro ${Action} HS code
@@ -147,24 +196,33 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} IPP c
   !insertmacro ${Action} IPR project
   !insertmacro ${Action} IXX c
+  !insertmacro ${Action} J2 markup
   !insertmacro ${Action} JAI code
   !insertmacro ${Action} JAVA code
   !insertmacro ${Action} JBUILDER code
+  !insertmacro ${Action} JINJA markup
+  !insertmacro ${Action} JINJA2 markup
   !insertmacro ${Action} JL code
+  !insertmacro ${Action} JQ code
   !insertmacro ${Action} JS javascript
   !insertmacro ${Action} JSON json
   !insertmacro ${Action} JSON5 json
   !insertmacro ${Action} JSONC json
   !insertmacro ${Action} JSONL json
   !insertmacro ${Action} JSX javascript
+  !insertmacro ${Action} JUST script
+  !insertmacro ${Action} KDL config
   !insertmacro ${Action} KML markup
   !insertmacro ${Action} KSH script
   !insertmacro ${Action} KT code
   !insertmacro ${Action} KTS code
+  !insertmacro ${Action} LEAN code
   !insertmacro ${Action} LESS style
   !insertmacro ${Action} LIQUID markup
   !insertmacro ${Action} LISP code
+  !insertmacro ${Action} LL code
   !insertmacro ${Action} LOG text
+  !insertmacro ${Action} LPR code
   !insertmacro ${Action} LSP code
   !insertmacro ${Action} LTX markup
   !insertmacro ${Action} LUA code
@@ -172,8 +230,11 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} M code
   !insertmacro ${Action} MAK script
   !insertmacro ${Action} MARKDOWN markdown
+  !insertmacro ${Action} MBT code
+  !insertmacro ${Action} MBTI code
   !insertmacro ${Action} MD markdown
   !insertmacro ${Action} MDOWN markdown
+  !insertmacro ${Action} MDX markdown
   !insertmacro ${Action} MERMAID code
   !insertmacro ${Action} MJS javascript
   !insertmacro ${Action} MK script
@@ -186,13 +247,21 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} MM code
   !insertmacro ${Action} MMD code
   !insertmacro ${Action} MTS typescript
+  !insertmacro ${Action} MUSTACHE markup
+  !insertmacro ${Action} NASM code
   !insertmacro ${Action} NDJSON json
+  !insertmacro ${Action} NGINX config
+  !insertmacro ${Action} NIM code
+  !insertmacro ${Action} NIMBLE code
+  !insertmacro ${Action} NIMS code
   !insertmacro ${Action} NIX code
   !insertmacro ${Action} NJK markup
   !insertmacro ${Action} NOMAD code
   !insertmacro ${Action} NU script
   !insertmacro ${Action} NUNJUCKS markup
   !insertmacro ${Action} NUSPEC markup
+  !insertmacro ${Action} ODIN code
+  !insertmacro ${Action} PAS code
   !insertmacro ${Action} PATCH text
   !insertmacro ${Action} PDF text
   !insertmacro ${Action} PHP code
@@ -203,10 +272,14 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} PHPS code
   !insertmacro ${Action} PHTML code
   !insertmacro ${Action} PL code
+  !insertmacro ${Action} PLG code
   !insertmacro ${Action} PLIST markup
   !insertmacro ${Action} PM code
   !insertmacro ${Action} POD code
   !insertmacro ${Action} PODSPEC code
+  !insertmacro ${Action} PP code
+  !insertmacro ${Action} PRISMA code
+  !insertmacro ${Action} PROLOG code
   !insertmacro ${Action} PROPERTIES config
   !insertmacro ${Action} PROPS markup
   !insertmacro ${Action} PROTO code
@@ -214,25 +287,37 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} PSD1 script
   !insertmacro ${Action} PSGI code
   !insertmacro ${Action} PSM1 script
+  !insertmacro ${Action} PXD python
   !insertmacro ${Action} PY python
   !insertmacro ${Action} PYI python
+  !insertmacro ${Action} PYX python
   !insertmacro ${Action} R code
   !insertmacro ${Action} RAKE code
   !insertmacro ${Action} RB code
   !insertmacro ${Action} RBI code
   !insertmacro ${Action} REST code
   !insertmacro ${Action} RESX markup
+  !insertmacro ${Action} RKT code
   !insertmacro ${Action} ROCKSPEC code
   !insertmacro ${Action} RPROFILE code
+  !insertmacro ${Action} RQ code
   !insertmacro ${Action} RS rust
   !insertmacro ${Action} RSS markup
+  !insertmacro ${Action} RST text
+  !insertmacro ${Action} S code
   !insertmacro ${Action} SASS style
+  !insertmacro ${Action} SBT code
   !insertmacro ${Action} SC code
   !insertmacro ${Action} SCALA code
+  !insertmacro ${Action} SCM code
   !insertmacro ${Action} SCSS style
   !insertmacro ${Action} SERVICE config
   !insertmacro ${Action} SH script
+  !insertmacro ${Action} SLD code
+  !insertmacro ${Action} SOL code
+  !insertmacro ${Action} SPARQL code
   !insertmacro ${Action} SQL code
+  !insertmacro ${Action} SS code
   !insertmacro ${Action} STAR python
   !insertmacro ${Action} STORYBOARD markup
   !insertmacro ${Action} STY markup
@@ -245,10 +330,16 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} T code
   !insertmacro ${Action} TAB table
   !insertmacro ${Action} TARGETS markup
+  !insertmacro ${Action} TCL code
+  !insertmacro ${Action} TESC code
+  !insertmacro ${Action} TESE code
   !insertmacro ${Action} TEX markup
+  !insertmacro ${Action} TEXTILE markup
   !insertmacro ${Action} TF code
   !insertmacro ${Action} TFTEST code
   !insertmacro ${Action} TFVARS code
+  !insertmacro ${Action} THRIFT code
+  !insertmacro ${Action} TK code
   !insertmacro ${Action} TOML config
   !insertmacro ${Action} TPP c
   !insertmacro ${Action} TRES config
@@ -259,11 +350,21 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
   !insertmacro ${Action} TXT text
   !insertmacro ${Action} TYP code
   !insertmacro ${Action} V code
+  !insertmacro ${Action} VALA code
+  !insertmacro ${Action} VAPI code
+  !insertmacro ${Action} VB code
   !insertmacro ${Action} VBPROJ markup
   !insertmacro ${Action} VCXPROJ markup
+  !insertmacro ${Action} VERT code
   !insertmacro ${Action} VH code
+  !insertmacro ${Action} VHD code
+  !insertmacro ${Action} VHDL code
+  !insertmacro ${Action} VIM script
   !insertmacro ${Action} VUE markup
+  !insertmacro ${Action} WAST code
+  !insertmacro ${Action} WAT code
   !insertmacro ${Action} WEBMANIFEST json
+  !insertmacro ${Action} WGSL code
   !insertmacro ${Action} WINC-PROJECT project
   !insertmacro ${Action} WSDL markup
   !insertmacro ${Action} WXML markup
@@ -405,13 +506,30 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
     FileClose $0
 !macroend
 
+; Requests a graceful close (WM_CLOSE) for every Winc window running from $INSTDIR, then waits
+; briefly for winc.exe and winc-pty.exe to exit. Never force-kills: if Winc stays open (for
+; example, waiting on an unsaved-file or busy-terminal prompt), WaitForWinc falls back to asking
+; the user to close Winc manually.
+!macro RequestCloseWinc
+  System::Call 'Kernel32::SetEnvironmentVariable(t "WINC_CLOSE_DIR", t "$INSTDIR")'
+  nsExec::Exec 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$d = [IO.Path]::GetFullPath($$env:WINC_CLOSE_DIR).TrimEnd([char]92) + [char]92; $$sent = New-Object System.Collections.Generic.HashSet[IntPtr]; $$deadline = [DateTime]::UtcNow.AddSeconds(5); while ([DateTime]::UtcNow -lt $$deadline) { $$winc = @(Get-Process -Name winc -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) }); foreach ($$p in $$winc) { if ($$p.MainWindowHandle -ne [IntPtr]::Zero -and $$sent.Add($$p.MainWindowHandle)) { $$null = $$p.CloseMainWindow() } }; $$alive = @(Get-Process -Name winc,winc-pty -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) }); if ($$alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 200 }"'
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "WINC_CLOSE_DIR", p 0)'
+!macroend
+
 ; While Winc runs from the installation folder, winc.exe and winc-pty.exe stay open: File would
 ; stop on them with an error, or skip them in a silent installation and leave a mix of versions,
-; and Delete would leave them behind. The terminal helper winc-pty.exe outlives winc.exe briefly
-; while it closes the shells, so a silent run waits up to 5 s for them and then fails before
-; changing anything; an interactive one asks to close Winc.
+; and Delete would leave them behind. First ask running Winc windows in $INSTDIR to close
+; gracefully and wait up to 5 s; if either executable is still locked, a silent run waits up to
+; another 5 s and fails before changing anything, while an interactive run asks the user to close
+; Winc and retry.
 !macro WaitForWinc UN
   Function ${UN}WaitForWinc
+    ClearErrors
+    !insertmacro CheckClosed "winc.exe"
+    !insertmacro CheckClosed "winc-pty.exe"
+    IfErrors 0 closed
+    !insertmacro RequestCloseWinc
     StrCpy $1 0
     check:
       ClearErrors

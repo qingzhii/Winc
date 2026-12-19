@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::time::Instant;
 
-use winc_core::Lines;
+use winc_core::{Lines, Selection};
 use winc_lsp::{Hover, Markup, MarkupKind, PositionEncoding, Request};
 use winc_preview::markdown::{Block, IMAGE_MARK, Inline};
 
@@ -27,6 +27,8 @@ struct Anchor {
 /// 悬停说明的计时及可见结果。
 #[derive(Default)]
 pub(super) struct HoverState {
+    /// 提供当前说明的服务器唤醒标识。
+    pub(super) wake: u64,
     /// 最近一次在正文中的鼠标位置。
     point: Option<(f32, f32)>,
     /// 鼠标停稳后发起查询的时间。
@@ -39,6 +41,8 @@ pub(super) struct HoverState {
     cached: Option<(DocumentId, u64, usize, usize)>,
     /// 缓存的说明是否来自内联提示：同一位置上名字的说明须另行查询。
     inlay: bool,
+    /// 当前卡片显示的是插件命令的输出时，为命令启动时的选区，卡片依据它判断选区是否移动过。
+    command: Option<Selection>,
 }
 
 /// 语言服务器说明行的显示类别。
@@ -154,8 +158,8 @@ pub(crate) struct TipKey {
     pub(crate) width: f32,
     /// 界面字体与等宽字体的上伸高度和字符宽度（逻辑像素），代表当前使用的字体。
     pub(crate) fonts: [f32; 4],
-    /// 卡片是否位于光标上方（签名帮助）。
-    pub(crate) above: bool,
+    /// 是否为签名帮助：首行代码不折行，首行之后的文字以次要颜色绘制。
+    pub(crate) signature: bool,
     /// 是否强调活动参数。强调时首行不做词法着色。
     pub(crate) emphasis: bool,
     /// 没有围栏语言时使用的当前文档语言。
@@ -230,6 +234,7 @@ impl App {
 
     /// 收起说明，并取消还未处理的悬停请求。
     pub(in crate::app) fn dismiss_lsp_hover(&mut self) {
+        self.lsp.hover.command = None;
         if self.lsp.hover.anchor.take().is_some() {
             self.cancel_lsp(Lane::Hover);
             self.request_redraw();
@@ -257,10 +262,16 @@ impl App {
         }) {
             self.dismiss_lsp_hover();
         }
+        // 命令输出的卡片显示期间不发起新的悬停查询，以免卡片被取代。
+        if self.lsp.hover.command.is_some() {
+            self.lsp.hover.point = point;
+            self.lsp.hover.due = None;
+            return None;
+        }
 
         if self.lsp.hover.point != point {
             self.lsp.hover.point = point;
-            self.lsp.hover.due = point.map(|_| now + crate::theme::TOOLTIP_DELAY);
+            self.lsp.hover.due = point.map(|_| now + crate::theme::LSP_HOVER_DELAY);
         }
         let due = self.lsp.hover.due?;
         if now < due {
@@ -271,29 +282,31 @@ impl App {
         if self.lsp_inlay_tip(x, y) {
             return None;
         }
-        let at = self.pos_at(x, y)?;
+        let at = self.pos_under(x, y)?;
         let range = name_range(self.editor.active()?, at)?;
         self.request_hover(range.start, Some((range.start, range.end)));
         None
     }
 
-    /// 返回可以查询说明的鼠标位置：鼠标在窗口内、位于编辑区的文字区域，焦点在编辑区，
-    /// 没有拖动、对话框或快速打开面板。
+    /// 返回可以查询说明的鼠标位置：鼠标在窗口内、位于编辑区的文字区域且没有被浮层或面板
+    /// 挡住，不要求键盘焦点在编辑区，没有拖动、对话框、设置浮层或快速打开面板。
     fn hover_point(&self) -> Option<(f32, f32)> {
         let mouse = self.mouse();
         (self.cursor_inside()
-            && self.focus == crate::app::Focus::Editor
             && !self.dragging()
             && !self.modal_open()
+            && !self.settings.open
+            && !self.overlays.has_dialog()
             && !self.overlays.picker.open
-            && self.layout.text.contains(mouse.0, mouse.1))
+            && self.layout.text.contains(mouse.0, mouse.1)
+            && self.over_editor_text())
         .then_some(mouse)
     }
 
     /// 鼠标位置 `point` 是否落在名字 `word`（起点，终点）上；终点处也算在内。
     fn on_word(&self, point: Option<(f32, f32)>, (start, end): (usize, usize)) -> bool {
         point
-            .and_then(|(x, y)| self.pos_at(x, y))
+            .and_then(|(x, y)| self.pos_under(x, y))
             .is_some_and(|at| (start..=end).contains(&at))
     }
 
@@ -333,7 +346,12 @@ impl App {
     }
 
     /// 只展示当前查询对应的说明。
-    pub(super) fn lsp_hover_result(&mut self, encoding: PositionEncoding, hover: Option<Hover>) {
+    pub(super) fn lsp_hover_result(
+        &mut self,
+        wake: u64,
+        encoding: PositionEncoding,
+        hover: Option<Hover>,
+    ) {
         if !self.lsp.hover.anchor.is_some_and(|anchor| {
             anchor
                 .word
@@ -352,6 +370,7 @@ impl App {
                 encoding.offset(rope, range.start)
             })
             .unwrap_or(anchor.at);
+        self.lsp.hover.wake = wake;
         self.lsp.hover.cached = Some((anchor.doc, anchor.revision, anchor.at, display));
         self.lsp.hover.inlay = false;
         self.lsp.hover.lines = markup_lines(&hover.contents);
@@ -362,7 +381,7 @@ impl App {
 
     /// 在字符位置 `at` 处的内联提示上显示其说明 `tooltip`，使用与名字的说明相同的卡片；鼠标离开
     /// 该位置时随悬停计时收起。
-    pub(super) fn show_inlay_tip(&mut self, at: usize, tooltip: &Markup) {
+    pub(super) fn show_inlay_tip(&mut self, wake: u64, at: usize, tooltip: &Markup) {
         let Some(doc) = self.editor.active() else {
             return;
         };
@@ -376,11 +395,79 @@ impl App {
             return;
         }
         self.dismiss_lsp_hover();
+        self.lsp.hover.wake = wake;
         self.lsp.hover.cached = Some((anchor.doc, anchor.revision, at, at));
         self.lsp.hover.inlay = true;
         self.lsp.hover.lines = markup_lines(std::slice::from_ref(tooltip));
         self.lsp.hover.anchor = Some(anchor);
         self.request_redraw();
+    }
+
+    /// 在编辑区显示插件命令的输出 `text`，卡片附在选区末尾，没有选区时附在光标处。
+    ///
+    /// `(id, revision, selection)` 是命令启动时的文档、版本和选区，只有它们都与当前相同且焦点仍在
+    /// 编辑区时才显示，否则丢弃输出。输出中没有可显示的内容时也不显示。
+    pub(in crate::app) fn show_command_popup(
+        &mut self,
+        (id, revision, selection): (DocumentId, u64, Selection),
+        text: String,
+    ) {
+        if !self.command_popup_held(id, revision, selection) {
+            return;
+        }
+        let lines = markup_lines(&[Markup {
+            kind: MarkupKind::PlainText,
+            value: text,
+        }]);
+        if lines.is_empty() {
+            return;
+        }
+        self.dismiss_lsp_hover();
+        let at = selection.range().end;
+        let hover = &mut self.lsp.hover;
+        hover.anchor = Some(Anchor {
+            doc: id,
+            revision,
+            at,
+            word: None,
+        });
+        // 与内联提示的说明相同，同一位置之后的悬停查询不复用这段输出。
+        hover.cached = Some((id, revision, at, at));
+        hover.inlay = true;
+        hover.lines = lines;
+        hover.command = Some(selection);
+        self.request_redraw();
+    }
+
+    /// 核对插件命令输出的卡片：文档、版本或选区有变化，或焦点离开编辑区时收起。
+    pub(in crate::app) fn settle_command_popup(&mut self) {
+        let (Some(selection), Some(anchor)) = (self.lsp.hover.command, self.lsp.hover.anchor)
+        else {
+            return;
+        };
+        if !self.command_popup_held(anchor.doc, anchor.revision, selection) {
+            self.dismiss_lsp_hover();
+        }
+    }
+
+    /// 当前语言提示卡片是否正在显示插件命令的输出。
+    pub(crate) fn command_popup_active(&self) -> bool {
+        self.lsp.hover.command.is_some()
+    }
+
+    fn command_popup_held(&self, id: DocumentId, revision: u64, selection: Selection) -> bool {
+        self.focus == crate::app::Focus::Editor
+            && self.window.focused
+            && self.editor.active().is_some_and(|doc| {
+                doc.id == id && doc.revision == revision && doc.selection == selection
+            })
+    }
+
+    /// 收起插件命令输出的卡片，当前卡片不是命令输出时不处理。
+    pub(in crate::app) fn dismiss_command_popup(&mut self) {
+        if self.lsp.hover.command.is_some() {
+            self.dismiss_lsp_hover();
+        }
     }
 
     /// 返回语言提示卡片的排版缓存。
@@ -398,7 +485,7 @@ impl App {
         let doc = self.editor.active()?;
         if doc.id != anchor.doc
             || doc.revision != anchor.revision
-            || !doc.lsp_attached()
+            || !(doc.lsp_attached() || self.lsp.hover.command.is_some())
             || self.lsp.hover.lines.is_empty()
             || (anchor.word.is_some() && !self.cursor_inside())
         {

@@ -1,6 +1,8 @@
 //! 系统的打开、保存面板，提示框和弹出菜单（右键菜单、最近项目菜单）。
 //!
-//! 面板和提示框以 sheet 形式挂在窗口上，不阻塞事件循环；弹出菜单在关闭后才返回。
+//! 面板和提示框以 sheet 形式挂在窗口上，不阻塞事件循环；弹出菜单安排在下一轮主运行循环中弹出，不阻塞调用方。
+
+use objc2::runtime::Bool;
 
 use super::app_menu::{DELEGATE, MENU_ACTION, app_delegate};
 use super::files::{file_url, ns_string, url_path};
@@ -17,13 +19,22 @@ pub enum Panel<'a> {
         /// 只能选这些扩展名（不含点）的文件，不能选目录；为空时不限。
         types: &'a [&'a str],
     },
-    /// 保存：默认文件名和起始目录。
+    /// 保存：默认文件名、起始目录和允许的扩展名。
     Save {
         /// 默认文件名。
         name: &'a str,
         /// 起始目录。
         dir: Option<&'a Path>,
+        /// 允许的扩展名（不含点），为空时不限。
+        types: &'a [&'a str],
     },
+}
+
+/// 返回系统当前是否按住 ⌥ 键。
+pub fn option_pressed() -> bool {
+    // SAFETY: `+[NSEvent modifierFlags]` 是只读类方法，无对象所有权转移。
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    (flags & MOD_OPTION) != 0
 }
 
 /// 在窗口上弹出打开或保存面板（从标题栏滑下的 sheet），选择完成或取消后在主线程上调用 `done`；
@@ -83,7 +94,7 @@ pub fn show_panel(
                     let () = msg_send![&*object, setPrompt: &*prompt];
                 }
             }
-            Panel::Save { name, dir } => {
+            Panel::Save { name, dir, types } => {
                 if let Some(prompt) = ns_string(winc_i18n::t!("common-save")) {
                     let () = msg_send![&*object, setPrompt: &*prompt];
                 }
@@ -95,6 +106,18 @@ pub fn show_panel(
                 }
                 if let Some(url) = dir.and_then(|dir| file_url(dir, true)) {
                     let () = msg_send![&*object, setDirectoryURL: &*url];
+                }
+                let names: Vec<Retained<AnyObject>> =
+                    types.iter().filter_map(|name| ns_string(name)).collect();
+                if !names.is_empty() {
+                    let objects: Vec<*const AnyObject> =
+                        names.iter().map(Retained::as_ptr).collect();
+                    let array: *mut AnyObject = msg_send![
+                        class!(NSArray),
+                        arrayWithObjects: objects.as_ptr(),
+                        count: objects.len()
+                    ];
+                    let () = msg_send![&*object, setAllowedFileTypes: array];
                 }
             }
         }
@@ -188,9 +211,15 @@ pub struct MenuPlace {
 
 /// 在窗口上按 `place` 弹出系统菜单，`items` 中的 `None` 表示分隔线。
 ///
-/// 菜单关闭后才返回，选中的项通过 [`super::on_menu_command`] 注册的回调送出；返回是否弹出了菜单。
-/// 可以在 `winit` 的事件回调中调用（菜单跟踪期间它把事件排队，回调返回后再派发）。
-pub fn popup_menu(window: &Window, items: &[Option<MenuItem<'_>>], place: MenuPlace) -> bool {
+/// 在下一轮主运行循环中弹出（见 [`pop_up`]），避免在 `winit` 事件回调内同步进入 `NSMenu` 的
+/// 嵌套运行循环而重入事件处理器；选中的项通过 [`super::on_menu_command`] 注册的回调送出，菜单
+/// 关闭后在主线程调用 `on_close`。返回是否已安排弹出（返回 `false` 时不调用 `on_close`）。
+pub fn popup_menu(
+    window: &Window,
+    items: &[Option<MenuItem<'_>>],
+    place: MenuPlace,
+    on_close: impl FnOnce() + 'static,
+) -> bool {
     let Some(target) = AnyClass::get(DELEGATE).and_then(|_| app_delegate()) else {
         return false;
     };
@@ -201,14 +230,14 @@ pub fn popup_menu(window: &Window, items: &[Option<MenuItem<'_>>], place: MenuPl
     // 上调用（winit 只在主线程派发事件）。
     unsafe {
         let checked = fill_menu(&menu, items, &target);
-        let positioning = checked.as_deref().filter(|_| place.at_checked);
+        let positioning = checked.filter(|_| place.at_checked);
         let mut at = place.at;
         let () = msg_send![&*menu, setMinimumWidth: place.min_width];
         if place.right_aligned {
             let size: CGSize = msg_send![&*menu, size];
             at.0 -= size.width;
         }
-        pop_up(window, &menu, positioning, at)
+        pop_up(window, menu, positioning, at, on_close)
     }
 }
 
@@ -248,8 +277,8 @@ unsafe fn fill_menu(
             if subtitles && let Some(subtitle) = item.subtitle.and_then(ns_string) {
                 let () = msg_send![&*entry, setSubtitle: &*subtitle];
             }
-            if let Some(image) = item.icon.as_ref().and_then(icon_image) {
-                let () = msg_send![&*entry, setImage: &*image];
+            if let Some(icon) = &item.icon {
+                set_menu_icon(&entry, icon);
             }
             if let Some(tooltip) = item.tooltip.and_then(ns_string) {
                 let () = msg_send![&*entry, setToolTip: &*tooltip];
@@ -282,6 +311,24 @@ unsafe fn fill_menu(
         }
     }
     checked
+}
+
+/// 为菜单项 `entry` 设置图标 `icon`；图标转换失败时菜单项只有文字。
+///
+/// macOS 27 起系统默认隐藏菜单项的图片，需要声明始终显示；更早的系统没有该属性。
+pub(super) fn set_menu_icon(entry: &AnyObject, icon: &MenuIcon<'_>) {
+    let Some(image) = icon_image(icon) else {
+        return;
+    };
+    // SAFETY: `entry` 是主线程上有效的 NSMenuItem；`setPreferredImageVisibility:` 的参数是
+    // `NSInteger`，1 为始终显示，仅在对象响应该选择子时发送。
+    unsafe {
+        let () = msg_send![entry, setImage: &*image];
+        let hides: Bool = msg_send![entry, respondsToSelector: sel!(setPreferredImageVisibility:)];
+        if hides.as_bool() {
+            let () = msg_send![entry, setPreferredImageVisibility: 1isize];
+        }
+    }
 }
 
 /// 把图标转成 NSImage：像素拷贝进一张 sRGB 位图，图片的大小取逻辑尺寸，Retina 屏上按位图的
@@ -405,34 +452,102 @@ pub(super) unsafe fn add_separator(menu: &AnyObject) {
     }
 }
 
-/// 在窗口的 `at`（逻辑坐标，左上角为原点）处弹出菜单：`positioning` 项的左上角对准 `at`，
-/// 为 `None` 时对准菜单的左上角；菜单关闭后才返回。
+/// 在下一轮主运行循环中于窗口的 `at`（逻辑坐标，左上角为原点）处弹出菜单：`positioning` 项的
+/// 左上角对准 `at`，为 `None` 时对准菜单的左上角；菜单关闭后在主线程调用 `on_close`。
 ///
-/// 返回是否弹出了菜单；无法取得窗口句柄时返回 `false`。
+/// 不在 `winit` 事件回调内同步进入 `NSMenu` 的嵌套运行循环：菜单跟踪期间 `AppKit` 派发延迟
+/// 手势或运行循环块时，如果外层 `winit` 事件回调尚未返回，会重入 `winit` 的事件处理器并崩溃。
+///
+/// 返回是否已安排弹出；无法取得窗口句柄或主运行循环时返回 `false`（不调用 `on_close`）。
 ///
 /// # Safety
 ///
 /// `menu` 必须指向有效的 `NSMenu`，`positioning` 必须是其中的一项（或 `None`），并在主线程上调用。
 pub(super) unsafe fn pop_up(
     window: &Window,
-    menu: &AnyObject,
-    positioning: Option<&AnyObject>,
+    menu: Retained<AnyObject>,
+    positioning: Option<Retained<AnyObject>>,
     (x, y): (f64, f64),
+    on_close: impl FnOnce() + 'static,
 ) -> bool {
     let Some(view) = ns_view(window) else {
         return false;
     };
+    // SAFETY: `view` 是主线程上仍然存活的 `NSView`；`Retained::retain` 增加引用计数，确保延迟块
+    // 执行时视图仍有效，之后由 `Retained` 释放。
+    let Some(view) = (unsafe { Retained::retain(std::ptr::from_ref(view).cast_mut()) }) else {
+        return false;
+    };
 
-    // SAFETY: 由调用方保证 `menu` 和 `positioning` 有效（`positioning` 为菜单中的一项或空）；
-    // 视图来自仍然存活的 winit 窗口，该视图是翻转的（左上角为原点），逻辑坐标可以直接使用；
-    // 本函数只在主线程调用，满足 AppKit 的线程要求。
+    let on_close = std::cell::Cell::new(Some(on_close));
+    let block = RcBlock::new(move || {
+        // SAFETY: 在主运行循环默认模式下执行，已退出 `winit` 的事件回调；`menu`、`positioning`、
+        // `view` 均由本块持有。先确认视图仍挂在窗口上，再把翻转视图的逻辑坐标换算为屏幕坐标并以
+        // `inView: nil` 弹出：在 macOS 上直接对翻转的 `NSView` 调用 `popUpMenuPositioningItem:`
+        // 在贴近屏幕底部时会触发 AppKit 翻转计算错误，导致菜单跳到屏幕顶部、高度塌陷且无法滚动。
+        unsafe {
+            let ns_window: *mut AnyObject = msg_send![&*view, window];
+            if !ns_window.is_null() {
+                let window_point: CGPoint = msg_send![
+                    &*view,
+                    convertPoint: CGPoint::new(x, y),
+                    toView: std::ptr::null::<AnyObject>()
+                ];
+                let screen_point: CGPoint = msg_send![
+                    ns_window,
+                    convertPointToScreen: window_point
+                ];
+                // `inView: nil` 不继承窗口外观：弹出期间临时同步 `NSApp` 外观为窗口外观，
+                // 避免系统浅色而 Winc 强制深色（或反之）时右键菜单与窗口配色割裂，关闭后还原。
+                let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                let prev_app = (!ns_app.is_null())
+                    .then(|| {
+                        let appearance: *mut AnyObject = msg_send![ns_app, appearance];
+                        Retained::retain(appearance)
+                    })
+                    .flatten();
+                let win_app: *mut AnyObject = msg_send![ns_window, appearance];
+                let prev_ptr = prev_app
+                    .as_deref()
+                    .map_or(std::ptr::null::<AnyObject>(), std::ptr::from_ref);
+                let synced = !ns_app.is_null() && prev_ptr != win_app.cast_const();
+                if synced {
+                    let () = msg_send![ns_app, setAppearance: win_app];
+                }
+                let _: bool = msg_send![
+                    &*menu,
+                    popUpMenuPositioningItem: positioning.as_deref(),
+                    atLocation: screen_point,
+                    inView: std::ptr::null::<AnyObject>()
+                ];
+                if synced {
+                    let () = msg_send![ns_app, setAppearance: prev_ptr];
+                }
+            }
+        }
+        if let Some(done) = on_close.take() {
+            done();
+        }
+    });
+
+    // 只在默认模式执行，与 `winit` 派发排队事件的模式相同。菜单跟踪、模态面板和拖动缩放窗口时
+    // 运行循环处于其他模式，块会等到回到默认模式再执行。
+    let Some(mode) = ns_string("kCFRunLoopDefaultMode") else {
+        return false;
+    };
+    // SAFETY: `mainRunLoop`、`arrayWithObject:` 和 `performInModes:block:` 是公开 API
+    // （macOS 10.12+），在主线程调用。`mode` 是有效的 NSString，数组会持有它。`block` 的签名为
+    // `void (^)(void)`，由运行循环复制后在下一轮默认模式执行。
     unsafe {
-        let _: bool = msg_send![
-            menu,
-            popUpMenuPositioningItem: positioning,
-            atLocation: CGPoint::new(x, y),
-            inView: view
-        ];
+        let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), mainRunLoop];
+        let Some(run_loop) = run_loop.as_ref() else {
+            return false;
+        };
+        let modes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: &*mode];
+        let Some(modes) = modes.as_ref() else {
+            return false;
+        };
+        let () = msg_send![run_loop, performInModes: modes, block: &*block];
     }
     true
 }
@@ -591,6 +706,3 @@ pub fn key_equivalent(stroke: crate::keymap::Stroke) -> Option<(String, usize)> 
     }
     Some((key.to_string(), mods))
 }
-
-#[cfg(test)]
-mod tests;

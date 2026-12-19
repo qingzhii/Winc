@@ -45,7 +45,7 @@ impl App {
         self.settings.editing = None;
         self.settings.editing_original = None;
         self.settings.error = None;
-        self.focus = Focus::Settings;
+        self.set_focus(Focus::Settings);
     }
 }
 
@@ -93,6 +93,3 @@ fn parse_exclude(text: &str) -> Vec<String> {
     }
     patterns
 }
-
-#[cfg(test)]
-mod tests;

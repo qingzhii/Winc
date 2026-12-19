@@ -679,6 +679,42 @@ impl FileIndex {
         Some(self.files.position(&relative).is_some())
     }
 
+    /// 返回名字中含有 `text`（小写，不区分大小写比较）的文件和目录的完整路径，至多 `limit` 个，按
+    /// 索引中的顺序。目录只来自索引中文件的路径。耗时与索引中的文件数成正比。
+    pub fn named(&self, text: &str, limit: usize) -> Vec<PathBuf> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        let matches = |name: &str| name.to_lowercase().contains(text);
+        let mut found = Vec::new();
+        // 同一目录中的文件在表中相邻，每个目录只比较一次。
+        let (mut last, mut seen) = ("", HashSet::new());
+        for i in 0..self.len() {
+            if found.len() >= limit {
+                break;
+            }
+            let Some(file) = self.file(i) else {
+                continue;
+            };
+            let dirs = &file.path[..file.path.len() - file.name.len()];
+            if dirs != last {
+                last = dirs;
+                for (end, _) in dirs.match_indices('/') {
+                    let dir = &dirs[..end];
+                    let name = dir.rsplit('/').next().unwrap_or(dir);
+                    if matches(name) && seen.insert(dir) {
+                        found.push(self.resolve(root, dir));
+                    }
+                }
+            }
+            if matches(file.name) {
+                found.push(self.resolve(root, file.path));
+            }
+        }
+        found.truncate(limit);
+        found
+    }
+
     /// 返回工作区文件在快速打开结果中使用的下标。
     pub fn position_of(&self, path: &Path) -> Option<usize> {
         let relative = self.relative(path)?;
@@ -713,12 +749,17 @@ impl FileIndex {
             return self.outside.as_ref().map(|(_, path)| path.clone());
         }
         let root = self.root.as_ref()?;
-        let file = self.file(index)?;
+        Some(self.resolve(root, self.file(index)?.path))
+    }
+
+    /// 返回表中的相对路径 `path` 对应的完整路径：以附加目录的前缀开头时在那个目录中，否则在根目录
+    /// `root` 中。
+    fn resolve(&self, root: &Path, path: &str) -> PathBuf {
         let inside = |(label, folder): &(String, PathBuf)| {
-            let rest = file.path.strip_prefix(label.as_str())?.strip_prefix('/')?;
+            let rest = path.strip_prefix(label.as_str())?.strip_prefix('/')?;
             Some(absolute_in(folder, rest))
         };
-        Some((self.extra.iter().find_map(inside)).unwrap_or_else(|| absolute_in(root, file.path)))
+        (self.extra.iter().find_map(inside)).unwrap_or_else(|| absolute_in(root, path))
     }
 }
 

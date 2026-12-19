@@ -57,7 +57,9 @@ preview-svg-missing-text-path = text on paths
 preview-markdown-image-alt = Image
 preview-markdown-diagram-expand = Show All
 preview-markdown-diagram-collapse = Show Less
-preview-markdown-code-copied = Copied code
+preview-markdown-copied = Copied
+preview-markdown-code-wrap-on = Enable Word Wrap
+preview-markdown-code-wrap-off = Disable Word Wrap
 preview-markdown-link-hint = { $key }-click to open
 preview-markdown-heading-not-found = This heading isn’t in the document
 preview-markdown-toc-pin = Pin Heading List
@@ -87,6 +89,16 @@ preview-table-no-sheets = The workbook has no sheets to show
 preview-table-empty = This sheet is empty
 preview-table-truncated = The table is too large; only the first part is shown
 preview-table-sheet = Sheet { $number }
+preview-table-sort-asc = Sort A → Z
+preview-table-sort-desc = Sort Z → A
+preview-table-filter-placeholder = Filter values…
+preview-table-filter-select-all = Select All
+preview-table-filter-reset = Reset
+preview-table-filter-blanks = (Blanks)
+preview-table-filter-empty = No matching values
+preview-table-filter-truncated = Showing first { $limit } unique values
+preview-table-filter-summary = { $shown } / { $total } rows
+preview-table-filter-clear-all = Clear Filters
 
 ## Open in browser
 preview-browser-open = Open in Browser
@@ -116,11 +128,13 @@ preview-epub-chapter-damaged = Can’t read “{ $name }”: the file is damaged
 
 ## PDF preview
 
-preview-pdf-unsupported = PDF preview isn’t supported on this system
+preview-pdf-needs-poppler = Install poppler-utils to preview PDF files
 preview-pdf-invalid = Not a valid PDF file
 preview-pdf-zoom = PDF zoom { $zoom }%
 preview-pdf-page = Page { $page } of { $total }
 preview-picture-zoom = Image zoom { $zoom }%
+preview-gif-play = Play GIF
+preview-gif-pause = Pause GIF
 preview-pdf-encrypted = Encrypted PDFs can’t be previewed
 preview-pdf-empty = The PDF has no pages
 preview-pdf-too-large = The file is too large
@@ -150,6 +164,9 @@ latex-rc-run = Run the Project’s latexmkrc…
 preview-slash-heading-1 = Heading 1
 preview-slash-heading-2 = Heading 2
 preview-slash-heading-3 = Heading 3
+preview-slash-heading-4 = Heading 4
+preview-slash-heading-5 = Heading 5
+preview-slash-heading-6 = Heading 6
 preview-slash-bullet = Bulleted List
 preview-slash-ordered = Numbered List
 preview-slash-task = Task List

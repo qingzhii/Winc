@@ -3,20 +3,45 @@
 //! 每一项设置的键名和读写规则由 `fields` 模块给出。
 
 mod auto_pairs;
+mod completion;
+pub use completion::ConfigFile;
+use completion::Hint;
+mod display;
+mod edit;
 mod fields;
+pub use edit::{Backup, Saved, move_server_options, server_settings_span};
+mod plugins;
 mod proxy;
+mod remote_host;
 mod transfer;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::files::{config_dir, write_atomic};
+use crate::files::{config_dir, write_atomic, write_private};
 use crate::json::{self, Json};
+use crate::{
+    ConfigProblem,
+    problem::{self, Problems},
+};
 use fields::*;
 use winc_i18n::{LocaleChoice, t};
 
 pub use auto_pairs::{AutoPair, AutoPairs};
+pub use display::{
+    BackgroundFit, BracketGuides, CursorStyle, RenderWhitespace, SmoothCaret, SplitPosition,
+    TextWidth,
+};
+pub use fields::set_settings_sections;
+pub use plugins::plugins_dir;
+pub use remote_host::{ForwardPort, RemoteHost};
 pub use transfer::{Imported, export_config, import_config};
+
+/// [`Config::format_commands`]、[`Config::fix_commands`] 中表示这种语言不用工具的值，配置文件中
+/// 写作 `false`。
+pub const NO_TOOL: &str = "";
+/// `lsp.select` 中表示使用项目目录中找到的服务器的值。
+pub const ENVIRONMENT_SELECT: &str = "environment";
 
 /// 用户配置。
 ///
@@ -42,6 +67,15 @@ pub struct Config {
     pub editor_font_ligatures: Option<bool>,
     /// 代码注释是否使用斜体，默认为是。
     pub editor_italic_comments: Option<bool>,
+    /// 按住 Ctrl（macOS 为 ⌘）滚动滚轮时是否缩放编辑区、终端、Markdown 预览、PDF 和图片，
+    /// 默认为是。关闭后按住修饰键滚动仍是滚动。
+    pub wheel_zoom: Option<bool>,
+    /// 发送 `.http` 请求后是否把响应显示在请求文件旁边的窗格里（没有分屏时向右拆分），默认为否，
+    /// 响应在当前窗格的标签中显示。
+    pub http_split_response: Option<bool>,
+    /// 前台窗格最多同时打开的标签数；超出时关闭最久没有使用的、没有未保存修改且未固定的标签。
+    /// 0 或未设置为不限制。可用范围见 [`Config::MAX_TABS_RANGE`]。
+    pub max_tabs: Option<usize>,
     /// 界面字体（文件树、标签、状态栏）。
     pub ui_font: Option<String>,
     /// 界面字号（点）。
@@ -77,10 +111,14 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::TAB_WIDTH_RANGE`]。
     pub tab_width: Option<usize>,
+    /// 按 Tab 键缩进时是否使用空格替代制表符（`editor.insertSpaces`）；未设置时按语言默认值。
+    pub insert_spaces: Option<bool>,
     /// 什么时候自动保存修改，默认不保存。
     pub auto_save: Option<AutoSave>,
     /// 热退出：退出时不逐个询问是否保存，未保存的内容在下次启动时恢复，默认为开。
     pub hot_exit: Option<bool>,
+    /// 关闭标签时是否不询问保存、直接放弃未保存的修改，默认为否。不影响退出和关闭窗口。
+    pub close_without_saving: Option<bool>,
     /// 关闭窗口或退出前是否先确认，默认为否。
     pub confirm_close: Option<bool>,
     /// macOS 上关闭最后一个窗口时是否退出应用，默认为否（应用留在程序坞中）；其他平台上关闭
@@ -93,12 +131,19 @@ pub struct Config {
     ///
     /// 关闭后每次启动都显示开始页；命令行指定了目录或文件时仍然打开。
     pub restore_folder: Option<bool>,
-    /// 启动时没有可恢复的目录和标签时，是否新建一个未命名文件代替开始页，默认为否。
-    pub new_file_on_startup: Option<bool>,
+    /// 启动或新建窗口且无可恢复的目录和标签时打开的页面，默认为开始页。
+    pub startup_view: Option<StartupView>,
+    /// 打开的目录是否记入最近列表，默认为是。
+    ///
+    /// 关闭后打开目录不再加入最近列表，已有的记录保留。上次的目录、现场和别名仍然记下，
+    /// 启动时的恢复不受影响。
+    pub record_recent_folders: Option<bool>,
+    /// 打开的文件是否记入最近列表，默认为是。关闭后打开文件不再加入最近列表，已有的记录保留。
+    pub record_recent_files: Option<bool>,
     /// 新建的未命名文件的语言（语言的标识，如 `markdown`）；未设置时为纯文本。
     pub default_language: Option<String>,
-    /// 内置规则认不出的扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）
-    /// → 语言的标识。内置规则认得的扩展名不受影响。
+    /// 扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）→ 语言的标识。
+    /// 优先于内置规则对同一扩展名的识别。
     pub extension_languages: BTreeMap<String, String>,
     /// 向空的未命名纯文本文档粘贴时是否按内容识别语言，默认为是。
     pub detect_language_on_paste: Option<bool>,
@@ -115,6 +160,10 @@ pub struct Config {
     ///
     /// 提示框上勾选「不再询问」后写入当时的选择。
     pub open_folder_in_new_window: Option<bool>,
+    /// 从窗口外（系统、命令行、「打开」面板）打开不在任何窗口目录中的文件时，是否不加入当前
+    /// 窗口，改在没有打开目录的窗口或新窗口中打开，默认为否。在某个窗口目录中的文件总是在该窗口
+    /// 打开。
+    pub open_files_in_new_window: Option<bool>,
     /// 滚动时，把已滚出可视区域的函数、类、标题的开头行固定在编辑区顶部，默认为开。
     pub sticky_scroll: Option<bool>,
     /// 自动换行：按编辑区宽度把长行断开显示（不修改文件），默认为否。
@@ -145,10 +194,22 @@ pub struct Config {
     pub render_whitespace: Option<RenderWhitespace>,
     /// 在行尾标出该行的换行符（LF、CRLF 或 CR），默认为否。
     pub render_line_endings: Option<bool>,
+    /// 用标签标出不可见的控制字符（如 VT、FS、STX 等），默认为是。
+    pub render_control_characters: Option<bool>,
+    /// 在错误和警告所在行的行尾显示说明，并为该行铺一层浅色，默认为否。
+    pub inline_diagnostics: Option<bool>,
+    /// 悬停说明和诊断卡片优先放在所在行的上方，上方放不下时放在下方，默认为否。
+    pub hover_above: Option<bool>,
+    /// 在颜色字面量（`#rrggbb`、`rgb()`、`hsl()` 等）之前显示该颜色的色块，默认为是。
+    pub color_decorators: Option<bool>,
     /// 显示长行参考线的列：每一项 N 在第 N 列之后（距行首 N 个字符宽处）画一条竖线；为空时不显示。
     ///
     /// 各项的可用范围见 [`Config::RULER_RANGE`]。
     pub editor_rulers: Vec<usize>,
+    /// 括号对着色（彩虹括号）：按嵌套层级为配对的括号着色，未配对的括号以错误色标出；默认为是。
+    pub bracket_pair_colorization: Option<bool>,
+    /// 自定义按词移动与双击选词的分词符集合；未设置或为空时使用内置规则。
+    pub word_separators: Option<String>,
     /// 竖向括号对引导线：`false` 不显示，`"active"` 只显示光标所在的括号对，`true` 显示所有
     /// 括号对；默认为不显示。
     pub bracket_pair_guides: Option<BracketGuides>,
@@ -160,17 +221,21 @@ pub struct Config {
     pub highlight_active_bracket_pair: Option<bool>,
     /// 差异单栏显示：新旧内容上下排列，默认为否（左右并排）。
     pub diff_inline: Option<bool>,
-    /// 差异中较长的未更改内容折叠为一行，默认为是；关闭后差异打开时就是全部展开的。
+    /// 差异中较长的未更改内容折叠为一行，默认为是，关闭后差异打开时就是全部展开的。
     pub diff_collapse_unchanged: Option<bool>,
-    /// 在行号栏显示行号，默认为是；关闭后折叠箭头、书签和改动标记仍然显示。
+    /// 差异按缩进启发式切分纯新增/纯删除，默认为是（与 `git diff --indent-heuristic` 一致）。
+    pub diff_indent_heuristic: Option<bool>,
+    /// 在行号栏显示行号，默认为是，关闭后折叠箭头、书签和改动标记仍然显示。
     pub line_numbers: Option<bool>,
     /// 显示窗口底部的状态栏，默认为是。
     pub status_bar: Option<bool>,
-    /// 编辑器的标签按文件名加宽、显示完整的文件名，默认为是；关闭后标签有最大宽度，过长的文件名
+    /// 编辑器的标签按文件名加宽、显示完整的文件名，默认为是，关闭后标签有最大宽度，过长的文件名
     /// 截短。
     pub full_tab_names: Option<bool>,
     /// 双击编辑器的标签时关闭该标签，不再用于保留预览标签，默认为否。
     pub close_tab_on_double_click: Option<bool>,
+    /// 单击当前标签时开始重命名其文件，默认为是，关闭后仍可在标签菜单中选择「重命名…」。
+    pub rename_on_tab_click: Option<bool>,
     /// 双击标签栏的空白处时新建未命名文件，默认为否；为否时与标题栏的其余空白处一样，按系统
     /// 设置缩放或最小化窗口。
     pub new_file_on_double_click: Option<bool>,
@@ -178,6 +243,8 @@ pub struct Config {
     pub restore_window: Option<bool>,
     /// 配色：`auto` 跟随系统，`dark` 或 `light` 强制指定。
     pub theme: Option<ThemeChoice>,
+    /// 应用图标，默认为 [`AppIcon::GraphiteBlue`]。
+    pub app_icon: Option<AppIcon>,
     /// 浅色外观时用的主题（主题的名字，如 `paper`）；没写时用默认的。
     pub light_theme: Option<String>,
     /// 深色外观时用的主题（主题的名字，如 `ember`）；没写时用默认的。
@@ -188,6 +255,9 @@ pub struct Config {
     pub markdown_remote_images: Option<bool>,
     /// Markdown 预览正文的最大宽度，默认为 [`TextWidth::Standard`]。
     pub markdown_text_width: Option<TextWidth>,
+    /// Markdown 预览中比正文宽的表格是否限制在正文宽度以内，默认为否：占用两侧留白。为是时
+    /// 单元格在正文宽度内折行，仍放不下的列在表格内横向滚动。
+    pub markdown_fit_tables: Option<bool>,
     /// 分栏时预览的位置。配置中写作 `markdown.splitPreviewPosition`，取值为 `right`、
     /// `left`、`bottom` 或 `top`，默认为右侧。
     pub split_preview_position: Option<SplitPosition>,
@@ -203,9 +273,14 @@ pub struct Config {
     /// Markdown 预览中段落、列表项里的单个换行是否按空格连接（严格换行），默认为否：保留原文的
     /// 换行。为是时行尾两个空格或反斜杠才换行。
     pub markdown_strict_breaks: Option<bool>,
-    /// Markdown 预览左侧是否显示标题目录（每个标题一条横线，鼠标停留时展开为标题列表），默认
-    /// 为是。
+    /// Markdown 预览中文件开头的 front matter 是否排成一键一行的两列表，默认为否：键作表头、值在
+    /// 第二行。
+    pub markdown_front_vertical: Option<bool>,
+    /// Markdown 预览左侧是否显示标题目录（每个标题一条横线，鼠标停留时展开为标题列表），默认为是。
     pub markdown_outline: Option<bool>,
+    /// Markdown 预览是否为标题显示层级编号（1、1.1、1.1.1），默认为否：标题、标题目录和
+    /// `[TOC]` 目录中显示，原文不变。
+    pub markdown_number_headings: Option<bool>,
     /// Markdown 预览是否允许拖动块和列表项调整顺序，默认为否。
     pub markdown_drag: Option<bool>,
     /// Markdown 文件的源代码是否也使用写作快捷键（标题、列表、链接等），默认为是；可编辑的
@@ -235,8 +310,7 @@ pub struct Config {
     ///
     /// 提示框上勾选「不再询问」后写成 `false`。
     pub confirm_drag_and_drop: Option<bool>,
-    /// 文件树、Git 改动列表和历史提交的文件列表是否把连续的单子目录合并显示为一行；未设置时
-    /// 合并。
+    /// 文件树、Git 改动列表和历史提交的文件列表是否把连续的单子目录合并显示为一行；未设置时合并。
     pub compact_folders: Option<bool>,
     /// 在文件树中单击文件时是否在预览标签中打开；未设置时为否。
     pub preview_on_click: Option<bool>,
@@ -244,14 +318,26 @@ pub struct Config {
     pub tree_auto_reveal: Option<bool>,
     /// 文件树的排序方式，默认为按名称排序。
     pub tree_sort_order: Option<TreeSortOrder>,
+    /// 复制完整路径时用的分隔符，默认保持原样。
+    pub copy_path_separator: Option<PathSeparator>,
+    /// 复制相对路径时用的分隔符，默认保持原样。
+    pub copy_relative_path_separator: Option<PathSeparator>,
     /// 鼠标停在文件树的文件上时是否显示它的大小和修改时间；未设置时不显示。
     pub tree_show_details: Option<bool>,
+    /// 滚动文件树时是否将上级目录固定在顶部，默认为是。
+    pub tree_sticky_scroll: Option<bool>,
+    /// 是否显示文件树的缩进参考线，默认为是。
+    pub tree_show_indent_guides: Option<bool>,
+    /// 侧栏中放不下的名称在悬停时是否展开；关闭时改用提示框。未设置时展开。
+    pub ui_expand_long_names: Option<bool>,
     /// 「在外部终端中打开」使用的终端程序；未设置时使用系统默认的终端程序。
     pub external_terminal: Option<String>,
     /// 是否开启 Vim 模式，默认为否。
     pub vim_enabled: Option<bool>,
     /// Vim 模式下无名寄存器与系统剪贴板的同步方式；未设置时只有 `"+`、`"*` 使用系统剪贴板。
     pub vim_clipboard: Option<VimClipboard>,
+    /// Vim 模式下 `/`、`?` 是否使用查找条，默认为否（使用 Vim 的查找输入条）。
+    pub vim_find_bar: Option<bool>,
     /// Vim 模式下查找是否忽略大小写，默认为否。
     pub vim_ignore_case: Option<bool>,
     /// Vim 模式下忽略大小写时，模式中有大写字母是否改为区分大小写，默认为否。
@@ -286,12 +372,18 @@ pub struct Config {
     ///
     /// 可用范围同 [`Config::EDITOR_SIZE_RANGE`]。
     pub terminal_size: Option<f32>,
+    /// 终端行高与字号之比；未设置时为 20/13，即 13 号字配 20 像素的行高。
+    ///
+    /// 行高为字号乘该值后取整到整像素。可用范围同 [`Config::LINE_HEIGHT_RANGE`]。
+    pub terminal_line_height: Option<f32>,
     /// 终端文字的字重；未设置时跟随编辑区字重（[`Config::editor_font_weight`]）。
     ///
     /// 可用范围见 [`Config::FONT_WEIGHT_RANGE`]。
     pub terminal_font_weight: Option<u16>,
     /// 程序未指定时使用的终端光标形状，默认为方块。
     pub terminal_cursor_style: Option<CursorStyle>,
+    /// 终端的外观配色（`auto` 跟随主题、`light` 浅色、`dark` 深色），默认跟随主题。
+    pub terminal_theme: Option<ThemeChoice>,
     /// 程序未指定时终端光标是否闪烁，默认为是。
     pub terminal_cursor_blinking: Option<bool>,
     /// 终端回滚缓冲的行数。
@@ -307,15 +399,24 @@ pub struct Config {
     /// 终端运行的程序和参数，以空白分隔（如 `wsl.exe -d Ubuntu`）。未设置时运行系统默认的 shell；
     /// 打开的目录位于 WSL 发行版中时进入对应的发行版。
     pub terminal_shell: Option<String>,
+    /// 没有打开目录时新终端的启动目录：绝对路径，或以 `~` 开头、相对于用户主目录的路径。未设置、
+    /// 写法不符或目录不存在时从用户主目录启动。打开了目录时新终端从该目录启动。
+    pub terminal_start_folder: Option<String>,
     /// 终端是否自动注入 shell 集成（命令块与项目内 Python 环境），默认为是。
     pub terminal_shell_integration: Option<bool>,
+    /// 命令失败时是否在输出指向的代码行上标出报错，默认为否。
+    pub terminal_mark_errors: Option<bool>,
     /// 关闭还有程序在运行的终端标签前是否先确认，默认为是。
     pub terminal_confirm_close: Option<bool>,
+    /// 重新打开目录时，是否恢复上次的终端标签和工作目录，默认为是；关闭时从当前项目目录启动新终端。
+    pub terminal_restore_session: Option<bool>,
     /// 重新打开目录时，终端是否先显示上次最近的输出，默认为是。输出保存在状态文件旁。
     pub terminal_restore_output: Option<bool>,
     /// 用户自己没设提示符时，终端里换成 winc 的提示符（目录、Git 分支、上一条命令的成败），ls 带
     /// 颜色，zsh 的补全用菜单；默认为是。
     pub terminal_prompt: Option<bool>,
+    /// 内置终端中的 `git` 是否在本应用中编辑提交信息等文件（设置 `GIT_EDITOR`），默认为否。
+    pub terminal_git_editor: Option<bool>,
     /// 终端里选中文字（拖选、双击、三击）松开时自动复制，默认为否。
     pub terminal_copy_on_select: Option<bool>,
     /// 在终端里右键单击的作用，默认为弹出菜单。
@@ -339,6 +440,17 @@ pub struct Config {
     /// 远端的文件在这些目录之内时，「在文件管理器中显示」「用默认应用打开」改为对本机上
     /// 对应的位置执行；默认没有。键已规范：路径中没有空段、`.` 和 `..`。
     pub remote_local_folders: BTreeMap<String, String>,
+    /// 远端的仓库没有设置提交者的姓名或邮箱时，是否用本机 Git 配置中的补上，默认为否。
+    pub remote_git_identity: Option<bool>,
+    /// 所有远端主机默认的安装目录（如 `~/.local/share/winc-server`），放服务程序和其下 `shell`
+    /// 中的 shell 集成脚本，单台主机在 `remote.hosts` 中的 `serverDir` 优先；未设置时使用
+    /// `~/.winc-server`。
+    pub remote_server_dir: Option<String>,
+    /// 所有远端主机默认的环境变量，与单台主机在 `remote.hosts` 中的 `env` 合并，同名时以
+    /// 单台主机的为准。
+    pub remote_env: BTreeMap<String, String>,
+    /// 各台远端主机的设置，键是连接时输入的主机写法，见 [`RemoteHost`]。
+    pub remote_hosts: BTreeMap<String, RemoteHost>,
     /// 键位方案：`idea`、`vscode` 或 `eclipse`；没写时用 `idea`。
     pub keymap: Option<String>,
     /// 改过的快捷键：命令名 → 按键写法的数组，空数组表示不设快捷键。
@@ -368,12 +480,18 @@ pub struct Config {
     /// 是否定时在后台获取远程仓库的更新，默认为否：获取会连接远程，需要认证的远程可能每次都
     /// 要求操作。
     pub git_auto_fetch: Option<bool>,
+    /// 打开 Git 日志时是否默认显示全部分支并自动定位到当前分支 HEAD，默认为是。
+    pub git_log_all_branches: Option<bool>,
     /// 自建平台的域名（小写）→ 平台（`github`、`gitlab`、`bitbucket`、`gitea`），决定提交、分支的
     /// 网页链接怎么写；没写的域名按名字判断。
     pub git_forges: BTreeMap<String, String>,
+    /// 提交视图的更改列表是否按目录树显示，默认为否（平铺显示）。
+    pub git_commit_tree: Option<bool>,
     /// 提交视图是否使用暂存区视图（按暂存区分组，提交暂存区的内容），默认为否，用勾选决定提交的
     /// 内容。
     pub git_staging_area: Option<bool>,
+    /// 暂存区视图中没有暂存任何内容时，提交前是否询问暂存全部更改，默认为是。
+    pub git_confirm_commit_all: Option<bool>,
     /// 点击提交视图中的文件时，是否在「未提交的更改」标签中连续显示所有更改并定位到该文件，默认
     /// 为否，打开这个文件的差异。
     pub git_combined_diff: Option<bool>,
@@ -408,6 +526,8 @@ pub struct Config {
     pub ai_base_url: Option<String>,
     /// 模型名；未设置时不调用模型。
     pub ai_model: Option<String>,
+    /// 随请求发送的推理强度，可用的值由模型决定；未设置时不发送。
+    pub ai_reasoning_effort: Option<String>,
     /// 接口的密钥；不需要认证的接口（如本地部署的模型）不设置。
     pub ai_api_key: Option<String>,
     /// 等待模型响应的最长时间（秒），默认 [`Config::AI_TIMEOUT`]，可用范围见
@@ -433,27 +553,45 @@ pub struct Config {
     pub format_on_save_exclude: Vec<String>,
     /// 各语言的格式化命令，键是语言的 id。
     ///
-    /// 没写的语言自动选择工具。
+    /// 没写的语言自动选择工具，值为 [`NO_TOOL`] 的语言不格式化。
     pub format_commands: BTreeMap<String, String>,
     /// 保存时先修复（在格式化之前），默认为否。
     pub fix_on_save: Option<bool>,
     /// 各语言的修复命令，键是语言的 id。
     ///
-    /// 没写的语言自动选择工具。
+    /// 没写的语言自动选择工具，值为 [`NO_TOOL`] 的语言不修复。
     pub fix_commands: BTreeMap<String, String>,
     /// 是否启用语言服务器模块（为打开的文件提供语言服务器），默认为否。
     pub lsp_enabled: Option<bool>,
+    /// 是否启用插件模块，默认为否。
+    pub plugins_enabled: Option<bool>,
+    /// 插件是否启用，按插件标识保存。项目中的值只在当前项目生效。
+    pub plugins_active: BTreeMap<String, bool>,
+    /// 插件设置的用户值，按插件和设置标识保存。
+    pub plugins_settings: BTreeMap<String, BTreeMap<String, Json>>,
+    /// 开发插件的本机目录。
+    pub plugins_dev: Vec<PathBuf>,
+    /// 是否定期检查从 Git 安装的插件有无更新，默认为是。
+    pub plugins_check_updates: Option<bool>,
     /// 是否为所有项目直接启动找到的语言服务器，不再询问，默认为否；为否时只直接启动用户为该
     /// 项目启用过的服务器。
     pub lsp_auto_start: Option<bool>,
     /// 是否显示语言服务器的内联提示（类型、参数名等），默认为是。
     pub lsp_inlay_hints: Option<bool>,
-    /// 按语言标识指定的语言服务器命令，同时运行的多个服务器按顺序排列，至少有一项。
+    /// 语言服务器初始化握手的最长等待秒数，默认 15 秒，范围见
+    /// [`Config::LSP_INITIALIZE_TIMEOUT_RANGE`]。
+    pub lsp_initialize_timeout: Option<u64>,
+    /// 按语言标识指定的语言服务器命令，同时运行的多个服务器按顺序排列。列表为空的语言不启动
+    /// 服务器，配置文件中写作 `false`。
     ///
     /// 第一项为主服务器：只能取一个结果的请求先交给它。
-    pub lsp_commands: BTreeMap<String, Vec<String>>,
+    pub lsp_commands: BTreeMap<String, Vec<crate::LspCommand>>,
+    /// 项目按语言选用的服务器程序名（只在项目配置中读取）。
+    pub lsp_select: BTreeMap<String, String>,
     /// 各语言服务器的设置，键是服务器的程序名（不含扩展名，如 `rust-analyzer`）。
     pub lsp_servers: BTreeMap<String, LspServer>,
+    /// 窗口的标识色（`window.color`，只在项目配置中读取），用 `0xRRGGBB` 保存。
+    pub window_color: Option<u32>,
 }
 
 /// 一个语言服务器的设置（`lsp.servers` 中的一项）。内容按服务器自己的文档书写，原样交给服务器。
@@ -624,6 +762,49 @@ impl TreeSortOrder {
     pub const ALL: [Self; 2] = [Self::Name, Self::Modified];
 }
 
+/// 复制路径时用的分隔符。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathSeparator {
+    /// 保持路径原有的分隔符：本机路径用系统的写法，远端和 WSL 路径用 `/`。
+    #[default]
+    Auto,
+    /// 全部写成 `/`。
+    Slash,
+    /// 全部写成 `\`。
+    Backslash,
+}
+
+impl PathSeparator {
+    /// 全部取值，按设置菜单中的顺序排列。
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Slash, Self::Backslash];
+
+    /// 把 `path` 里的分隔符换成这种写法；自动时原样返回。
+    pub fn apply(self, path: &str) -> String {
+        match self {
+            Self::Auto => path.to_owned(),
+            Self::Slash => path.replace('\\', "/"),
+            Self::Backslash => path.replace('/', "\\"),
+        }
+    }
+}
+
+/// 启动或新建窗口且无可恢复的内容时打开的页面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupView {
+    /// 开始页。
+    #[default]
+    StartPage,
+    /// 一个未命名文件。
+    NewFile,
+    /// 编辑区中的一个终端。
+    Terminal,
+}
+
+impl StartupView {
+    /// 全部取值，按设置菜单中的顺序排列。
+    pub const ALL: [Self; 3] = [Self::StartPage, Self::NewFile, Self::Terminal];
+}
+
 /// 拉取当前分支时怎样并入上游的提交。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PullMode {
@@ -769,175 +950,59 @@ pub struct VimMapping {
     pub to: String,
 }
 
-/// 何时显示空格和制表符。
+/// 应用图标的款式（`appIcon`）：底板的颜色，以及右上角的点或最后一笔的点缀色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RenderWhitespace {
-    /// 不显示。
-    None,
-    /// 只显示选中文字里的。
+pub enum AppIcon {
+    /// 蔚蓝底，白色的点。
+    Blue,
+    /// 石墨底，橙色的点。
+    GraphiteOrange,
+    /// 纯白底，橙色的点。
+    WhiteOrange,
+    /// 纯白底，蓝色的点。
+    WhiteBlueDot,
+    /// 蔚蓝底，最后一笔为青绿色。
+    BlueTeal,
+    /// 石墨底，最后一笔为蓝色。安装包里的默认图标。
     #[default]
-    Selection,
-    /// 只显示行首的。
-    Leading,
-    /// 只显示行尾的。
-    Trailing,
-    /// 全部显示。
-    All,
+    GraphiteBlue,
+    /// 纯白底，最后一笔为蓝色。
+    WhiteBlue,
+    /// 纯白底，最后一笔为青绿色。
+    WhiteTeal,
 }
 
-impl RenderWhitespace {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [RenderWhitespace; 5] = [
-        RenderWhitespace::None,
-        RenderWhitespace::Selection,
-        RenderWhitespace::Leading,
-        RenderWhitespace::Trailing,
-        RenderWhitespace::All,
+impl AppIcon {
+    /// 全部取值，按设置页中的顺序排列。
+    pub const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::GraphiteOrange,
+        Self::WhiteOrange,
+        Self::WhiteBlueDot,
+        Self::BlueTeal,
+        Self::GraphiteBlue,
+        Self::WhiteBlue,
+        Self::WhiteTeal,
     ];
-}
 
-/// 括号对引导线显示哪些括号对。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BracketGuides {
-    /// 不显示。
-    #[default]
-    Off,
-    /// 只显示光标所在的括号对。
-    Active,
-    /// 显示所有括号对。
-    All,
-}
-
-impl BracketGuides {
-    /// 全部取值，顺序与设置中菜单的顺序一致。
-    pub const ALL: [Self; 3] = [Self::Off, Self::Active, Self::All];
-}
-
-/// 编辑区光标的形状；开启 Vim 模式时只用于插入模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CursorStyle {
-    /// 字符之间的竖线。
-    #[default]
-    Line,
-    /// 覆盖光标处字符的实心块。
-    Block,
-    /// 光标处字符下方的横线。
-    Underline,
-}
-
-impl CursorStyle {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [CursorStyle; 3] = [
-        CursorStyle::Line,
-        CursorStyle::Block,
-        CursorStyle::Underline,
-    ];
-}
-
-/// 光标移动的动画方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SmoothCaret {
-    /// 不播放动画，光标直接出现在新位置。
-    #[default]
-    Off,
-    /// 几乎立即落到新位置，再缓缓停住；连续移动时也不显得滞后。
-    Snappy,
-    /// 沿整段距离平滑移动，远距离跳转时也看得清方向。
-    Gliding,
-}
-
-impl SmoothCaret {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [SmoothCaret; 3] = [SmoothCaret::Off, SmoothCaret::Snappy, SmoothCaret::Gliding];
-
-    /// 返回配置文件中的写法。
-    pub fn as_str(self) -> &'static str {
+    /// 配置中的写法。
+    pub fn key(self) -> &'static str {
         match self {
-            SmoothCaret::Off => "off",
-            SmoothCaret::Snappy => "snappy",
-            SmoothCaret::Gliding => "gliding",
+            Self::Blue => "blue",
+            Self::GraphiteOrange => "graphite-orange",
+            Self::WhiteOrange => "white-orange",
+            Self::WhiteBlueDot => "white-blue-dot",
+            Self::BlueTeal => "blue-teal",
+            Self::GraphiteBlue => "graphite-blue",
+            Self::WhiteBlue => "white-blue",
+            Self::WhiteTeal => "white-teal",
         }
     }
 
-    /// 读配置文件中的写法；不认识时返回 `None`。
-    pub fn from_value(value: &str) -> Option<Self> {
-        match value {
-            "off" => Some(SmoothCaret::Off),
-            "snappy" => Some(SmoothCaret::Snappy),
-            "gliding" => Some(SmoothCaret::Gliding),
-            _ => None,
-        }
+    /// 配置中写法为 `key` 的款式。
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|icon| icon.key() == key)
     }
-}
-
-/// Markdown 预览正文的最大宽度：更宽的预览中正文居中、两侧留白。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TextWidth {
-    /// 适合连续阅读的宽度。
-    #[default]
-    Standard,
-    /// 比标准宽，适合宽表格和代码较多的文档。
-    Wide,
-    /// 铺满预览区域。
-    Full,
-}
-
-impl TextWidth {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [TextWidth; 3] = [TextWidth::Standard, TextWidth::Wide, TextWidth::Full];
-}
-
-/// 分栏时预览所在的位置：左右分栏时在右侧或左侧，上下分栏时在下方或上方。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SplitPosition {
-    /// 右侧。
-    #[default]
-    Right,
-    /// 左侧。
-    Left,
-    /// 下方。
-    Bottom,
-    /// 上方。
-    Top,
-}
-
-impl SplitPosition {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [SplitPosition; 4] = [Self::Right, Self::Left, Self::Bottom, Self::Top];
-
-    /// 是否上下分栏。
-    pub fn vertical(self) -> bool {
-        matches!(self, Self::Bottom | Self::Top)
-    }
-
-    /// 预览是否在前（左侧或上方），源代码在后。
-    pub fn preview_first(self) -> bool {
-        matches!(self, Self::Left | Self::Top)
-    }
-}
-
-/// 背景图在窗口中的显示方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BackgroundFit {
-    /// 等比缩放并裁剪，铺满窗口。
-    #[default]
-    Fill,
-    /// 等比缩放到整张可见。
-    Fit,
-    /// 拉伸到窗口的大小。
-    Stretch,
-    /// 按原始大小平铺。
-    Tile,
-}
-
-impl BackgroundFit {
-    /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [BackgroundFit; 4] = [
-        BackgroundFit::Fill,
-        BackgroundFit::Fit,
-        BackgroundFit::Stretch,
-        BackgroundFit::Tile,
-    ];
 }
 
 /// 配色方案的选择。
@@ -949,6 +1014,11 @@ pub enum ThemeChoice {
     Dark,
     /// 强制使用浅色配色。
     Light,
+}
+
+impl ThemeChoice {
+    /// 全部选项（跟随 / 浅色 / 深色）。
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Auto, ThemeChoice::Light, ThemeChoice::Dark];
 }
 
 impl Config {
@@ -989,6 +1059,10 @@ impl Config {
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
     pub const TAB_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 1.0..=16.0;
+    /// 标签数量上限的合法范围（个）；0 为不限制。
+    ///
+    /// 超出范围的值在读入时忽略并报告；上限取自调参，足够多又不会让标签栏无法使用。
+    pub const MAX_TABS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=99.0;
     /// Vim 模式下光标与窗口上下边缘之间保留行数的可用范围（行）。
     ///
     /// 超出范围的值在读入时忽略并报告；上限取自调参，超过窗口高度一半的值效果相同。
@@ -1009,6 +1083,10 @@ impl Config {
     ///
     /// 超出范围的值在读入时忽略并报告；上限取自调参，更长的等待与服务失去响应无异。
     pub const AI_TIMEOUT_RANGE: std::ops::RangeInclusive<f32> = 10.0..=600.0;
+    /// 语言服务器初始化握手的默认最长等待时间（秒）。
+    pub const LSP_INITIALIZE_TIMEOUT: u64 = 15;
+    /// 语言服务器初始化超时秒数的合法范围（5 到 600 秒）。
+    pub const LSP_INITIALIZE_TIMEOUT_RANGE: std::ops::RangeInclusive<f32> = 5.0..=600.0;
     /// 查找仓库的默认层数：覆盖「目录 / 分组 / 项目」这样的常见结构；扫描在后台进行，有目录项总数
     /// 的上限，较深的层数不会拖慢界面。
     pub const REPOSITORY_SCAN_DEPTH: usize = 3;
@@ -1029,75 +1107,103 @@ impl Config {
     ///
     /// 配置文件不存在或无法确定配置路径时返回默认值；内容无法理解的部分同样退回默认值，
     /// 原因写入问题列表，由调用方提示用户。
-    pub fn load() -> (Config, Vec<String>) {
-        match config_path() {
-            Some(path) => Config::load_from(&path),
-            None => (Config::default(), Vec::new()),
-        }
+    pub fn load() -> (Config, Vec<ConfigProblem>) {
+        config_path().map_or_else(Default::default, |path| Self::load_from(&path))
     }
 
-    /// 读取指定文件中的配置，返回值含义同 [`Config::load`]。
-    ///
-    /// 文件不存在时返回默认值，不报告问题。
-    pub fn load_from(path: &Path) -> (Config, Vec<String>) {
+    /// 读取指定文件中的配置，文件不存在时返回默认值。
+    pub fn load_from(path: &Path) -> (Config, Vec<ConfigProblem>) {
+        let (config, problems, _) = Self::load_with_source(path);
+        (config, problems)
+    }
+
+    /// 启动时保留原文供快捷键检查定位，避免重复读取。
+    pub fn load_with_source(path: &Path) -> (Config, Vec<ConfigProblem>, String) {
         match std::fs::read_to_string(path) {
-            Ok(text) => Config::parse(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
+            Ok(text) => {
+                let (config, problems) = Self::parse_at(path, &text, false);
+                (config.unwrap_or_default(), problems, text)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => (
                 Config::default(),
-                vec![t!("config-read-failed", error = e.to_string())],
+                vec![ConfigProblem::file(
+                    path,
+                    t!("config-read-failed", error = e.to_string()),
+                )],
+                String::new(),
             ),
         }
     }
 
-    /// 重新读入配置文件 `path`（程序运行时用户改写了它），返回值含义同 [`Config::load_from`]。
-    ///
-    /// 读不了或不是 JSON 对象时返回 `None`：调用方保留现有的配置，不退回默认设置。
-    pub fn reload_from(path: &Path) -> Option<(Config, Vec<String>)> {
+    /// 重新读取用户配置，读取失败或顶层不是对象时保留现有设置。
+    pub fn reload_from(path: &Path) -> Option<(Config, Vec<ConfigProblem>)> {
         let text = std::fs::read_to_string(path).ok()?;
-        Json::parse_jsonc(&text)?.0.as_object()?;
-        Some(Config::parse(&text))
+        let (config, problems) = Self::parse_at(path, &text, false);
+        Some((config?, problems))
     }
 
-    /// 解析配置文件内容，返回设置和所有无法理解的地方；任何输入都不会 panic。
-    ///
-    /// 内容按 JSONC 解析：允许行注释、块注释、开头的 BOM，以及最后一项后面的逗号。
+    /// 解析未指定来源的用户配置。
     pub fn parse(text: &str) -> (Config, Vec<String>) {
+        let (config, problems) = Self::parse_at(Path::new("config.json"), text, false);
+        (
+            config.unwrap_or_default(),
+            problems.iter().map(ToString::to_string).collect(),
+        )
+    }
+
+    /// 按用户或项目配置解析文件，无效时返回空值以保留当前设置。
+    pub fn parse_at(
+        path: &Path,
+        text: &str,
+        project: bool,
+    ) -> (Option<Config>, Vec<ConfigProblem>) {
+        let root = match problem::root(path, text) {
+            Ok(root) => root,
+            Err(problems) => return (None, problems),
+        };
         let mut config = Config::default();
-        let mut problems = Vec::new();
-
-        let Some((root, _)) = Json::parse_jsonc(text) else {
-            problems.push(t!("config-invalid-json").to_owned());
-            return (config, problems);
-        };
-
-        let Some(object) = root.as_object() else {
-            problems.push(t!("config-root-not-object").to_owned());
-            return (config, problems);
-        };
-
-        for &(name, fields) in SECTIONS {
-            if let Some(section) = object.get(name) {
-                read_section(&mut config, name, fields, section, &mut problems);
+        let mut pending = problem::Pending::default();
+        let mut problems = pending.root();
+        let sections = if project { PROJECT_SECTIONS } else { SECTIONS };
+        let top = if project { &[][..] } else { TOP_LEVEL };
+        for &(name, fields) in sections {
+            if let Some(section) = root.get(name) {
+                read_section(&mut config, name, fields, section, &mut problems.key(name));
             }
         }
-        for field in TOP_LEVEL {
-            if let Some(value) = object.get(field.key) {
-                (field.read)(&mut config, value, field.key, &mut problems);
+        for field in top {
+            if let Some(value) = root.get(field.key) {
+                (field.read)(&mut config, value, field.key, &mut problems.key(field.key));
             }
         }
-        for key in object.keys().filter(|key| !is_known(key)) {
-            problems.push(t!("config-unknown-key", key = key.as_str()));
+        if let Json::Object(object) = &root {
+            for key in object.keys() {
+                if sections.iter().any(|(name, _)| name == key) || find(top, key).is_some() {
+                    continue;
+                }
+                let allowed = sections
+                    .iter()
+                    .map(|s| s.0)
+                    .chain(top.iter().map(|f| f.key));
+                let message = if project && user_only(key) {
+                    t!("config-project-user-only", key = key.as_str())
+                } else if project {
+                    t!("config-project-unsupported-key", key = key.as_str())
+                } else {
+                    t!("config-unknown-key", key = key.as_str())
+                };
+                problems.key(key).unknown(key, allowed, message);
+            }
         }
-
-        (config, problems)
+        (Some(config), pending.finish(path, text))
     }
 
     /// 序列化为缩进 2 个空格的 JSON，只写出有值的项。
     ///
     /// 各节和各项按固定顺序写出，按严格 JSON 编码，不写注释。
     pub fn to_json(&self) -> String {
-        self.render(None)
+        self.render(None, None)
     }
 
     /// 名为 `name` 的设置（节名加键名如 `editor.size`，或顶层的键如 `theme`）是否写了值；
@@ -1132,10 +1238,14 @@ impl Config {
     /// - 相对 `base` 修改过的项写 `self` 中的值，`self` 中没有值的项不写出。
     /// - 没有修改的项和节按原文件写出，包括读入时报告并忽略的值（例如超出范围的值）。
     /// - 不认识的键原样保留：节内的键写在该节已知的项之后，顶层的键写在最后。
-    fn render(&self, original: Option<(&BTreeMap<String, Json>, &Config)>) -> String {
+    fn render(
+        &self,
+        original: Option<(&BTreeMap<String, Json>, &Config)>,
+        mut servers: Option<BTreeMap<String, Json>>,
+    ) -> String {
         /// 顶层的一项：按固定顺序写出的一节，或单个值。
         enum Entry<'a> {
-            Section(Vec<(&'a str, Json)>),
+            Section(&'a str, Vec<(&'a str, Json)>),
             Value(Json),
         }
 
@@ -1162,14 +1272,37 @@ impl Config {
                 continue;
             }
             let old = old.and_then(Json::as_object);
-            // 没有修改、新位置上也没有的项沿用旧位置上的值。
+            // 没有修改、新位置上也没有的项按从旧位置读入的值写出。
             let moved = |field: &Field| {
                 let root = root.filter(|_| !changed(field))?;
-                moved_from(root, name, field.key).cloned()
+                moved_from(root, name, field.key)?;
+                (field.write)(self)
             };
             let mut items: Vec<(&str, Json)> = fields
                 .iter()
-                .filter_map(|field| Some((field.key, value(field, old).or_else(|| moved(field))?)))
+                .filter_map(|field| {
+                    let current = if name == "lsp"
+                        && field.key == "servers"
+                        && let Some(servers) = servers.take()
+                    {
+                        (!servers.is_empty()).then_some(Json::Object(servers))
+                    } else if name == "plugins" && changed(field) {
+                        original.map_or_else(
+                            || (field.write)(self),
+                            |(_, base)| {
+                                plugins::merge(
+                                    field,
+                                    self,
+                                    base,
+                                    old.and_then(|old| old.get(field.key)),
+                                )
+                            },
+                        )
+                    } else {
+                        value(field, old)
+                    };
+                    Some((field.key, current.or_else(|| moved(field))?))
+                })
                 .collect();
             if let Some(old) = old {
                 let unknown = old
@@ -1178,7 +1311,7 @@ impl Config {
                 items.extend(unknown.map(|(key, value)| (key.as_str(), value.clone())));
             }
             if !items.is_empty() {
-                entries.push((name, Entry::Section(items)));
+                entries.push((name, Entry::Section(name, items)));
             }
         }
         for field in TOP_LEVEL {
@@ -1193,10 +1326,10 @@ impl Config {
 
         let mut out = String::new();
         json::write_object(&mut out, 0, entries, |out, entry, indent| match entry {
-            Entry::Section(items) => {
-                let pairs = items.iter().map(|(key, value)| (*key, value));
-                json::write_object(out, indent, pairs, |out, v, indent| {
-                    v.write_into(out, indent)
+            Entry::Section(section, items) => {
+                let pairs = items.iter().map(|(key, value)| (*key, (*key, value)));
+                json::write_object(out, indent, pairs, |out, (key, v), indent| {
+                    edit::write_field(out, section, key, v, indent)
                 });
             }
             Entry::Value(value) => value.write_into(out, indent),
@@ -1205,60 +1338,76 @@ impl Config {
         out
     }
 
-    /// 读取项目配置（`root` 下的 `.winc/config.json`），只认 `format`、`files` 两节，其他内容
-    /// 报告后忽略。
+    /// 读取 `root` 下的 `.winc/config.json`，采用格式化、文件及语言服务器的项目设置。
+    /// 插件设置由 [`Config::load_project_plugins`] 读取。
     ///
-    /// 文件不存在时返回 `None`；无法读取或无法理解的部分与用户配置相同，退回默认值并报告。
-    /// 远端主机上的目录没有项目配置：这里只读本机的文件，项目配置管的格式化也只在本机运行。
-    pub fn load_project(root: &Path) -> Option<(Config, Vec<String>)> {
-        if winc_backend::is_remote(root) {
-            return None;
-        }
-        let text = match std::fs::read_to_string(project_config_path(root)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    /// 文件不存在时返回 `None`；文件存在但无法读取或解析时仅返回问题，不提供配置。
+    /// `root` 在远端主机上时经连接读取，须在后台线程调用。
+    pub fn load_project(root: &Path) -> Option<(Option<Config>, Vec<ConfigProblem>)> {
+        let path = project_config_path(root);
+        match winc_backend::fs::read_to_string(&path) {
+            Ok(text) => {
+                let (mut config, problems) = Self::parse_at(&path, &text, true);
+                if let Some(config) = &mut config {
+                    config.plugins_active.clear();
+                }
+                Some((config, problems))
+            }
+            Err(e) if winc_backend::fs::is_absent(&e) => None,
             Err(e) => {
-                let problem = t!("config-project-read-failed", error = e.to_string());
-                return Some((Config::default(), vec![problem]));
-            }
-        };
-        Some(Config::parse_project(&text))
-    }
-
-    /// 解析项目配置的内容，规则见 [`Config::load_project`]。
-    pub(crate) fn parse_project(text: &str) -> (Config, Vec<String>) {
-        let mut config = Config::default();
-        let mut problems = Vec::new();
-        let root = Json::parse_jsonc(text);
-        let Some(object) = root.as_ref().and_then(|(root, _)| root.as_object()) else {
-            problems.push(t!("config-project-invalid-json").to_owned());
-            return (config, problems);
-        };
-        for (key, value) in object {
-            if key == "format" {
-                read_section(&mut config, "format", FORMAT, value, &mut problems);
-            } else if key == "files" {
-                read_section(&mut config, "files", FILES, value, &mut problems);
-            } else {
-                problems.push(t!("config-project-unsupported-key", key = key.as_str()));
+                let message = t!("config-project-read-failed", error = e.to_string());
+                Some((None, vec![ConfigProblem::file(&path, message)]))
             }
         }
-        (config, problems)
     }
 
-    /// 是否写有可能含凭据的设置：接口密钥、请求头，以及可能带用户名和密码的代理地址。
+    /// 读取项目配置中的插件开关。远端项目经文件后端读取。
+    pub fn load_project_plugins(root: &Path) -> (BTreeMap<String, bool>, Vec<ConfigProblem>) {
+        let path = project_config_path(root);
+        let text = match winc_backend::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if winc_backend::fs::is_absent(&error) => return Default::default(),
+            Err(error) => {
+                let message = t!("config-project-read-failed", error = error.to_string());
+                return (BTreeMap::new(), vec![ConfigProblem::file(&path, message)]);
+            }
+        };
+        let (config, problems) = Self::parse_at(&path, &text, true);
+        (config.unwrap_or_default().plugins_active, problems)
+    }
+
+    /// 是否写有凭据或可能含凭据的进程环境与服务器选项。
     fn has_credentials(&self) -> bool {
-        self.ai_api_key.is_some() || !self.ai_headers.is_empty() || self.network_proxy.is_some()
+        let command_env = |commands: &BTreeMap<String, Vec<crate::LspCommand>>| {
+            commands
+                .values()
+                .flatten()
+                .any(|command| !command.env.is_empty())
+        };
+        self.ai_api_key.is_some()
+            || !self.ai_headers.is_empty()
+            || self.network_proxy.is_some()
+            || command_env(&self.lsp_commands)
+            || self.lsp_servers.values().any(|server| {
+                !server.env.is_empty()
+                    || server.settings.is_some()
+                    || server.initialization_options.is_some()
+            })
+            || self
+                .remote_hosts
+                .values()
+                .any(|host| !host.env.is_empty() || command_env(&host.lsp_commands))
     }
 
     /// 把相对 `base`（上次读入或写出该文件时的配置）修改过的项写入指定文件，目录不存在时先创建。
     ///
-    /// 其余内容按文件当前的内容保留，其他位置在程序运行期间手动修改的设置不会被覆盖。原文件无法
-    /// 解析或含有注释时，先原样另存为同目录下的 `config.json.bak`，再写出 `self` 的全部设置。
+    /// 单独修改服务器命令时优先编辑对应的条目，保留注释。需要整份写出且原文件无法解析
+    /// 或含有注释时，先原样另存为同目录下的 `config.json.bak`。
+    /// Unix 上的备份使用私有权限；最终配置可能含凭据时也采用私有权限。
     ///
     /// # Errors
     ///
-    /// 原文件无法读取、备份失败、目录创建失败、没有写权限或磁盘错误时返回 `std::io::Error`。
+    /// 原文件无法读取、命令编辑与磁盘上的修改冲突、备份失败、目录创建失败或写入失败时返回错误。
     pub fn save_to(&self, path: &Path, base: &Config) -> std::io::Result<Saved> {
         let old = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -1273,58 +1422,39 @@ impl Config {
         let original = root.as_ref().and_then(|(root, _)| root.as_object());
         let comments = root.as_ref().is_some_and(|&(_, comments)| comments);
 
+        let (edited, servers) =
+            if let Some((root, source)) = original.zip(std::str::from_utf8(&old).ok()) {
+                let source = if source.trim().is_empty() {
+                    "{}\n"
+                } else {
+                    source
+                };
+                let edited = edit::prepare_command_save(self, base, root, source)?;
+                let servers = if edited.is_none() {
+                    edit::merge_lsp_server_settings(self, base, root)?
+                } else {
+                    None
+                };
+                (edited, servers)
+            } else {
+                (None, None)
+            };
         let mut backup = None;
-        if original.is_none() || comments {
+        if edited.is_none() && (original.is_none() || comments) {
             let path = path.with_extension("json.bak");
-            std::fs::write(&path, &old)?;
-            private_if(base.has_credentials(), &path)?;
+            write_private(&path, old)?;
             backup = Some(Backup { path, comments });
         }
-        let text = self.render(original.map(|root| (root, base)));
-        write_atomic(path, &text)?;
-        private_if(self.has_credentials(), path)?;
-        Ok(Saved {
-            config: Config::parse(&text).0,
-            backup,
-        })
+        let text =
+            edited.unwrap_or_else(|| self.render(original.map(|root| (root, base)), servers));
+        let config = Config::parse(&text).0;
+        if config.has_credentials() {
+            write_private(path, text)?;
+        } else {
+            write_atomic(path, &text)?;
+        }
+        Ok(Saved { config, backup })
     }
-}
-
-/// [`Config::save_to`] 的结果。
-#[derive(Debug, PartialEq)]
-pub struct Saved {
-    /// 写入后文件中的配置：修改过的项是新值，其余项取自文件，可能刚在其他位置被手动修改过。
-    ///
-    /// 调用方改用写入后的配置，并以它作为下次写回时的 `base`。
-    pub config: Config,
-    /// 写入前另存的原文件：位置和原因；没有另存时为 `None`。
-    pub backup: Option<Backup>,
-}
-
-/// 写回之前另存的原文件（同目录下的 `config.json.bak`）。
-#[derive(Debug, PartialEq)]
-pub struct Backup {
-    /// 另存的位置。
-    pub path: PathBuf,
-    /// 原文件可以解析但含有注释（写出的文件不保留注释）时为真；原文件无法解析时为假。
-    pub comments: bool,
-}
-
-/// `secret` 为真（配置含有凭据）时把文件 `path` 设为只有本人可以读写，同一台机器上的其他用户
-/// 读不到；其他平台上不做处理。
-///
-/// # Errors
-///
-/// 修改权限失败时返回 `std::io::Error`。
-fn private_if(secret: bool, path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if secret {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (secret, path);
-    Ok(())
 }
 
 /// 返回用户级配置文件的路径；无法确定用户目录时返回 `None`。

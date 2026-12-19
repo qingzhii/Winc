@@ -17,26 +17,39 @@ pub(super) struct NavParts {
 }
 
 impl NavParts {
-    /// 计算分类栏 `nav` 中各部分的位置：列表滚动到 `scroll`，`share` 返回每一页的显示比例
-    /// （模块开关时按比例收放，为 0 时不列出）。
-    pub(super) fn compute(nav: Rect, scroll: f32, share: impl Fn(SettingsPage) -> f32) -> Self {
+    /// 计算分类栏 `nav` 中各部分的位置：搜索框的左边缘在 `search_x`（关闭按钮在左上角时让到它
+    /// 右边），列表滚动到 `scroll`，`share` 返回每一页的显示比例（模块开关时按比例收放，为 0 时
+    /// 不列出）。
+    pub(super) fn compute(
+        nav: Rect,
+        search_x: f32,
+        nav_top: f32,
+        scroll: f32,
+        share: impl Fn(SettingsPage) -> f32,
+    ) -> Self {
+        let row_inset = if nav_top > 0.0 { 10.0 } else { 8.0 };
+        let search_y = if nav_top > 0.0 {
+            nav.y + nav_top
+        } else {
+            nav.y + (SETTINGS_HEADER - SETTINGS_CONTROL_H) / 2.0
+        };
         let search = Rect::new(
-            nav.x + 8.0,
-            nav.y + (SETTINGS_HEADER - SETTINGS_CONTROL_H) / 2.0,
-            (nav.w - 16.0).max(0.0),
+            search_x,
+            search_y,
+            (nav.right() - row_inset - search_x).max(0.0),
             SETTINGS_CONTROL_H,
         );
         let top = (search.bottom() + 4.0).min(nav.bottom());
         let list = Rect::new(nav.x, top, nav.w, (nav.bottom() - top - 4.0).max(0.0));
-        let mut y = search.bottom() + 8.0;
+        let mut y = search.bottom() + if nav_top > 0.0 { 10.0 } else { 8.0 };
         let mut pages: Vec<_> = SettingsPage::ALL
             .into_iter()
             .filter_map(|page| {
                 let share = share(page);
                 let row = Rect::new(
-                    nav.x + 8.0,
+                    nav.x + row_inset,
                     y,
-                    (nav.w - 16.0).max(0.0),
+                    (nav.w - 2.0 * row_inset).max(0.0),
                     SETTINGS_NAV_ROW * share,
                 );
                 y += (SETTINGS_NAV_ROW + SETTINGS_NAV_GAP) * share;

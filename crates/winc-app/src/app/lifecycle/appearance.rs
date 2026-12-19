@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// 独立设置窗口在 100% 缩放下的最小尺寸（逻辑像素）。
+pub(super) fn settings_window_min(zoom: f32) -> (f64, f64) {
+    let zoom = f64::from(zoom);
+    ((660.0 * zoom).round(), (480.0 * zoom).round())
+}
+
 impl App {
     /// 返回界面缩放倍数（配置中的 `ui.zoom` 除以 100，未设置时为 1）。
     pub(crate) fn zoom(&self) -> f32 {
@@ -18,6 +24,7 @@ impl App {
         if let Some(lights) = &self.link.traffic_lights {
             lights.set_zoom(f64::from(zoom));
         }
+        self.measure_fonts();
         self.ime.last_area = None;
     }
 
@@ -27,15 +34,27 @@ impl App {
     /// 回有效范围。
     pub(in crate::app) fn apply_zoom(&mut self) {
         self.sync_zoom();
+        if self.is_settings_window()
+            && let Some(window) = &self.window.handle
+        {
+            let (min_w, min_h) = settings_window_min(self.zoom());
+            window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+        }
         self.place_traffic_lights();
         self.relayout();
         self.clamp_scroll();
         self.request_redraw();
     }
 
-    /// 按当前字号重新测量字体度量；字号或字体变化后调用。
+    /// 按当前字号与渲染缩放比例重新测量字体度量；字号、字体或缩放比例变化后调用。
     pub(in crate::app) fn measure_fonts(&mut self) {
-        self.metrics = TextMetrics::of(&self.frame.fonts, &self.fonts);
+        let scale = self
+            .frame
+            .renderer
+            .as_ref()
+            .map_or(1.0, |renderer| renderer.scale());
+        self.metrics = TextMetrics::of(&self.frame.fonts, &self.fonts, scale);
+        self.editor.set_advance(self.metrics.advance);
     }
 
     /// 按配置应用新的字号（逻辑像素）。
@@ -54,28 +73,37 @@ impl App {
     /// 应用主题选择：`Auto` 交由系统决定，`Dark`、`Light` 固定为指定外观。
     pub(in crate::app) fn apply_theme(&mut self, choice: ThemeChoice) {
         self.theme_choice = choice;
-        // 系统菜单、提示框和面板按窗口外观显示深浅。
-        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        // macOS 要先解除窗口的固定外观，才能取得系统的外观。
+        #[cfg(target_os = "macos")]
         if let Some(window) = &self.window.handle {
             window.set_theme(forced_theme(&choice));
-            #[cfg(target_os = "macos")]
             self.defer_traffic_lights();
         }
-
         let current = if self.palette.dark {
             Theme::Dark
         } else {
             Theme::Light
         };
         let theme = forced_theme(&choice).or_else(|| self.system_theme());
+        // Windows 上窗口和编辑器共用同一次注册表查询的结果。
+        #[cfg(windows)]
+        if let Some(window) = &self.window.handle {
+            window.set_theme(theme);
+        }
         self.set_theme(theme.unwrap_or(current));
     }
 
     /// 系统当前的外观，取不到时为深色；还没有窗口时返回 `None`。
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(target_os = "macos")]
     pub(in crate::app) fn system_theme(&self) -> Option<Theme> {
         let window = self.window.handle.as_ref()?;
         Some(window.theme().unwrap_or(Theme::Dark))
+    }
+
+    /// 注册表中的系统外观，读取失败时为深色。不依赖窗口，建窗口之前也能取得。
+    #[cfg(windows)]
+    pub(in crate::app) fn system_theme(&self) -> Option<Theme> {
+        Some(crate::windows::system_theme().unwrap_or(Theme::Dark))
     }
 
     /// 门户报告的系统外观（见 `crate::color_scheme`），取不到时为深色。
@@ -88,8 +116,13 @@ impl App {
     pub(crate) fn system_theme_changed(&mut self, theme: Theme) {
         #[cfg(target_os = "macos")]
         self.defer_traffic_lights();
-        if forced_theme(&self.theme_choice).is_none() && self.palette.dark != (theme == Theme::Dark)
+        if self.palette.dark != (theme == Theme::Dark) && forced_theme(&self.theme_choice).is_none()
         {
+            // 窗口的系统外观（标题栏、系统菜单、输入法窗口）一并切换。
+            #[cfg(windows)]
+            if let Some(window) = &self.window.handle {
+                window.set_theme(Some(theme));
+            }
             self.set_theme(theme);
         }
     }
@@ -110,6 +143,15 @@ impl App {
     /// 深色（`dark`）或浅色外观时用的主题。
     pub(crate) fn theme_palette(&self, dark: bool) -> Arc<Palette> {
         Arc::clone(&self.themes.list(dark)[self.theme_slot(dark)].palette)
+    }
+
+    /// 终端内容区使用的配色：按 `terminal.theme` 跟随窗口主题，或固定使用已选的浅色/深色主题。
+    pub(crate) fn terminal_palette(&self) -> Arc<Palette> {
+        match self.config.terminal_theme {
+            Some(ThemeChoice::Light) => self.theme_palette(false),
+            Some(ThemeChoice::Dark) => self.theme_palette(true),
+            Some(ThemeChoice::Auto) | None => Arc::clone(&self.palette),
+        }
     }
 
     /// 切到 `theme` 对应的主题，终端跟着换配色。
@@ -141,6 +183,10 @@ impl App {
 
     /// 替换共享主题列表，清除指向旧列表的界面状态并更新当前配色。
     pub(crate) fn reload_themes(&mut self, themes: Arc<Themes>) {
+        self.apply_plugin_themes(themes);
+    }
+
+    pub(in crate::app) fn replace_themes(&mut self, themes: Arc<Themes>) {
         use crate::app::input::context_menu::MenuTarget;
 
         self.themes = themes;
@@ -188,7 +234,7 @@ impl App {
             }
             // 有渲染器时就地换字体，共用这份字体的窗口一同更新。
             Some(renderer) => renderer.set_fonts(&fonts).map_err(|_| unusable())?,
-            None => self.frame.fonts = FontSystem::new(&fonts).map_err(|_| unusable())?,
+            None => self.frame.fonts = new_font_system(&fonts).map_err(|_| unusable())?,
         }
         // 预览的排版和测量结果按旧字体算出，全部重排。
         self.preview.markdown.layout = None;
@@ -196,6 +242,39 @@ impl App {
 
         self.apply_font_sizes();
         Ok(())
+    }
+}
+
+/// 创建字体系统并在 Windows 上同步系统的 `ClearType` 抗锯齿设置。
+pub(crate) fn new_font_system(set: &FontSet) -> Result<FontSystem, cpui_render::Error> {
+    let fonts = FontSystem::new(set)?;
+    #[cfg(windows)]
+    fonts.set_desktop_settings(crate::windows::desktop_text_settings());
+    Ok(fonts)
+}
+
+/// 按 Windows 字体平滑设置构造渲染层的桌面文字抗锯齿参数。
+#[cfg(any(windows, test))]
+pub(crate) fn windows_desktop_text_settings(
+    smoothing: bool,
+    cleartype: bool,
+    bgr: bool,
+) -> cpui_render::DesktopTextSettings {
+    use cpui_render::{DesktopAntialias, DesktopTextSettings, SubpixelOrder};
+    let antialias = if !smoothing {
+        DesktopAntialias::None
+    } else if cleartype {
+        DesktopAntialias::Subpixel(if bgr {
+            SubpixelOrder::Bgr
+        } else {
+            SubpixelOrder::Rgb
+        })
+    } else {
+        DesktopAntialias::Grayscale
+    };
+    DesktopTextSettings {
+        antialias: Some(antialias),
+        hinting: Some(true),
     }
 }
 
@@ -338,4 +417,30 @@ pub(super) fn configured_theme_slot(config: &Config, themes: &Themes, dark: bool
         &config.light_theme
     };
     themes.index(dark, id.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_desktop_text_settings;
+    use cpui_render::{DesktopAntialias, SubpixelOrder};
+
+    #[test]
+    fn windows_font_smoothing_maps_to_cleartype_grayscale_or_none() {
+        assert_eq!(
+            windows_desktop_text_settings(false, true, false).antialias,
+            Some(DesktopAntialias::None)
+        );
+        assert_eq!(
+            windows_desktop_text_settings(true, false, false).antialias,
+            Some(DesktopAntialias::Grayscale)
+        );
+        assert_eq!(
+            windows_desktop_text_settings(true, true, false).antialias,
+            Some(DesktopAntialias::Subpixel(SubpixelOrder::Rgb))
+        );
+        assert_eq!(
+            windows_desktop_text_settings(true, true, true).antialias,
+            Some(DesktopAntialias::Subpixel(SubpixelOrder::Bgr))
+        );
+    }
 }

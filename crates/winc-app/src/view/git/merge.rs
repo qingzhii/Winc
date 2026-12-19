@@ -81,21 +81,21 @@ pub(in crate::view) fn draw_marker(
     };
     let (color, title) = if line == conflict.start {
         (
-            p.diff_modified.word,
+            p.diff_modified.head,
             side(t!("git-merge-side-current"), &conflict.ours_label),
         )
     } else if Some(line) == conflict.base {
-        (p.diff_deleted.word, t!("git-merge-side-base").to_owned())
+        (p.diff_deleted.head, t!("git-merge-side-base").to_owned())
     } else if line == conflict.middle {
         (
-            p.diff_added.word,
+            p.diff_added.head,
             side(t!("git-merge-side-incoming"), &conflict.theirs_label),
         )
     } else {
         // `>>>>>>>`：覆盖标记文字，只绘制一道收尾的细线。
         frame.surface_clipped(band, 0.0, p.editor_bg, band);
         let rule = Rect::new(band.x, (band.y + band.h / 2.0 - 1.0).round(), band.w, 2.0);
-        frame.rect_clipped(rule, 0.0, p.diff_added.word, band);
+        frame.rect_clipped(rule, 0.0, p.diff_added.head, band);
         return;
     };
     frame.rect_clipped(band, 0.0, color, band);
@@ -278,6 +278,7 @@ pub(in crate::view) fn conflict_shade(p: &Palette) -> DiffShade {
     DiffShade {
         line: p.error.alpha(0.12),
         word: p.error.alpha(0.24),
+        head: p.error.alpha(0.24),
         edge: p.error.alpha(0.45),
         mark: p.error,
     }
@@ -561,7 +562,7 @@ fn draw_side_pane(
         );
     }
 
-    // 逐行追溯一栏：色条按提交新旧深浅，同一次提交只在第一行写作者和时间，画法与编辑区相同。
+    // 逐行追溯一栏：色条按提交新旧深浅，每行写作者和时间，画法与编辑区相同。
     if let Some(blame) = &blame {
         let ages = blame_ages(blame);
         let now = std::time::SystemTime::now()

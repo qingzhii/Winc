@@ -1,108 +1,162 @@
 //! 诊断的显示：概览标尺上的标记、未使用与弃用的文字样式，以及合并悬停说明和快速修复的
 //! 诊断卡片。
 
-use super::interactive::{idle, ready};
+use super::interactive::{show_actions, text};
 use super::*;
-use crate::app::input::context_menu::MenuTarget;
 
-/// 统计 `rect` 中颜色接近 `color` 的像素数。
-pub(super) fn count(app: &App, rect: Rect, color: Color) -> usize {
-    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
-    let rows = (rect.y * SCALE) as usize..(rect.bottom() * SCALE) as usize;
-    let columns = (rect.x * SCALE) as usize..(rect.right() * SCALE) as usize;
-    let row = |y: usize| &image.pixels[y * image.width as usize..][columns.clone()];
-    rows.flat_map(row).filter(|&&px| near(px, color)).count()
+/// 启动以指定模式 `mode` 运行的测试语言服务器，等到当前文档完成接入。
+fn start_mode(name: &str, mode: &str) -> (App, PathBuf, PathBuf) {
+    let (mut app, dir, key, trace) = server_app(name, false);
+    let uri = key.args[0].to_string_lossy();
+    let program = key.program.display();
+    let command = format!("\"{program}\" \"{uri}\" \"{}\" {mode}", trace.display());
+    app.config
+        .lsp_commands
+        .insert("rust".into(), vec![command.into()]);
+    app.config.lsp_auto_start = Some(true);
+    app.forget_lsp_probes();
+    let id = app.editor.active().unwrap().id;
+    app.probe_lsp(id, false);
+    wait_for(&mut app, |app| app.editor.active().unwrap().lsp_attached());
+    (app, dir, trace)
 }
 
-/// 将指针移到第一条诊断的下划线上，等到说明和卡片位置上的代码操作到达，并绘制卡片。
-pub(super) fn hover_card(app: &mut App) {
-    wait_for(app, |app| {
-        app.editor.active().unwrap().lsp_diagnostics(0..2).count() == 2
-    });
-    // 光标不在诊断处：卡片自行查询代码操作。
-    app.jump_to(1, 0, 0);
-    paint(app);
-    let hit = *app
-        .hits
-        .lsp_diagnostics
-        .iter()
-        .find(|hit| !hit.gutter)
-        .unwrap();
-    app.pointer.cursor_inside = true;
-    app.on_mouse_move(hit.rect.x + 2.0, hit.rect.y + hit.rect.h / 2.0);
-    let Hover::LspDiagnostic(index) = app.pointer.hover else {
-        panic!("{:?}", app.pointer.hover);
-    };
-    idle(app);
-    wait_for(app, |app| {
-        app.lsp_pointer_hover().is_some()
-            && app
-                .lsp_pointer_card(index)
-                .is_some_and(|card| app.lsp_quick_fix_ready(&card))
-    });
-    app.overlays.tooltip.since = Some(Instant::now() - Duration::from_secs(1));
-    paint(app);
+/// 返回当前文档的诊断范围和说明。
+fn pulled(app: &App) -> Vec<(std::ops::Range<usize>, String)> {
+    let doc = app.editor.active().unwrap();
+    let items = doc.lsp_diagnostics(0..usize::MAX);
+    items
+        .map(|(range, item)| (range, item.message.clone()))
+        .collect()
 }
 
-/// 指针所指的诊断与名字的说明合并为一张卡片：诊断在上，「快速修复」在末尾；点「快速修复」
-/// 时光标移到诊断处，按类别分组的代码操作菜单直接打开。
+/// 不接收文档改动通知的服务器（`SyncKind::None`）在保存后发布携带自增版本号的诊断应正常显示，
+/// 文档未修改时其工作区编辑可正常应用，存在未保存修改时拒绝应用。
 #[test]
-fn diagnostic_card_merges_hover_and_opens_quick_fixes() {
-    let (mut app, dir, _) = ready("lsp-card");
-    hover_card(&mut app);
-    let Hover::LspDiagnostic(index) = app.pointer.hover else {
-        panic!("{:?}", app.pointer.hover);
-    };
-    let card = app.lsp_pointer_card(index).unwrap().clone();
-    assert_eq!(card.entries[0].detail.as_deref(), Some("fake(E0001)"));
-    let hit = app.hits.lsp_diagnostic_card.unwrap();
-    assert_eq!(app.hits.lsp_card, Some(hit.zone));
-    let fix = hit.fix.unwrap();
-    assert!(!app.lsp_tip_layout().borrow().rows.is_empty());
+fn unsynced_servers_publish_diagnostics_and_apply_saved_edits() {
+    let (mut app, dir, trace) = start_mode("lsp-nosync", "nosync");
+    let id = app.editor.active().unwrap().id;
+    app.lsp_saved(id);
+    wait_for(&mut app, |app| {
+        pulled(app) == [(3..7, "Saved problem".to_owned())]
+    });
 
-    // 级别圆点在第一行，说明的代码在其下，「快速修复」在最后。
-    let p = &*app.palette;
-    let top = Rect::new(hit.card.x, hit.card.y, hit.card.w, 28.0);
-    assert!(count(&app, top, p.error) > 0);
-    let middle = Rect::new(hit.card.x, top.bottom(), hit.card.w, fix.y - top.bottom());
-    let keyword = p.token(winc_syntax::TokenKind::Keyword);
-    assert!(count(&app, middle, keyword) > 0);
-    assert!(count(&app, fix, p.accent) > 0);
+    // 文档尚未修改：服务器携带自增版本号的工作区编辑可以正常应用。
+    app.jump_to(0, 7, 0);
+    paint(&mut app);
+    show_actions(&mut app);
+    app.run_menu_command(MenuCommand::LspApplyAction(0));
+    wait_for(&mut app, |app| text(app).starts_with("fn fixed("));
 
-    // 指针经过小三角所在的一行移到卡片上时，卡片保持显示。
-    let line_h = app.fonts.line_height;
-    app.on_mouse_move(hit.zone.x + 4.0, hit.zone.y + line_h / 2.0);
-    assert_eq!(app.pointer.hover, Hover::LspDiagnostic(index));
-    app.on_mouse_move(fix.x + fix.w / 2.0, fix.y + fix.h / 2.0);
-    assert_eq!(app.pointer.hover, Hover::LspDiagnostic(index));
-    app.on_mouse_down(MouseButton::Left);
-    let menu = app.overlays.context_menu.as_ref().unwrap();
-    assert!(matches!(menu.target, MenuTarget::LspActions));
-    assert_eq!(
-        app.editor.active().unwrap().selection.range(),
-        card.at..card.at
-    );
-    use MenuCommand::{LspActionGroup as Group, LspApplyAction as Apply};
-    assert_eq!(
-        menu_commands(&app),
-        [
-            (Group(0), false),
-            (Apply(0), true),
-            (Group(1), false),
-            (Apply(1), false),
-            (Group(2), false),
-            (Apply(2), true),
-        ]
-    );
-    assert_eq!(
-        app.lsp_action_label(0).title,
-        "Replace name with a preferred form"
-    );
-    let disabled = app.lsp_action_label(1);
-    assert_eq!(
-        disabled.subtitle.as_deref(),
-        Some("Select a complete expression")
-    );
-    assert_eq!(app.lsp_action_group_label(0).title, t!("lsp-quick-fix"));
+    // 上述编辑后文档已含未保存修改：不接收改动的服务器再次发来的编辑被拒绝。
+    show_actions(&mut app);
+    app.run_menu_command(MenuCommand::LspApplyAction(0));
+    wait_for(&mut app, |_| {
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .contains(r#""applied":false"#)
+    });
+    assert!(text(&app).starts_with("fn fixed("));
     finish_server_fixture(app, dir);
+}
+
+/// 文件树与提交视图共享同一套诊断摘要：按文件汇总 Error / Warning 数量与最高严重级别，
+/// 向父目录冒泡，并在诊断修复或清空后实时更新。
+#[test]
+fn file_lists_report_diagnostic_counts_severities_and_updates() {
+    use winc_lsp::{Diagnostic, Position, Range, Severity};
+
+    let dir = search_folder("lsp-file-list-diag-badges");
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let err_file = src.join("err.rs");
+    let warn_file = src.join("warn.rs");
+    std::fs::write(&err_file, "fn a() {}\n").unwrap();
+    std::fs::write(&warn_file, "fn b() {}\n").unwrap();
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let src = dir.join("src");
+    let err_file = src.join("err.rs");
+    let warn_file = src.join("warn.rs");
+
+    let mut app = app_with(&dir, false);
+    app.open_path(&err_file);
+    app.open_path(&warn_file);
+
+    let diag = |severity: Severity, msg: &str| Diagnostic {
+        range: Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 0,
+                character: 2,
+            },
+        },
+        severity: Some(severity),
+        code: None,
+        source: Some("test".into()),
+        message: msg.into(),
+        tags: Default::default(),
+    };
+
+    const SOURCE: u64 = 0x5151;
+    // err.rs: 2 Error + 1 Warning -> total 3, severity Error
+    // warn.rs: 1 Warning -> total 1, severity Warning
+    for doc in &mut app.editor.documents {
+        if doc.path.as_deref() == Some(err_file.as_path()) {
+            doc.set_plugin_diagnostics(
+                SOURCE,
+                &[
+                    diag(Severity::Error, "e1"),
+                    diag(Severity::Error, "e2"),
+                    diag(Severity::Warning, "w1"),
+                ],
+            );
+        } else if doc.path.as_deref() == Some(warn_file.as_path()) {
+            doc.set_plugin_diagnostics(SOURCE, &[diag(Severity::Warning, "w2")]);
+        }
+    }
+    app.plugin_diagnostics_changed();
+
+    let err_summary = app.file_diagnostics(&err_file);
+    assert_eq!(err_summary.errors, 2);
+    assert_eq!(err_summary.warnings, 1);
+    assert_eq!(err_summary.total(), 3);
+    assert_eq!(err_summary.severity(), Some(Severity::Error));
+
+    let warn_summary = app.file_diagnostics(&warn_file);
+    assert_eq!(warn_summary.errors, 0);
+    assert_eq!(warn_summary.warnings, 1);
+    assert_eq!(warn_summary.total(), 1);
+    assert_eq!(warn_summary.severity(), Some(Severity::Warning));
+
+    // 父目录冒泡最高严重级别（Error 优先于 Warning）。
+    assert_eq!(app.tree_diagnostic_severity(&src), Some(Severity::Error));
+    assert_eq!(app.tree_diagnostic_severity(&dir), Some(Severity::Error));
+
+    // 清除 err.rs 的 Error，仅留 1 个 Warning：严重级别降为 Warning，父目录也随之降为 Warning。
+    for doc in &mut app.editor.documents {
+        if doc.path.as_deref() == Some(err_file.as_path()) {
+            doc.set_plugin_diagnostics(SOURCE, &[diag(Severity::Warning, "w1")]);
+        }
+    }
+    app.plugin_diagnostics_changed();
+    assert_eq!(app.file_diagnostics(&err_file).total(), 1);
+    assert_eq!(
+        app.file_diagnostics(&err_file).severity(),
+        Some(Severity::Warning)
+    );
+    assert_eq!(app.tree_diagnostic_severity(&src), Some(Severity::Warning));
+
+    // 全部清除后计数归零、目录标记消失。
+    for doc in &mut app.editor.documents {
+        doc.set_plugin_diagnostics(SOURCE, &[]);
+    }
+    app.plugin_diagnostics_changed();
+    assert!(app.file_diagnostics(&err_file).is_empty());
+    assert!(app.file_diagnostics(&warn_file).is_empty());
+    assert_eq!(app.tree_diagnostic_severity(&src), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

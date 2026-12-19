@@ -253,7 +253,7 @@ impl App {
             return;
         }
         self.set_git_panel_open(true);
-        self.focus = Focus::GitPanel;
+        self.set_focus(Focus::GitPanel);
         self.relayout();
         self.leave_unshown_panel();
         self.request_redraw();
@@ -262,7 +262,7 @@ impl App {
     /// 窗口太矮、面板排不下（见 [`App::place_git_panel`]）时，焦点不停在看不见的面板上。
     pub(in crate::app) fn leave_unshown_panel(&mut self) {
         if self.focus == Focus::GitPanel && !self.git_panel_shown() {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
     }
 
@@ -283,6 +283,7 @@ impl App {
 
     /// 隐藏面板；日志仍然保留，再次显示时原样出现。焦点在面板上时回到编辑区。
     pub(in crate::app) fn hide_git_panel(&mut self) {
+        self.git.log.refs_popover = None;
         self.set_git_panel_open(false);
         // 最大化的面板直接收起：先还原再滑下去会多一次跳动。
         if std::mem::take(&mut self.git.panel.full) {
@@ -292,7 +293,7 @@ impl App {
             self.focus,
             Focus::GitPanel | Focus::LogFilter | Focus::LogBranchSearch
         ) {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
         self.relayout();
         self.request_redraw();
@@ -317,10 +318,11 @@ impl App {
         // 关掉的是显示着的日志：筛选输入框换成之后显示的日志的筛选文字。
         if shown {
             if matches!(self.focus, Focus::LogFilter | Focus::LogBranchSearch) {
-                self.focus = Focus::GitPanel;
+                self.set_focus(Focus::GitPanel);
             }
             self.git.log.file = None;
             self.git.log.text_sel = None;
+            self.git.log.refs_popover = None;
             self.sync_log_filter();
         }
         self.request_redraw();
@@ -339,6 +341,7 @@ impl App {
 
     /// 关闭面板中的全部日志并隐藏面板（关闭目录时）。
     pub(in crate::app) fn close_panel_logs(&mut self) {
+        self.git.log.refs_popover = None;
         for doc in std::mem::take(&mut self.git.panel.docs) {
             self.git.log.forget(doc.id);
         }
@@ -355,16 +358,18 @@ impl App {
             self.git.panel.at = i;
             self.git.log.file = None;
             self.git.log.text_sel = None;
+            self.git.log.refs_popover = None;
             self.sync_log_filter();
             self.follow_panel_history();
         }
-        self.focus = Focus::GitPanel;
+        self.set_focus(Focus::GitPanel);
         self.request_redraw();
     }
 
     /// 全部日志移到面板（面板模式）：编辑区的日志标签依次移入面板，显示当前标签的那个日志。
     /// `focus` 为真时焦点放进面板（本窗口中的操作）；随另一个窗口改了配置而移动时不抢焦点。
     pub(in crate::app) fn move_logs_to_panel(&mut self, focus: bool) {
+        self.git.log.refs_popover = None;
         let active = self
             .editor
             .active()
@@ -391,7 +396,7 @@ impl App {
         let open = !panel.docs.is_empty();
         self.set_git_panel_open(open);
         if open && focus {
-            self.focus = Focus::GitPanel;
+            self.set_focus(Focus::GitPanel);
         }
         self.relayout();
         self.request_redraw();
@@ -400,6 +405,7 @@ impl App {
     /// 全部日志移到编辑区（编辑区模式）：面板中的日志依次成为编辑区的标签，面板中显示的那个成为
     /// 当前标签，面板随之关闭。
     pub(in crate::app) fn move_logs_to_editor(&mut self) {
+        self.git.log.refs_popover = None;
         let shown = self.git.panel.current().map(|d| d.id);
         let docs = std::mem::take(&mut self.git.panel.docs);
         self.set_git_panel_open(false);
@@ -416,7 +422,7 @@ impl App {
             self.editor.active = Some(index);
         }
         if self.focus == Focus::GitPanel {
-            self.focus = Focus::Editor;
+            self.set_focus(Focus::Editor);
         }
         self.relayout();
         self.request_redraw();
@@ -487,7 +493,7 @@ impl App {
         if self.git.panel.open {
             self.hide_git_panel();
         } else {
-            self.focus = Focus::GitPanel;
+            self.set_focus(Focus::GitPanel);
             self.toggle_git_panel();
         }
     }
@@ -508,7 +514,7 @@ impl App {
             }
             PanelHit::Maximize => self.toggle_git_panel_full(),
             PanelHit::Hide => self.hide_git_panel(),
-            PanelHit::Body => self.focus = Focus::GitPanel,
+            PanelHit::Body => self.set_focus(Focus::GitPanel),
             PanelHit::Divider => {}
         }
         self.request_redraw();
@@ -535,6 +541,7 @@ impl App {
 
     /// 最大化或还原面板。
     pub(in crate::app) fn toggle_git_panel_full(&mut self) {
+        self.git.log.refs_popover = None;
         self.git.panel.full = !self.git.panel.full;
         self.relayout();
         self.request_redraw();

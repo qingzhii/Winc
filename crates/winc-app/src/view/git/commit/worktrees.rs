@@ -36,8 +36,23 @@ pub(super) fn draw_worktrees(
     };
     let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(area);
-    let line = Rect::new(area.x, area.y, area.w, 1.0);
-    frame.rect_clipped(line, 0.0, p.separator, clip);
+    let active_divider = app.commit_drawer_divider_active(crate::app::CommitDrawer::Worktrees);
+    let line = Rect::new(
+        area.x,
+        area.y,
+        area.w,
+        if active_divider { 2.0 } else { 1.0 },
+    );
+    frame.rect_clipped(
+        line,
+        0.0,
+        if active_divider {
+            p.accent
+        } else {
+            p.separator
+        },
+        clip,
+    );
     let size = app.fonts.ui_small;
     let band = |row: usize| {
         let y = area.y + crate::app::DRAWER_TOP + row as f32 * COMMIT_ROW;
@@ -83,19 +98,32 @@ pub(super) fn draw_worktrees(
     }
     let mut still = Vec::new();
     let hits = if moving { &mut still } else { hits };
+    let rows_top = area.y + crate::app::DRAWER_TOP + COMMIT_ROW;
+    let rows_clip = clip.intersect(Rect::new(
+        area.x,
+        rows_top,
+        area.w,
+        (area.bottom() - rows_top).max(0.0),
+    ));
+    let scroll = app.git.commit.worktrees.scroll;
 
     for (n, line) in app.worktree_lines().into_iter().enumerate() {
-        let row = band(n + 1);
+        let mut row = band(n + 1);
+        row.y -= scroll;
+        if row.bottom() <= rows_clip.y || row.y >= rows_clip.bottom() {
+            continue;
+        }
+        let hit_row = row.intersect(rows_clip);
         let i = match line {
             WorktreeLine::Place(i) => i,
             WorktreeLine::More(rest) => {
                 if app.pointer.hover == Hover::Commit(CommitTarget::WorktreeMore) {
-                    frame.rect_clipped(shade(row), RADIUS_ROW, p.hover, clip);
+                    frame.rect_clipped(shade(row), RADIUS_ROW, p.hover, rows_clip);
                 }
                 let text = t!("git-worktree-more", count = rest);
                 let x = row.x + STASH_TITLE;
-                ui_text_small(frame, app, x, row, &text, p.text_muted, clip);
-                hits.push((row, CommitTarget::WorktreeMore));
+                ui_text_small(frame, app, x, row, &text, p.text_muted, rows_clip);
+                hits.push((hit_row, CommitTarget::WorktreeMore));
                 continue;
             }
         };
@@ -107,7 +135,7 @@ pub(super) fn draw_worktrees(
             Hover::Commit(CommitTarget::WorktreeRow(h) | CommitTarget::WorktreeMenu(h)) if h == i
         );
         if hovered {
-            frame.rect_clipped(shade(row), RADIUS_ROW, p.hover, clip);
+            frame.rect_clipped(shade(row), RADIUS_ROW, p.hover, rows_clip);
         }
         let cy = row.y + row.h / 2.0;
         let state = app.place_state(&place.path);
@@ -119,10 +147,10 @@ pub(super) fn draw_worktrees(
         if hovered {
             let more = end_slot(row);
             let on = app.pointer.hover == Hover::Commit(CommitTarget::WorktreeMenu(i));
-            draw_button(frame, p, more, clip, on, false);
+            draw_button(frame, p, more, rows_clip, on, false);
             let color = if on { p.text } else { p.text_muted };
-            icons::more(frame, center(more), color, clip);
-            hits.push((more, CommitTarget::WorktreeMenu(i)));
+            icons::more(frame, center(more), color, rows_clip);
+            hits.push((more.intersect(rows_clip), CommitTarget::WorktreeMenu(i)));
             right = more.x - 6.0;
         }
         // 不在当前分支上的提交数；已合并时显示「已合并」。
@@ -142,30 +170,35 @@ pub(super) fn draw_worktrees(
                 continue;
             }
             let w = frame.measure(Font::ui(size), &text);
-            ui_text_small(frame, app, right - w, row, &text, ink, clip);
+            ui_text_small(frame, app, right - w, row, &text, ink, rows_clip);
             right -= w + 8.0;
         }
-        let room = clip.intersect(Rect::new(row.x, row.y, (right - row.x).max(0.0), row.h));
+        let room = rows_clip.intersect(Rect::new(row.x, row.y, (right - row.x).max(0.0), row.h));
         let ink = if place.current {
             p.accent
         } else {
             p.text_muted
         };
         icons::worktree_small(frame, (row.x + WORKTREE_ICON, cy), ink, room);
-        // 名字放不下时截短；分支使用剩余的宽度，不足 [`BRANCH_MIN`] 时不显示。
+        // 名字放不下时截短；当前工作树为「当前」预留宽度避免被截断，其余分支使用剩余宽度，
+        // 不足 [`BRANCH_MIN`] 时不显示。
         let ink = if place.missing { p.text_dim } else { p.text };
         let left = row.x + WORKTREE_NAME;
-        let name = fit(
-            frame,
-            &place.label,
-            app.fonts.ui,
-            (right - left).max(0.0),
-            false,
-        );
-        let x = ui_text(frame, app, left, row, &name, ink, room);
-        if place.current {
+        let current = place.current.then(|| {
             let text = t!("git-commit-repository-current");
-            ui_text_small(frame, app, x + 8.0, row, text, p.accent, room);
+            (text, frame.measure(Font::ui(size), text))
+        });
+        let avail = (right - left).max(0.0);
+        let name_max = match current {
+            Some((_, w)) if avail >= 8.0 + w => avail - 8.0 - w,
+            _ => avail,
+        };
+        let name = fit(frame, &place.label, app.fonts.ui, name_max, false);
+        let x = ui_text(frame, app, left, row, &name, ink, room);
+        if let Some((text, w)) = current {
+            if x + 8.0 + w <= right + 0.5 {
+                ui_text_small(frame, app, x + 8.0, row, text, p.accent, room);
+            }
         } else if let Some(head) = &state.head {
             let lock = if locked { LOCK_ROOM } else { 0.0 };
             let width = right - lock - (x + BRANCH_TEXT);
@@ -181,6 +214,6 @@ pub(super) fn draw_worktrees(
                 icons::lock(frame, (x + LOCK_ROOM / 2.0 + 2.0, cy), p.text_dim, room);
             }
         }
-        hits.push((row, CommitTarget::WorktreeRow(i)));
+        hits.push((hit_row, CommitTarget::WorktreeRow(i)));
     }
 }

@@ -94,7 +94,7 @@ pub(super) fn draw_other_rows(
                     let end = strip.map_or(band.right() - 6.0, |s| s.first.x - 4.0);
                     let room = (end - text_x).max(0.0);
                     let parts = dir_parts(app, frame, label, Some(room));
-                    draw_dir_parts(app, frame, (text_x, band), &parts, |_| 1.0, list);
+                    draw_dir_parts(app, frame, (text_x, band), &parts, |_| 1.0, "", list);
                     if let Some(strip) = strip {
                         draw_row_actions(app, frame, (strip, actions), list, hits);
                     }
@@ -487,10 +487,14 @@ fn draw_other_group(
 ) {
     let p = &*app.palette;
     let staging = app.git.commit.staging();
-    let summary = app.other_status(repo, |_, status| {
+    let summary = app.other_status(repo, |root, status| {
         let mut count = 0usize;
         let (mut added, mut removed) = (0usize, 0usize);
-        for entry in status.entries.iter().filter(|e| group.holds(e, staging)) {
+        for entry in status
+            .entries
+            .iter()
+            .filter(|e| app.git.commit.other_group_holds(root, group, e))
+        {
             count += 1;
             if let Some((a, r)) =
                 file_line_stats(status, entry, staging, group == OtherGroup::Staged)
@@ -502,7 +506,7 @@ fn draw_other_group(
         let stats = (added > 0 || removed > 0).then_some((added, removed));
         (count, stats)
     });
-    let (count, stats) = summary.unwrap_or((0, None));
+    let (count_num, stats) = summary.unwrap_or((0, None));
     let row = CommitTarget::OtherGroup(repo, group);
     let actions = other_group_actions(repo, group, staging);
     let hovered = app.pointer.hover == Hover::Commit(row)
@@ -511,7 +515,7 @@ fn draw_other_group(
         let shade = Rect::new(band.x, band.y + 1.0, band.w, band.h - 2.0);
         frame.rect_clipped(shade, RADIUS_ROW, app.palette.hover, list);
     }
-    let count = count.to_string();
+    let count = count_num.to_string();
     let tail = count_tail(app, frame, &count);
     draw_count_pill(app, frame, band, &count, list);
     let cy = band.y + COMMIT_ROW / 2.0;
@@ -530,22 +534,30 @@ fn draw_other_group(
             CommitTarget::OtherGroupFiles(repo, group),
         ));
     }
-    let title = group.title();
+    let root = app.git.repositories.get(repo).map(|p| p.as_path());
+    let active = root.is_some_and(|r| app.git.commit.is_other_active_group(r, group));
+    let title = root
+        .map(|r| app.git.commit.other_group_title(r, group))
+        .unwrap_or_else(|| group.title().to_owned());
     let title_x = check + ICON;
-    ui_text_small(frame, app, title_x, band, title, p.text_muted, list);
-    if hovered {
+    let title_color = if active { p.text } else { p.text_muted };
+    ui_text_small(frame, app, title_x, band, &title, title_color, list);
+    let mut title_w = frame.measure(Font::ui(app.fonts.ui_small), &title);
+    if active {
+        let tag = format!(" · {}", t!("git-changelist-active"));
+        ui_text_small(frame, app, title_x + title_w, band, &tag, p.text_dim, list);
+        title_w += frame.measure(Font::ui(app.fonts.ui_small), &tag);
+    }
+    if hovered && count_num > 0 {
         let strip = actions_home(band, actions.len(), tail);
         draw_row_actions(app, frame, (strip, actions), list, hits);
-    } else {
-        let title_w = frame.measure(Font::ui(app.fonts.ui_small), title);
-        if let Some(stat) = LineStatLayout::place(
-            app,
-            frame,
-            stats,
-            (title_x, title_w, stat_right(band, tail)),
-        ) {
-            stat.draw(app, frame, band, 1.0, list);
-        }
+    } else if let Some(stat) = LineStatLayout::place(
+        app,
+        frame,
+        stats,
+        (title_x, title_w, stat_right(band, tail)),
+    ) {
+        stat.draw(app, frame, band, 1.0, list);
     }
     hits.push((band.intersect(list), row));
 }
@@ -568,15 +580,13 @@ fn draw_other_file(
         let name = entry.path.file_name()?.to_string_lossy().into_owned();
         let dir = entry.path.parent().and_then(|d| d.strip_prefix(root).ok());
         let dir = dir.map(|d| d.to_string_lossy().into_owned());
-        let change = match side {
-            Some(true) => entry.staged.unwrap_or(entry.shown()),
-            Some(false) => entry.unstaged.unwrap_or(entry.shown()),
-            None => entry.shown(),
-        };
+        let change = file_change(entry, side);
         let stats = file_line_stats(status, entry, side.is_some(), side == Some(true));
         let fixed = entry.conflicted();
-        let selected = (app.git.commit.other_selected.as_ref())
-            .is_some_and(|(r, path)| r == root && *path == entry.path);
+        let selected = app.other_file_selected(root, entry, side);
+        let diag = (!entry.is_dir && change != Change::Deleted)
+            .then(|| app.file_diagnostics(&entry.path).severity())
+            .flatten();
         Some((
             name,
             dir.unwrap_or_default(),
@@ -585,9 +595,10 @@ fn draw_other_file(
             entry.is_dir,
             fixed,
             selected,
+            diag,
         ))
     };
-    let Some((name, dir, change, stats, is_dir, fixed, selected)) =
+    let Some((name, dir, change, stats, is_dir, fixed, selected, diag)) =
         app.other_status(repo, read).flatten()
     else {
         return;
@@ -645,15 +656,8 @@ fn draw_other_file(
     if let Some(stat) = &stat {
         stat.draw(app, frame, band, 1.0, list);
     }
-    ui_text_small(
-        frame,
-        app,
-        letter_x,
-        band,
-        &letter,
-        git_color(p, change),
-        list,
-    );
+    let color = git_color(p, change);
+    ui_text_small(frame, app, letter_x, band, &letter, color, list);
     let text_end = match (strip, &stat) {
         (Some(s), _) => s.first.x - 4.0,
         (None, Some(stat)) => stat.text_end(),
@@ -668,9 +672,14 @@ fn draw_other_file(
         frame,
         (text_x, band),
         &parts,
-        (file_color(change, p), |_| 1.0),
+        (color, |_| 1.0),
+        "",
         clip,
     );
+    if diag.is_some() {
+        let diag_end = text_x + frame.measure(Font::ui(app.fonts.ui), &name);
+        draw_diag_wave(p, frame, diag, (text_x, diag_end), band, clip);
+    }
     // 和当前仓库使用相同的名称排版与截断渐隐，底色随这一行的悬停状态变化。
     if end > text_end + 0.5 {
         let solid = match shade_color {
@@ -679,7 +688,7 @@ fn draw_other_file(
         };
         let reach = NAME_FADE.min(room);
         let edge = Rect::new(text_end - reach, band.y, reach, COMMIT_ROW);
-        frame.within(clip, |frame| fade(frame, edge, solid, false));
+        frame.within(clip, |frame| fade(app, frame, edge, solid, false));
     }
     hits.push((band.intersect(list), target));
 }

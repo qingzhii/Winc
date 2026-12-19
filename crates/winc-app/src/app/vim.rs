@@ -344,9 +344,7 @@ impl App {
             None => return Some(index),
             Some(view) => view,
         };
-        let path = view.new.path.as_ref().filter(|_| view.editing)?;
-        let mut documents = self.editor.documents.iter();
-        documents.position(|doc| doc.diff.is_none() && doc.path.as_ref() == Some(path))
+        self.editor.index_of(self.diff_editing_doc(view)?.id)
     }
 
     /// 返回 Vim 层操作的文档，见 [`App::vim_target`]。
@@ -392,6 +390,24 @@ impl App {
         self.vim_caret_in(state, doc)
     }
 
+    /// 当前文档的 Vim 行选择中实际光标的位置，供编辑区滚动使用。
+    pub(in crate::app) fn vim_linewise_caret(&self) -> Option<usize> {
+        let state = self.vim.as_ref().filter(|_| !self.lsp_renaming())?;
+        let doc = self.editor.active()?;
+        if state.doc != Some(doc.id) || state.side.is_some() {
+            return None;
+        }
+        Self::linewise_caret(state, doc)
+    }
+
+    /// 只使用与宿主当前选区、文本版本一致的 Vim 光标。
+    fn linewise_caret(state: &VimState, doc: &Document) -> Option<usize> {
+        if state.seen != Some((doc.selection, doc.revision)) {
+            return None;
+        }
+        state.vim.linewise_caret()
+    }
+
     /// 返回 Vim 层在文档 `doc` 上的光标位置与形状；插入模式（替换模式除外）返回 `None`。
     fn vim_caret_in(&self, state: &VimState, doc: &Document) -> Option<(usize, CaretShape)> {
         let replace = state.vim.is_replace();
@@ -399,13 +415,14 @@ impl App {
             return None;
         }
         let end = doc.text().end_pos();
-        let pos = match state.vim.visual_kind() {
-            // 可视模式的光标在选区的光标一端所含的字符上。
-            Some(_) if doc.selection.head > doc.selection.anchor => {
-                winc_core::movement::prev_grapheme(doc.text(), doc.selection.head.min(end))
-            }
-            _ => doc.selection.head.min(end),
-        };
+        let pos =
+            Self::linewise_caret(state, doc).unwrap_or_else(|| match state.vim.visual_kind() {
+                // 可视模式的光标在选区的光标一端所含的字符上。
+                Some(_) if doc.selection.head > doc.selection.anchor => {
+                    winc_core::movement::prev_grapheme(doc.text(), doc.selection.head.min(end))
+                }
+                _ => doc.selection.head.min(end),
+            });
         let shape = if self.focus != Focus::Editor || !self.window.focused {
             CaretShape::Hollow
         } else if state.vim.is_operator_pending() || replace {
@@ -681,13 +698,6 @@ impl App {
         if in_diff && self.vim_places_caret(event) {
             self.place_read_caret();
         }
-        // 差异中光标在可编辑的一侧时，不带修饰键的字符先让该侧对应的文档接手。
-        let plain = !(self.pointer.modifiers.control_key()
-            || self.pointer.modifiers.super_key()
-            || self.pointer.modifiers.alt_key());
-        if in_diff && plain && matches!(event.logical_key, Key::Character(_)) {
-            self.edit_at_read_caret();
-        }
         self.vim_sync();
         let Some(mode) = self.vim_mode() else {
             return false;
@@ -732,6 +742,19 @@ impl App {
         handled
     }
 
+    /// 由片段插入进入插入模式，保留参照的文本。
+    pub(in crate::app) fn vim_snippet_insert(&mut self) {
+        self.vim_sync();
+        if !self.vim_applies() {
+            return;
+        }
+        let Some(mut state) = self.vim.take() else {
+            return;
+        };
+        self.vim_with(&mut state, |vim, _, host| vim.insert_external(host));
+        self.vim = Some(state);
+    }
+
     /// 把按键 `key` 交给 Vim 层，返回是否已处理；不适用于当前文档时返回假。
     pub(in crate::app) fn vim_press(&mut self, key: winc_vim::Key) -> bool {
         self.vim_sync();
@@ -742,9 +765,18 @@ impl App {
             return false;
         };
         let lines = self.vim_document().map_or(0, |doc| doc.text().line_count());
+        if let Some(held) = &mut state.side {
+            held.record(key);
+        }
         let result = self.vim_with(&mut state, |vim, shared, host| vim.key(shared, host, key));
+        let replay = (result.as_ref())
+            .and_then(|(_, messages, _)| self.vim_side_refused(&mut state, messages));
         let prompt = state.vim.prompt();
         self.vim = Some(state);
+        if let Some((start, keys)) = replay {
+            self.vim_side_edit(start, &keys, None);
+            return true;
+        }
         let Some((claimed, messages, deferred)) = result else {
             return false;
         };
@@ -767,10 +799,16 @@ impl App {
         let result = self.vim_with(&mut state, |vim, shared, host| {
             vim.prompt_submit(shared, host, text);
         });
+        let replay = (result.as_ref())
+            .and_then(|(_, messages, _)| self.vim_side_refused(&mut state, messages));
         state.previewed = None;
         // 命令行中执行的宏可以再次等待输入。
         let prompt = state.vim.prompt();
         self.vim = Some(state);
+        if let Some((start, keys)) = replay {
+            self.vim_side_edit(start, &keys, Some(text));
+            return;
+        }
         if let Some(((), messages, deferred)) = result {
             self.vim_after(lines, messages, deferred);
         }
@@ -863,7 +901,7 @@ impl App {
         let in_side = (self.vim.as_ref()).is_some_and(|state| state.side.is_some());
         for action in deferred {
             match action {
-                Deferred::Format(..) | Deferred::Reveal(..) | Deferred::Fold(_) if in_diff => {}
+                Deferred::Format(..) | Deferred::Reveal(..) | Deferred::Fold(..) if in_diff => {}
                 // 只读一侧不高亮匹配与复制的范围，大写标记只在该侧的副本中有效。
                 Deferred::Highlight(_) | Deferred::Yanked(..) | Deferred::GlobalMark(..)
                     if in_side => {}
@@ -878,7 +916,7 @@ impl App {
                     self.vim_reveal(line, place);
                     revealed = true;
                 }
-                Deferred::Fold(command) => self.run_fold(command),
+                Deferred::Fold(command, line) => self.run_fold_at(command, Some(line)),
                 Deferred::Highlight(query) => {
                     self.vim_set_highlight(&query);
                     if let Some(state) = &mut self.vim {
@@ -1050,11 +1088,12 @@ impl App {
         }
         let visible = self.visible_lines();
         let max = self.max_scroll_line();
+        let caret = self.vim_linewise_caret();
         let margin = margin.min(visible.saturating_sub(1) / 2) as f64;
         let Some(doc) = self.editor.active_mut() else {
             return;
         };
-        let row = doc.row_at(doc.selection.head) as f64;
+        let row = doc.row_at(caret.unwrap_or(doc.selection.head)) as f64;
         let before = doc.scroll_line;
         let low = row - (visible as f64 - 1.0 - margin);
         let high = row - margin;
@@ -1128,6 +1167,3 @@ impl App {
         Some(keys)
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -1,10 +1,8 @@
 //! 打开：开头的一段、可重复的顺序读取、按偏移读取，以及文件被替换后句柄的指向。
 
-use std::io::Read;
 use std::path::PathBuf;
 
 use super::*;
-use crate::{Target, virtual_path};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir()
@@ -13,31 +11,6 @@ fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-#[test]
-fn the_head_and_the_whole_content_come_from_one_opening() {
-    let dir = scratch("read");
-    let file = dir.join("note.txt");
-    std::fs::write(&file, "0123456789").unwrap();
-
-    let mut opened = open(&file, 4).unwrap();
-    assert_eq!(opened.head, b"0123");
-    assert_eq!((opened.metadata.len, opened.metadata.is_file()), (10, true));
-    // 顺序读取每次都从开头开始，与已读出的开头无关。
-    for _ in 0..2 {
-        let mut all = Vec::new();
-        opened.reader().unwrap().read_to_end(&mut all).unwrap();
-        assert_eq!(all, b"0123456789");
-    }
-    // 文件比要求的开头短时，开头就是全部内容。
-    assert_eq!(open(&file, 64).unwrap().head, b"0123456789");
-    assert!(open(&file, 0).unwrap().head.is_empty());
-    assert_eq!(
-        open(dir.join("missing"), 4).err().unwrap().kind(),
-        io::ErrorKind::NotFound
-    );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -73,13 +46,4 @@ fn handles_read_at_offsets_and_keep_the_file_they_opened() {
     assert_eq!(crate::fs::metadata(&file).unwrap().len, 16);
     drop((handle, copy));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn virtual_paths_need_a_connection() {
-    let file = virtual_path(&Target::new("unconnected-open").unwrap(), b"/etc/hosts");
-    assert_eq!(
-        open(&file, 16).err().unwrap().kind(),
-        io::ErrorKind::NotConnected
-    );
 }

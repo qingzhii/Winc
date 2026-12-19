@@ -57,7 +57,7 @@ pub(super) fn draw(
         draw_side(app, frame, view, parts, scroll.x, *side, rows);
         let pane = parts.panes[*side].rect;
         // 右侧留出滚动条的拖动区域。
-        let width = (body.right() - SCROLLBAR_HIT - pane.x).clamp(0.0, pane.w);
+        let width = (body.right() - SCROLLBAR_HIT - pane.x).clamp(0.0, pane.w.max(0.0));
         pinned.extend(rows.iter().map(|row| {
             let band = Rect::new(pane.x, pane.y + row.y, width, lh).intersect(pane);
             (band, DiffTarget::Sticky(*side, row.line))
@@ -91,7 +91,7 @@ fn pinned_rows(
         _ => 0,
     };
     let partial = part > 0 || top.fract() > 0.0;
-    let tab_width = app.editor.tab_width;
+    let tab_width = app.editor.active_tab_width();
     let (scopes, settled) = view
         .side_mut(side)
         .sticky_scopes(&lines, partial, max, tab_width);
@@ -146,7 +146,7 @@ fn draw_side(
 ) {
     let pane = parts.panes[side];
     let source = view.side(side);
-    let tab_width = app.editor.tab_width;
+    let tab_width = app.editor.active_tab_width();
     let origin_x = pane.text.x + DIFF_TEXT_PAD - scroll_x;
     let (mut chars, mut tokens, mut number) = (Vec::new(), Vec::new(), String::new());
     let hovered =

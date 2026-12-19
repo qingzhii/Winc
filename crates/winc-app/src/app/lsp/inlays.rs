@@ -18,7 +18,7 @@ use crate::app::hits::InlaySpot;
 /// 编辑后等待请求的时长（毫秒，300）。
 ///
 /// 提示由服务器分析整个文件得出，比补全耗时；连续键入时不逐键请求，停顿后再更新。
-const EDIT_DELAY: Duration = Duration::from_millis(300);
+pub(super) const EDIT_DELAY: Duration = Duration::from_millis(300);
 
 /// 滚动出已请求的范围后等待请求的时长（毫秒，70）。
 ///
@@ -176,7 +176,7 @@ impl App {
             return false;
         };
         let part = inlay.hint.label.get(spot.part);
-        if jump && count == 1 {
+        if jump {
             let Some((location, name)) =
                 part.and_then(|p| Some((p.location.clone()?, p.value.clone())))
             else {
@@ -185,7 +185,9 @@ impl App {
             let Some(encoding) = self.inlay_encoding(inlay.server) else {
                 return true;
             };
-            if let Some(place) = self.lsp_place(location, encoding, &name) {
+            if let Some(place) =
+                self.lsp_place(location, self.lsp_source(inlay.server), encoding, &name)
+            {
                 self.open_place(&place, &name);
             }
             return true;
@@ -235,7 +237,7 @@ impl App {
             .or(inlay.hint.tooltip.clone());
         let (at, server, hint) = (inlay.at, inlay.server, inlay.hint.clone());
         if let Some(tooltip) = tooltip {
-            self.show_inlay_tip(at, &tooltip);
+            self.show_inlay_tip(server, at, &tooltip);
             return true;
         }
         let Some(doc) = self.editor.document(spot.doc) else {

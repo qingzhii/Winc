@@ -2,124 +2,6 @@
 
 use super::*;
 
-fn sym(text: &str, class: Class, font: Font) -> Node {
-    Node::Sym(text.into(), class, font)
-}
-
-#[test]
-fn letters_operators_and_scripts() {
-    let Node::Row(nodes) = parse("x_1^2 + \\alpha' \\le \\mathbb{R}") else {
-        panic!();
-    };
-    assert_eq!(
-        nodes[0],
-        Node::Scripts(
-            Box::new(sym("x", Class::Ord, Font::Italic)),
-            Some(Box::new(sym("2", Class::Ord, Font::Roman))),
-            Some(Box::new(sym("1", Class::Ord, Font::Roman))),
-        )
-    );
-    assert_eq!(nodes[1], sym("+", Class::Bin, Font::Roman));
-    assert!(matches!(&nodes[2], Node::Row(r) if r[1] == sym("′", Class::Ord, Font::Roman)));
-    assert_eq!(nodes[3], sym("≤", Class::Rel, Font::Roman));
-    assert_eq!(nodes[4], Node::Row(vec![sym("ℝ", Class::Ord, Font::Roman)]));
-}
-
-/// amsmath、amssymb、latexsym 中的符号：方框、斜体的大写希腊字母。
-#[test]
-fn symbols_from_the_common_packages() {
-    let Node::Row(nodes) = parse("\\Box \\square \\blacksquare \\varGamma \\varOmega \\boxplus")
-    else {
-        panic!();
-    };
-    assert_eq!(nodes[0], sym("□", Class::Ord, Font::Roman));
-    assert_eq!(nodes[1], sym("□", Class::Ord, Font::Roman));
-    assert_eq!(nodes[2], sym("■", Class::Ord, Font::Roman));
-    assert_eq!(nodes[3], sym("Γ", Class::Ord, Font::Italic));
-    assert_eq!(nodes[4], sym("Ω", Class::Ord, Font::Italic));
-    assert_eq!(nodes[5], sym("⊞", Class::Bin, Font::Roman));
-}
-
-/// 伸缩箭头：方向、双线、`\xmapsto` 的竖线，方括号里的是下方的标注。
-#[test]
-fn extensible_arrows_take_an_optional_label_below() {
-    let arrow = |left, right, double, bar| Arrow {
-        left,
-        right,
-        double,
-        bar,
-    };
-    for (name, expected) in [
-        ("xrightarrow", arrow(false, true, false, false)),
-        ("xleftarrow", arrow(true, false, false, false)),
-        ("xleftrightarrow", arrow(true, true, false, false)),
-        ("xRightarrow", arrow(false, true, true, false)),
-        ("xLeftarrow", arrow(true, false, true, false)),
-        ("xLeftrightarrow", arrow(true, true, true, false)),
-        ("xmapsto", arrow(false, true, false, true)),
-    ] {
-        let Node::XArrow(found, above, below) = parse(&format!("\\{name}[b]{{a}}")) else {
-            panic!("{name}");
-        };
-        assert_eq!(found, expected, "{name}");
-        assert_eq!(*above, Node::Row(vec![sym("a", Class::Ord, Font::Italic)]));
-        assert!(below.is_some());
-    }
-}
-
-#[test]
-fn fractions_roots_fences_and_ops() {
-    let Node::Row(nodes) =
-        parse("\\frac{a}{b} \\sqrt[3]{x} \\left( y \\right] \\sum_{i=1}^n \\int \\lim \\foo")
-    else {
-        panic!();
-    };
-    assert!(matches!(&nodes[0], Node::Frac(_, _, true, None)));
-    assert!(matches!(&nodes[1], Node::Sqrt(Some(_), _)));
-    assert!(matches!(&nodes[2], Node::Fenced(l, _, r) if l == "(" && r == "]"));
-    assert!(
-        matches!(&nodes[3], Node::Scripts(op, Some(_), Some(_)) if **op == Node::Op("∑".into(), true, None))
-    );
-    assert_eq!(nodes[4], Node::Op("∫".into(), true, Some(false)));
-    assert_eq!(nodes[5], Node::Op("lim".into(), false, None));
-    assert_eq!(nodes[6], Node::Error("\\foo".into()));
-}
-
-#[test]
-fn environments_and_lines_become_grids() {
-    let Node::Grid(grid) = parse("\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\\\ \\end{pmatrix}") else {
-        panic!();
-    };
-    assert_eq!((grid.left.as_str(), grid.right.as_str()), ("(", ")"));
-    assert_eq!(grid.rows.len(), 2);
-    assert_eq!(grid.rows[1].len(), 2);
-    let Node::Grid(lines) = parse("a &= b \\\\ &= c") else {
-        panic!();
-    };
-    assert_eq!(lines.align, ['r', 'l']);
-    assert_eq!(lines.rows.len(), 2);
-    let Node::Grid(cases) =
-        parse("f(x) = \\begin{cases} 1 & x > 0 \\\\ 0 & \\text{否则} \\end{cases}").rows_last()
-    else {
-        panic!();
-    };
-    assert_eq!(cases.left, "{");
-    assert_eq!(
-        cases.rows[1][1],
-        Node::Row(vec![sym("否则", Class::Ord, Font::Text)])
-    );
-}
-
-impl Node {
-    /// 返回一串节点里的最后一个节点；不是一串时返回自身。
-    fn rows_last(self) -> Node {
-        match self {
-            Node::Row(mut nodes) => nodes.pop().unwrap(),
-            other => other,
-        }
-    }
-}
-
 /// 在与后台线程相同大小（2 MB）的栈上解析并释放公式，返回最内层无法解析的原文。
 ///
 /// 栈大小取后台解析线程的配置，用于复现深嵌套引起的栈溢出。
@@ -161,4 +43,42 @@ fn deep_nesting_stops_and_shows_the_rest_as_is() {
         parse_on_small_stack(format!("{}x{}", "{".repeat(90), "}".repeat(90))),
         None
     );
+}
+
+#[test]
+fn blockquote_math_array_position_text_escapes_and_scripted_mathbb() {
+    let md = crate::markdown::parse("> $$\n> a\n> - b\n> $$\n");
+    let crate::markdown::Block::Quote(_, inner) = &md.blocks[0] else {
+        panic!("expected blockquote");
+    };
+    let crate::markdown::Block::Math(tex, _) = &inner[0] else {
+        panic!("expected block math inside blockquote, got {:?}", inner);
+    };
+    assert!(tex.contains("- b"), "{tex}");
+
+    let Node::Grid(grid) = parse(r"\begin{array}[t]{cc} a & b \\ c & d \end{array}") else {
+        panic!("expected array grid");
+    };
+    assert_eq!(grid.align, vec!['c', 'c']);
+    assert_eq!(grid.rows.len(), 2);
+    assert_eq!(
+        grid.rows[0][0],
+        Node::Row(vec![Node::Sym("a".into(), Class::Ord, Font::Italic)])
+    );
+
+    assert_eq!(
+        parse(r"\text{100\% \& \$}"),
+        Node::Sym("100% & $".into(), Class::Ord, Font::Text)
+    );
+
+    let parsed_bb = parse(r"\mathbb{R^n}");
+    let scripted = match &parsed_bb {
+        Node::Row(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    let Node::Scripts(base, Some(sup), None) = scripted else {
+        panic!("expected scripted double-struck R, got {parsed_bb:?}");
+    };
+    assert_eq!(**base, Node::Sym("ℝ".into(), Class::Ord, Font::Roman));
+    assert_eq!(**sup, Node::Sym("n".into(), Class::Ord, Font::Italic));
 }

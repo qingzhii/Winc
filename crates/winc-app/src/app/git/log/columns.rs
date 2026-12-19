@@ -7,6 +7,8 @@ use crate::app::input::context_menu::MenuEntry;
 /// 日志列表右边的一列，按从左到右的顺序声明。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogColumn {
+    /// 独立分支与标签列（可拖动调整宽度）。
+    Refs,
     /// 作者：头像和名字。
     Author,
     /// 提交时间。
@@ -17,11 +19,17 @@ pub enum LogColumn {
 
 impl LogColumn {
     /// 全部的列，菜单里的顺序。
-    pub(crate) const ALL: [LogColumn; 3] = [LogColumn::Author, LogColumn::Date, LogColumn::Hash];
+    pub(crate) const ALL: [LogColumn; 4] = [
+        LogColumn::Refs,
+        LogColumn::Author,
+        LogColumn::Date,
+        LogColumn::Hash,
+    ];
 
     /// 记进状态文件的名字。
     fn key(self) -> &'static str {
         match self {
+            LogColumn::Refs => "refs",
             LogColumn::Author => "author",
             LogColumn::Date => "date",
             LogColumn::Hash => "hash",
@@ -31,12 +39,18 @@ impl LogColumn {
     /// 菜单里的文字。
     pub(crate) fn label(self) -> &'static str {
         match self {
+            LogColumn::Refs => t!("menu-log-column-refs"),
             LogColumn::Author => t!("menu-log-column-author"),
             LogColumn::Date => t!("menu-log-column-date"),
             LogColumn::Hash => t!("menu-log-column-hash"),
         }
     }
 }
+
+/// 独立分支列可以拖到的最窄、最宽（逻辑像素）。
+const REFS_RANGE: (f32, f32) = (100.0, 480.0);
+/// 独立分支列的默认宽度（逻辑像素）。
+const REFS_DEFAULT: f32 = 220.0;
 
 /// 作者一列可以拖到的最窄、最宽（逻辑像素）：最窄只放得下头像和几个字，最宽约为默认宽度的
 /// 两倍，再宽说明一列就太挤了。
@@ -47,7 +61,7 @@ impl App {
     pub(crate) fn log_column_shown(&self, column: LogColumn) -> bool {
         match &self.state.log_columns {
             Some(shown) => shown.iter().any(|c| c == column.key()),
-            None => column != LogColumn::Hash,
+            None => matches!(column, LogColumn::Author | LogColumn::Date),
         }
     }
 
@@ -69,10 +83,23 @@ impl App {
         self.request_redraw();
     }
 
-    /// 标题栏「⋯」弹出的菜单：各列，显示着的打勾。
+    /// 视图与列选项菜单当前是否打开。
+    pub(crate) fn log_columns_open(&self) -> bool {
+        self.overlays
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| matches!(m.target, MenuTarget::LogColumns))
+    }
+
+    /// 标题栏「⋯」弹出的菜单：各列与视图筛选，显示着的打勾。
     pub(in crate::app) fn log_columns_menu(&self) -> Vec<MenuEntry> {
-        let item = |c| MenuEntry::Item(MenuCommand::LogColumn(c), true);
-        LogColumn::ALL.into_iter().map(item).collect()
+        let mut items: Vec<MenuEntry> = LogColumn::ALL
+            .into_iter()
+            .map(|c| MenuEntry::Item(MenuCommand::LogColumn(c), true))
+            .collect();
+        items.push(MenuEntry::Separator);
+        items.push(MenuEntry::Item(MenuCommand::LogFirstParent, true));
+        items
     }
 
     /// 作者名字的显示程度（0 到 1），列表宽 `list_w`（逻辑像素）：拖过宽度以后总是显示；否则
@@ -100,7 +127,7 @@ impl App {
             self.request_redraw();
             return;
         }
-        let full = self.log_author_full();
+        let full = self.log_author_full().min(self.git.log.author_room);
         let shown = log_author_width(full, self.log_author_show(self.log_parts().list.w));
         self.pointer.drag = crate::app::Drag::LogColumn {
             start_x: x,
@@ -113,14 +140,54 @@ impl App {
         matches!(self.pointer.drag, crate::app::Drag::LogColumn { .. })
     }
 
-    /// 拖着作者一列的左边缘到横坐标 `x`：往左拖变宽，限制在 [`AUTHOR_RANGE`] 之内。
+    /// 拖着作者一列的左边缘到横坐标 `x`：往左拖变宽，限制在 [`AUTHOR_RANGE`] 之内，且不超过列表
+    /// 当前放得下的宽度。
     pub(in crate::app) fn drag_log_author_edge(&mut self, x: f32, start: (f32, f32)) {
         let (start_x, start_width) = start;
         let (min, max) = AUTHOR_RANGE;
+        let max = max.min(self.git.log.author_room).max(min);
         self.git.log.author_w = Some((start_width - (x - start_x)).clamp(min, max));
         self.request_redraw();
     }
+
+    /// 独立分支列当前的宽度（逻辑像素）。
+    pub(crate) fn log_refs_width(&self) -> f32 {
+        let raw = self.git.log.refs_w.unwrap_or(REFS_DEFAULT);
+        let max = REFS_RANGE.1.min(self.git.log.refs_room).max(REFS_RANGE.0);
+        raw.clamp(REFS_RANGE.0, max)
+    }
+
+    /// 按下独立分支列的左边缘：双击恢复默认宽度，否则开始拖动。
+    pub(in crate::app) fn press_log_refs_edge(&mut self, x: f32, double: bool) {
+        if double {
+            self.git.log.refs_w = None;
+            self.request_redraw();
+            return;
+        }
+        self.pointer.drag = crate::app::Drag::LogRefsColumn {
+            start_x: x,
+            start_width: self.log_refs_width(),
+        };
+    }
+
+    /// 是否正在拖动独立分支列的左边缘。
+    pub(crate) fn log_refs_dragging(&self) -> bool {
+        matches!(self.pointer.drag, crate::app::Drag::LogRefsColumn { .. })
+    }
+
+    /// 拖着独立分支列的左边缘到横坐标 `x`：往左拖变宽。
+    pub(in crate::app) fn drag_log_refs_edge(&mut self, x: f32, start: (f32, f32)) {
+        let (start_x, start_width) = start;
+        let (min, max) = REFS_RANGE;
+        let max = max.min(self.git.log.refs_room).max(min);
+        self.git.log.refs_w = Some((start_width - (x - start_x)).clamp(min, max));
+        self.request_redraw();
+    }
 }
+
+/// 列表变窄时说明一列至少保留的宽度（逻辑像素），作者一列让位于它。取自调参：带着一个分支标签时
+/// 说明仍能读出几个汉字；最窄的列表中作者只剩头像，与没拖过宽度时相同。
+pub(crate) const SUBJECT_MIN: f32 = 200.0;
 
 /// 作者一列按名字算出的宽度的上限（逻辑像素），更长的名字截短。
 pub(crate) const AUTHOR_DEFAULT: f32 = 150.0;

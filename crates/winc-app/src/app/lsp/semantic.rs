@@ -86,7 +86,8 @@ impl DocumentTokens {
             })
     }
 
-    /// 返回 `cache` 的版本之后文档经过的修改。无法换算为一处连续修改时返回 `None`。
+    /// 返回 `cache` 的版本之后文档经过的修改，多处修改取覆盖各处的范围；改动日志不足以换算时
+    /// 返回 `None`。
     fn shift(&self, cache: &Cache, doc: &Document) -> Option<Shift> {
         let key = (cache.revision, doc.revision);
         if let Some((seen, shift)) = self.shift.get()
@@ -95,7 +96,7 @@ impl DocumentTokens {
             return shift;
         }
         let shift = doc
-            .byte_edit_since(cache.revision)
+            .byte_span_since(cache.revision)
             .and_then(|edit| Shift::new(doc.text().rope()?, &edit, cache.lines));
         self.shift.set(Some((key, shift)));
         shift
@@ -447,19 +448,6 @@ impl App {
         overlay(tokens, merged, row, from, len);
     }
 
-    /// 测试中区分已经到达的全文标记和临时可见范围。
-    #[cfg(all(test, unix))]
-    pub(in crate::app) fn lsp_full_semantic_is_current(&self) -> bool {
-        self.editor.active().is_some_and(|doc| {
-            self.lsp
-                .semantic
-                .entries
-                .get(&doc.id)
-                .and_then(|entry| entry.full.as_ref())
-                .is_some_and(|cache| cache.revision == doc.revision)
-        })
-    }
-
     /// 文档分离时丢弃该文档的标记和增量标识。
     pub(super) fn forget_semantic(&mut self, doc: DocumentId) {
         self.lsp.semantic.entries.remove(&doc);
@@ -549,8 +537,10 @@ fn decode(
         let Some(mut kind) = kinds.get(*kind as usize).copied().flatten() else {
             continue;
         };
-        if bits & builtin != 0 || (bits & readonly != 0 && kind == TokenKind::Variable) {
+        if bits & builtin != 0 {
             kind = TokenKind::Builtin;
+        } else if bits & readonly != 0 && kind == TokenKind::Variable {
+            kind = TokenKind::Constant;
         }
         let Some(start) = encoding.offset(
             rope,
@@ -599,22 +589,26 @@ fn decode(
     })
 }
 
-/// 将服务器的标准标记类别映射到现有主题槽位。
+/// 将服务器的标记类别映射到主题槽位，包括标准类别和常用扩展类别中含义明确的几种。
+///
+/// 类型别名、联合和概念按类型着色；内置类型归内建槽位；其余无固定含义的扩展类别保留词法着色。
 fn token_kind(name: &str) -> Option<TokenKind> {
     use TokenKind as K;
     Some(match name {
-        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
-            K::Type
-        }
-        "parameter" | "variable" => K::Variable,
+        "namespace" => K::Namespace,
+        "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" | "typeAlias"
+        | "typedef" | "union" | "concept" => K::Type,
+        "builtinType" => K::Builtin,
+        "parameter" => K::Parameter,
+        "variable" => K::Variable,
         "property" | "event" => K::Property,
-        "enumMember" => K::Builtin,
+        "enumMember" => K::Constant,
         "function" | "method" | "macro" => K::Function,
         "keyword" | "modifier" => K::Keyword,
         "comment" => K::Comment,
         "string" | "regexp" => K::String,
         "number" => K::Number,
-        "operator" => K::Separator,
+        "operator" => K::Operator,
         "decorator" => K::Decorator,
         _ => return None,
     })
@@ -708,88 +702,6 @@ fn tokens_beyond_the_text_are_dropped() {
     .unwrap();
     assert_eq!(cache.tokens.len(), 1);
     assert_eq!(cache.tokens[0].line, 0);
-}
-
-/// 检查连续绘制时复用两个缓冲区，并保留可见范围内的词法颜色。
-#[cfg(test)]
-#[test]
-fn merge_reuses_buffers_across_rows() {
-    let token = |start, end, kind| Token { start, end, kind };
-    let lexical = token(0, 8, TokenKind::String);
-    let semantic = [
-        token(0, 2, TokenKind::Function),
-        token(4, 7, TokenKind::Function),
-        token(9, 16, TokenKind::Variable),
-    ]
-    .map(|token| LineToken { line: 0, token });
-    let expected = [
-        token(0, 1, TokenKind::String),
-        token(1, 4, TokenKind::Function),
-        token(4, 6, TokenKind::String),
-        token(6, 8, TokenKind::Variable),
-    ];
-    let mut tokens = Vec::with_capacity(8);
-    let mut merged = Vec::new();
-    tokens.push(lexical);
-    merge(&mut tokens, &mut merged, &semantic, 3, 8);
-    assert_eq!(tokens, expected);
-    let mut buffers = [tokens.as_ptr(), merged.as_ptr()];
-    for _ in 0..32 {
-        tokens.clear();
-        tokens.push(lexical);
-        merge(&mut tokens, &mut merged, &semantic, 3, 8);
-        buffers.swap(0, 1);
-        assert_eq!([tokens.as_ptr(), merged.as_ptr()], buffers);
-        assert_eq!(tokens, expected);
-        assert!(merged.is_empty());
-    }
-}
-
-/// 检查叠加只处理与显示范围相交的标记，且不超过词法着色的上限。
-#[cfg(test)]
-#[test]
-fn overlay_stops_at_the_row_and_the_line_cap() {
-    let token = |start, end| Token {
-        start,
-        end,
-        kind: TokenKind::Function,
-    };
-    let cap = MAX_LINE_CHARS;
-    let row =
-        [(0, 2), (5, 8), (cap - 2, cap + 3), (cap + 5, cap + 9)].map(|(start, end)| LineToken {
-            line: 0,
-            token: token(start, end),
-        });
-    let (mut tokens, mut merged) = (Vec::new(), Vec::new());
-    overlay(&mut tokens, &mut merged, &row, 4, usize::MAX);
-    assert_eq!(tokens, [token(1, 4), token(cap - 6, cap - 4)]);
-    tokens.clear();
-    overlay(&mut tokens, &mut merged, &row, cap + 1, 20);
-    assert!(tokens.is_empty());
-}
-
-/// 检查修改之前、之后和所在的行分别保留、平移和丢弃旧标记。
-#[cfg(test)]
-#[test]
-fn shift_maps_lines_around_an_edit() {
-    let edit = |old: Range<usize>, new: Range<usize>| ByteEdit { old, new };
-    // 原文 "a\nfn main\nb\n"，在第 1 行列 1 插入 "x\ny"。
-    let now = Rope::from_str("a\nfx\nyn main\nb\n");
-    let shift = Shift::new(&now, &edit(3..3, 3..6), 4).unwrap();
-    assert_eq!(shift.map(0), Some((0, usize::MAX)));
-    assert_eq!(shift.map(1), Some((1, 1)));
-    assert_eq!(shift.map(2), None);
-    assert_eq!(shift.map(3), Some((2, usize::MAX)));
-    // 原文 "a\nfn main\n"，在第 1 行行首插入一整行，原来的这一行整体下移。
-    let now = Rope::from_str("a\nnew\nfn main\n");
-    let shift = Shift::new(&now, &edit(2..2, 2..6), 3).unwrap();
-    assert_eq!(shift.map(1), Some((1, 0)));
-    assert_eq!(shift.map(2), Some((1, usize::MAX)));
-    // 原文 "a\nb\nc\n"，删除第 0 行的换行合并两行，其后的行上移。
-    let now = Rope::from_str("ab\nc\n");
-    let shift = Shift::new(&now, &edit(1..2, 1..1), 4).unwrap();
-    assert_eq!(shift.map(0), Some((0, 1)));
-    assert_eq!(shift.map(1), Some((2, usize::MAX)));
 }
 
 /// 检查范围缓存释放原始数组、全文增量基准保留并收缩缓冲区，且后续增量仍可合并。

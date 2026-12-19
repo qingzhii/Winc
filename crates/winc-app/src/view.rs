@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use cpui_render::{Color, Font, Frame, Rect, Stroke};
+use cpui_render::{Color, ColorStop, Font, Frame, GradientShape, Rect, Stroke};
 use unicode_segmentation::UnicodeSegmentation;
 use winc_editor::EntryKind;
 use winc_i18n::t;
@@ -22,21 +22,26 @@ use crate::app::{
 use crate::field::{FieldView, TextField};
 use crate::icons;
 use crate::keymap::{self, Action};
-use crate::layout::{SearchParts, drawn_scroll, drawn_scroll_line, scrollbar_thumb};
+use crate::layout::{drawn_scroll, drawn_scroll_line, scrollbar_thumb};
 use crate::theme::*;
 
 mod alert;
+mod card;
 mod controls;
 mod dialog;
 mod diff;
 mod editor;
 mod fields;
+mod find_bar;
 mod git;
 mod overlays;
+mod plugin_buttons;
+mod plugin_input;
 mod popover;
 mod popup_menu;
 pub(crate) mod preview;
 mod settings;
+pub(crate) use settings::CachedMdLayout;
 mod shaped;
 mod status;
 mod suggest;
@@ -45,9 +50,11 @@ mod terminal;
 mod tooltip;
 mod workspace;
 
+use card::{blend_card, draw_card_ghost, draw_moving_card, draw_pop_in};
 pub(crate) use editor::{MinimapCache, RulerCache};
 use fields::*;
-use overlays::{draw_conflict, draw_goto, draw_notice_stack, draw_picker, draw_search};
+use find_bar::draw_search;
+use overlays::{draw_conflict, draw_goto, draw_notice_stack, draw_picker};
 use status::draw_status;
 use workspace::sidebar::{
     draw_sidebar, draw_sidebar_button, draw_tree_overflow, draw_tree_overflow_closing,
@@ -55,17 +62,25 @@ use workspace::sidebar::{
 };
 use workspace::top_bar::{draw_top_bar, draw_window_controls};
 
+/// 新的结果还没有到达时，上一次的结果（搜索对话框的各处匹配、重新读取的日志）的不透明度。
+const STALE_ALPHA: f32 = 0.45;
+
 /// 返回本帧的底色矩形：侧栏、顶栏、编辑区的底色，由 [`draw`] 最先绘制。
 ///
 /// `App::declare_base` 事先向渲染器声明，使其随窗口背景色一趟绘制（见 [`Frame::base`]）。
 /// 侧栏收起时其矩形位于窗口之外。
 pub(crate) fn base(app: &App) -> [(Rect, Color); 3] {
     let (l, p) = (&app.layout, &*app.palette);
+    let content = app.panes.card.unwrap_or_else(|| {
+        let editor = l.editor;
+        let h = l.plugin_toolbar.h;
+        Rect::new(editor.x, editor.y - h, editor.w, editor.h + h)
+    });
     [
         (l.sidebar, p.sidebar_bg),
         (l.top_bar, p.editor_bg),
         // 拆分后编辑区只是前台窗格的那一块：底色铺满整个卡片。
-        (app.panes.card.unwrap_or(l.editor), p.editor_bg),
+        (content, p.editor_bg),
     ]
 }
 
@@ -89,6 +104,7 @@ fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
 fn draw_pane(app: &mut App, frame: &mut Frame<'_>, front: bool) {
     draw_top_bar(app, frame);
     if front {
+        plugin_buttons::draw_toolbar(app, frame);
         app.sync_merge_panes();
     }
     draw_editor(app, frame);
@@ -140,8 +156,74 @@ fn draw_tab_drop(app: &App, frame: &mut Frame<'_>) {
 /// 绘制顺序为：先绘制底色（[`base`]）和侧栏、顶栏、编辑区、状态栏，再绘制查找条、跳转条、
 /// 快速打开卡片、提示条等浮层；设置浮层打开时覆盖整个窗口并直接返回，其余情况最后绘制悬停提示。
 pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
+    draw_contents(app, frame);
+    draw_linux_window_border(app, frame);
+}
+
+/// Linux 自绘无边框窗口在非最大化/非全屏时没有系统边框与阴影，在最外圈绘制 1 像素边框与
+/// 柔和内边对比线，使主窗口与独立设置窗口在浅色/深色背景下都有清晰边界。
+fn draw_linux_window_border(app: &App, frame: &mut Frame<'_>) {
+    if !cfg!(target_os = "linux")
+        || !app.window.controls
+        || app.is_maximized()
+        || app.is_fullscreen()
+    {
+        return;
+    }
+    let w = app.layout.window;
+    if w.w < 2.0 || w.h < 2.0 {
+        return;
+    }
+    let p = &*app.palette;
+    let outer = if app.window.focused {
+        p.border
+    } else {
+        p.border.alpha(0.65)
+    };
+    let inner = if p.dark {
+        Color::hex(0xFFFFFF).alpha(0.06)
+    } else {
+        Color::hex(0x000000).alpha(0.05)
+    };
+    for (rect, color) in [(w.inset(1.0, 1.0), inner), (w, outer)] {
+        if rect.w <= 2.0 || rect.h <= 2.0 {
+            continue;
+        }
+        frame.rect(Rect::new(rect.x, rect.y, rect.w, 1.0), color);
+        frame.rect(Rect::new(rect.x, rect.bottom() - 1.0, rect.w, 1.0), color);
+        frame.rect(Rect::new(rect.x, rect.y + 1.0, 1.0, rect.h - 2.0), color);
+        frame.rect(
+            Rect::new(rect.right() - 1.0, rect.y + 1.0, 1.0, rect.h - 2.0),
+            color,
+        );
+    }
+}
+
+fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
+    app.overlays.swatch_hits.borrow_mut().clear();
+    app.track_card(Card::Plugin, app.overlays.plugin_input.is_some());
     // 设置浮层出现、消失的动画期间，下方的窗口和卡片内容不变，用动画开始时保存的快照绘制。
-    if settings::draw_cached(app, frame) || settings::draw_scrolling(app, frame) {
+    if settings::draw_cached(app, frame) {
+        return;
+    }
+    if app.is_settings_window() {
+        app.hits.clear();
+        app.begin_scrollbars();
+        settings::draw_standalone(app, frame);
+        draw_window_controls(app, frame);
+        // Git 下载表单位于设置页上方，下载完成后的插件选择框和确认框仍在最上层。
+        let dialog_open = app.overlays.form_dialog.is_some();
+        app.track_card(Card::Dialog, dialog_open);
+        dialog::draw_ghost(app, frame);
+        if dialog_open {
+            dialog::draw(app, frame);
+        }
+        draw_over_settings(app, frame);
+        return;
+    }
+    // 滚动期间只重绘卡片，卡片之上的输入对话框与窗口内菜单仍需每帧绘制。
+    if settings::draw_scrolling(app, frame) {
+        draw_over_settings(app, frame);
         return;
     }
     // 上一帧没有绘制或内容已改变的语言提示卡片回到顶部，其中的选区清除。
@@ -152,6 +234,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     app.panels.tree.overflow = tree_overflow(app, frame);
     app.panels.global.overflow = workspace::panel::result_overflow(app, frame);
     app.git.commit.overflow = git::commit::commit_overflow(app, frame);
+    tooltip::keep_long_names_in_place(app, frame);
 
     // 鼠标停在名称展开的行上并滚动文件树后，该位置对应的行可能不再展开名称；鼠标位于文件树
     // 范围之外时需要清除悬停状态。
@@ -207,6 +290,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     workspace::panel::draw_result_overflow_closing(app, frame);
     workspace::panel::draw_result_overflow(app, frame);
     git::changes::draw_change_popup(app, frame);
+    git::log::draw_refs_popover(app, frame);
+    editor::color_picker::draw_color_picker(app, frame);
 
     if layout.search.h > 0.0 {
         draw_search(app, frame);
@@ -216,7 +301,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     // 位置浮窗显示在名称旁边，有独立的动画（滑出、淡出）。
     let bar_open = app.bars.goto_input.is_some() && !app.bars.prompt_kind.is_vim();
     app.hits.prompt_bar = app.bars.goto_input.is_some().then(|| app.prompt_bar());
-    let picker_open = app.overlays.picker.open && app.overlays.picker.places.is_none();
+    let picker_visible = app.overlays.picker.open && layout.picker.h > 0.0;
+    let picker_open = picker_visible && app.overlays.picker.places.is_none();
     app.track_card(Card::Bar, bar_open);
     app.track_card(Card::Picker, picker_open);
     // 先绘制正在淡出的卡片：在 ⌘P 面板中按 ⌃G 时，跳转条绘制在淡出的面板之上。
@@ -230,7 +316,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     if picker_open && !form_picker {
         let rect = app.layout.picker;
         draw_moving_card(app, frame, Card::Picker, rect, draw_picker);
-    } else if app.overlays.picker.open && !form_picker {
+    } else if picker_visible && !form_picker {
         draw_picker(app, frame);
     } else if let Some(ghost) = &app.overlays.picker.places_out {
         editor::places::draw_ghost(app, frame, ghost);
@@ -243,6 +329,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
 
     suggest::draw_suggest(app, frame);
     draw_tree_drag(app, frame);
+    draw_commit_drag(app, frame);
     draw_tab_drag(app, frame);
 
     // 新建工作树对话框覆盖整个窗口，打开时同样不绘制悬停提示。
@@ -263,6 +350,11 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     // 关闭后淡出期间仍继续绘制（`SettingsState::motion`）。
     if app.settings.open {
         settings::draw(app, frame);
+        draw_over_settings(app, frame);
+        return;
+    }
+    if app.overlays.plugin_input.is_some() {
+        plugin_input::draw(app, frame);
         draw_modal(app, frame);
         return;
     }
@@ -315,6 +407,14 @@ fn draw_notices(app: &mut App, frame: &mut Frame<'_>) {
     }
 }
 
+/// 绘制设置浮层之上的输入对话框、窗口内菜单和提示框。
+fn draw_over_settings(app: &mut App, frame: &mut Frame<'_>) {
+    if app.overlays.plugin_input.is_some() {
+        plugin_input::draw(app, frame);
+    }
+    draw_modal(app, frame);
+}
+
 /// 绘制已打开的窗口内菜单和提示框；提示框覆盖在菜单之上。
 fn draw_modal(app: &mut App, frame: &mut Frame<'_>) {
     popup_menu::draw(app, frame);
@@ -351,31 +451,8 @@ fn round_editor_corners(app: &App, frame: &mut Frame<'_>) {
 }
 
 /// 修整卡片 `rect` 的四角，各角的半径见 [`App::island_corners`]。
-///
-/// 半径不同时把卡片分成四块，每块只修整其中的一个角。
 fn round_island(app: &App, frame: &mut Frame<'_>, rect: Rect) {
-    let [tl, tr, br, bl] = app.island_corners(rect);
-    let bg = app.palette.frame_bg;
-    if tl == tr && tr == br && br == bl {
-        frame.round_surface_corners(rect, tl, bg);
-        return;
-    }
-    let hw = rect.w * 0.5;
-    let hh = rect.h * 0.5;
-    let quads = [
-        (tl, Rect::new(rect.x, rect.y, hw, hh)),
-        (tr, Rect::new(rect.x + hw, rect.y, rect.w - hw, hh)),
-        (
-            br,
-            Rect::new(rect.x + hw, rect.y + hh, rect.w - hw, rect.h - hh),
-        ),
-        (bl, Rect::new(rect.x, rect.y + hh, hw, rect.h - hh)),
-    ];
-    for (r, clip) in quads {
-        if r > 0.0 {
-            frame.within(clip, |frame| frame.round_surface_corners(rect, r, bg));
-        }
-    }
+    frame.round_surface_corners(rect, app.island_corners(rect), app.palette.frame_bg);
 }
 
 /// 拖动文件经过窗口时，为松手后接收该文件的终端面板或编辑区（含标签栏）绘制放置目标底色。
@@ -410,13 +487,30 @@ fn draw_tree_drag(app: &App, frame: &mut Frame<'_>) {
         1 => ellipsize(frame, &drag.name, app.fonts.ui, 240.0),
         n => Cow::Owned(t!("workspace-tree-drag-items", count = n)),
     };
-    let (card, icon_x, cy) = draw_drag_card(app, frame, name);
+    let (card, icon_x, cy) = if drag.folder_reorder.is_some() {
+        draw_move_card(app, frame, &name)
+    } else {
+        draw_drag_card(app, frame, name)
+    };
     let p = &*app.palette;
     if drag.kind == EntryKind::Dir {
         icons::folder(frame, (icon_x, (cy - 6.0).round()), false, p.folder, card);
     } else {
         draw_file_icon(frame, p, (icon_x + 1.5, cy), &drag.name, card);
     }
+}
+
+/// 绘制变更列表中正在拖动的文件跟随鼠标的小卡片，复用 [`draw_move_card`] 与文件树拖动一致。
+fn draw_commit_drag(app: &App, frame: &mut Frame<'_>) {
+    let Some(drag) = app.commit_dragging() else {
+        return;
+    };
+    let name = match drag.paths.len() {
+        1 => ellipsize(frame, &drag.name, app.fonts.ui, 240.0),
+        n => Cow::Owned(t!("workspace-tree-drag-items", count = n)),
+    };
+    let (card, icon_x, cy) = draw_move_card(app, frame, &name);
+    draw_file_icon(frame, &app.palette, (icon_x + 1.5, cy), &drag.name, card);
 }
 
 /// 绘制拖出标签栏的标签跟随鼠标的小卡片，样式同拖动文件树条目时的卡片。
@@ -530,6 +624,27 @@ fn label(
     frame.text(Font::ui(size), (x, baseline), text, color, clip)
 }
 
+/// 在 `row` 内垂直居中绘制一段字号为 `size` 的编辑区字体（等宽）文本，返回文本末尾的 x 坐标。
+///
+/// 用于界面里的代码和标识符：提交号、语言服务器的补全候选。
+fn mono_label(
+    frame: &mut Frame<'_>,
+    app: &App,
+    size: f32,
+    (x, row): (f32, Rect),
+    text: &str,
+    color: Color,
+    clip: Rect,
+) -> f32 {
+    let scale = size / app.fonts.code;
+    let (ascent, descent) = (
+        app.metrics.mono.ascent * scale,
+        app.metrics.mono.descent * scale,
+    );
+    let baseline = baseline_in(row, ascent, descent);
+    frame.text(Font::mono(size), (x, baseline), text, color, clip)
+}
+
 /// 与 [`label`] 相同，但把 `marked` 中的字符（字符下标，升序）用强调色绘制。
 ///
 /// 用于在快速打开和命令面板中标出查询命中的字符。文本按是否命中分成若干段依次绘制；界面
@@ -545,7 +660,23 @@ fn marked_label(
     color: Color,
     clip: Rect,
 ) -> f32 {
-    let accent = app.palette.accent;
+    let inks = (color, app.palette.accent);
+    tinted_label(frame, app, size, (x, row), text, marked, inks, clip)
+}
+
+/// 同 [`marked_label`]，匹配与其余文字的颜色（`inks` 的第二、第一项）都由调用方给出，用于正在
+/// 淡入淡出的文字。
+#[allow(clippy::too_many_arguments)]
+fn tinted_label(
+    frame: &mut Frame<'_>,
+    app: &App,
+    size: f32,
+    (x, row): (f32, Rect),
+    text: &str,
+    marked: &[usize],
+    (color, accent): (Color, Color),
+    clip: Rect,
+) -> f32 {
     let (mut x, mut start, mut on) = (x, 0, false);
     for (i, (at, _)) in text.char_indices().enumerate() {
         let hit = marked.binary_search(&i).is_ok();
@@ -693,11 +824,12 @@ fn draw_empty_state(
     top + block
 }
 
-/// 在 `rect` 内垂直居中绘制一段字号为 `size`、没有小写字母的界面文本，返回文本末尾的 x 坐标。
+/// 在 `rect` 内垂直居中绘制一段字号为 `size`、由纯大写字母或数字组成的界面文本，返回文本末尾的
+/// x 坐标。
 ///
-/// 用于独自放在小框里的快捷键（⌘⇧F）、项目首字母、数字：按大写字母的高度居中（数字与大写字母
-/// 等高）。在一行内与普通文字并列的文本（状态栏、查找条的计数）以及含中日韩文字的文本（「双击」、
-/// 姓名首字）仍用 [`label`]，按其视觉中心居中。
+/// 仅对纯 ASCII 大写字母/数字（项目首字母 `WI`、纯数字计数徽标等）按大写字母高度居中；含小写
+/// 字母、快捷键符号（`⌘`、`⇧`、`↑`）、标点或中日韩文字时统一走 [`ui_baseline`]，按视觉中心居中，
+/// 避免带下伸部的符号或文字在键帽/徽标内偏下。
 fn caps_label(
     frame: &mut Frame<'_>,
     app: &App,
@@ -707,12 +839,15 @@ fn caps_label(
     color: Color,
     clip: Rect,
 ) -> f32 {
-    // U+2E80 起是中日韩部首、假名、表意文字和谚文；快捷键符号（⌘、⇧、→）都在它之前。
-    let baseline = if text.chars().any(|c| c >= '\u{2E80}') {
-        ui_baseline(app, rect, size)
-    } else {
+    let pure_caps = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let baseline = if pure_caps {
         let cap = app.metrics.ui.cap_height * size / app.fonts.ui;
         (rect.y + rect.h / 2.0 + cap / 2.0).round()
+    } else {
+        ui_baseline(app, rect, size)
     };
     frame.text(Font::ui(size), (x, baseline), text, color, clip)
 }
@@ -795,9 +930,11 @@ fn center(rect: Rect) -> (f32, f32) {
 enum ButtonRole {
     /// 主按钮：强调色实底、白色文字，按回车等同于点击该按钮。
     Primary,
+    /// 默认的危险主按钮（如「移到废纸篓」「删除分支」）：实心错误色配亮字。
+    PrimaryDestructive,
     /// 其他按钮：浅灰底。
     Normal,
-    /// 危险操作（如「不保存」）：浅灰底，文字用错误色。
+    /// 非默认的危险操作（如「不保存」）：浅灰底，文字用错误色。
     Destructive,
 }
 
@@ -822,17 +959,16 @@ fn draw_action_button(
 ) {
     let p = &*app.palette;
     let hovered = enabled && hovered;
-    let ink = match role {
-        ButtonRole::Destructive => p.error,
-        _ => p.text,
-    };
-    let (fill, color) = match (role == ButtonRole::Primary, enabled, hovered) {
-        (true, false, _) => (p.hover, p.text_dim),
-        (true, true, false) => (p.accent_fill, p.text_on_accent),
-        (true, true, true) => (p.accent_fill.alpha(0.85), p.text_on_accent),
-        (false, false, _) => (p.hover, p.text_dim),
-        (false, _, false) => (p.hover, ink),
-        (false, _, true) => (p.selected_inactive, ink),
+    let (fill, color) = match (role, enabled, hovered) {
+        (_, false, _) => (p.hover, p.text_dim),
+        (ButtonRole::Primary, true, false) => (p.accent_fill, p.text_on_accent),
+        (ButtonRole::Primary, true, true) => (p.accent_fill.alpha(0.85), p.text_on_accent),
+        (ButtonRole::PrimaryDestructive, true, false) => (p.error, p.text_on_accent),
+        (ButtonRole::PrimaryDestructive, true, true) => (p.error.alpha(0.85), p.text_on_accent),
+        (ButtonRole::Normal, true, false) => (p.hover, p.text),
+        (ButtonRole::Normal, true, true) => (p.selected_inactive, p.text),
+        (ButtonRole::Destructive, true, false) => (p.hover, p.error),
+        (ButtonRole::Destructive, true, true) => (p.selected_inactive, p.error),
     };
     frame.rounded(rect, RADIUS_ROW, fill);
     let w = frame.measure(Font::ui(app.fonts.ui), text);
@@ -976,100 +1112,6 @@ fn draw_floating_bar(frame: &mut Frame<'_>, p: &Palette, rect: Rect, clip: Rect)
     });
 }
 
-/// 卡片阴影超出卡片矩形的范围（逻辑像素）。
-///
-/// 由阴影参数决定：模糊半径 16、向下偏移 4、细边框 1 像素，合计 24。
-const CARD_SHADOW: f32 = 24.0;
-
-/// 把存下的卡片快照 `shot`（原位于 `rect`）作为一个图层叠加绘制。
-///
-/// 整张快照按 `fade` 调整不透明度、以中心缩放 `scale`，阴影和细边绘制在缩放后的位置上，与
-/// 快照一同淡入淡出。设置浮层、`⌘P` 面板、输入条的出现和消失都用这种方式：逐个图形分别
-/// 叠加不透明度时，半透明卡片会透出下层内容和自身边框，边缘模糊。
-fn blend_card(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    (rect, shot): (Rect, &cpui_render::Capture),
-    radius: f32,
-    (fade, scale): (f32, f32),
-) {
-    let shown = Rect::new(
-        rect.x + rect.w * (1.0 - scale) / 2.0,
-        rect.y + rect.h * (1.0 - scale) / 2.0,
-        rect.w * scale,
-        rect.h * scale,
-    );
-    frame.with_opacity(fade, |frame| {
-        draw_card_frame(frame, p, shown, radius * scale)
-    });
-    frame.blend(shot, radius, fade, scale);
-}
-
-/// 绘制一张带出现、消失动画的浮层卡片（`⌘P` 面板、输入条）。
-///
-/// `draw` 绘制卡片内容，卡片位于 `rect`。淡入期间先绘制并保存卡片快照，再恢复卡片下方
-/// （含阴影范围）的画面，之后整张淡入并放大；其余时间每帧也保存一份快照，关闭后由
-/// [`draw_card_ghost`] 用最后一份快照淡出。开着换页（[`App::turn_card`]）时，换页之前的快照
-/// 先在原处淡出，新的一页叠在其上淡入。
-fn draw_moving_card(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    card: Card,
-    rect: Rect,
-    draw: impl FnOnce(&mut App, &mut Frame<'_>),
-) {
-    // 两份快照复用上一帧的缓冲区：面板打开期间每帧都要保存快照，若每帧新分配数 MB，
-    // macOS 的分配器会保留已释放的大块内存，物理内存占用增加数十 MB。
-    let mut shot = app
-        .card_fx(card)
-        .shot
-        .take()
-        .map(|(_, s)| s)
-        .unwrap_or_default();
-    let Some((true, clock)) = app.card_fx(card).motion else {
-        draw(app, frame);
-        frame.capture_into(rect, &mut shot);
-        app.card_fx(card).shot = Some((rect, shot));
-        return;
-    };
-    // 换页时旧的一页在新的一页之下淡出。
-    let palette = std::sync::Arc::clone(&app.palette);
-    let p = &*palette;
-    let scale = frame.scale();
-    if let Some((clock, at, old)) = &app.card_fx(card).turning
-        && !clock.done()
-        && old.covers(*at, scale)
-    {
-        let curve = dialog_curve(false, *clock);
-        blend_card(frame, p, (*at, old), card.radius(), curve);
-    }
-    let mut base = app.card_fx(card).base.take().unwrap_or_default();
-    frame.capture_into(rect.inset(-CARD_SHADOW, -CARD_SHADOW), &mut base);
-    draw(app, frame);
-    frame.capture_into(rect, &mut shot);
-    frame.restore(&base, Color::hex(0).alpha(0.0));
-    let curve = dialog_curve(true, clock);
-    blend_card(frame, &app.palette, (rect, &shot), card.radius(), curve);
-    let fx = app.card_fx(card);
-    fx.shot = Some((rect, shot));
-    fx.base = Some(base);
-}
-
-/// 在关闭后的淡出期间绘制卡片，使用最后一帧保存的快照。
-///
-/// 窗口尺寸或缩放倍数变化后快照与当前画面不再对应，此时不绘制。
-fn draw_card_ghost(app: &mut App, frame: &mut Frame<'_>, card: Card) {
-    let palette = std::sync::Arc::clone(&app.palette);
-    let p = &*palette;
-    let scale = frame.scale();
-    if let Some((clock, rect, shot)) = app.card_fx(card).closing()
-        && shot.covers(rect, scale)
-    {
-        let curve = dialog_curve(false, clock);
-        blend_card(frame, p, (rect, shot), card.radius(), curve);
-    }
-}
-
 /// 绘制区域 `area` 的竖直滚动条，返回本帧滑块的显示状态。
 ///
 /// 滚动条平时隐藏，按 [`App::scrollbar_look`] 淡入、淡出和变色，`owner` 的含义见该方法。
@@ -1182,13 +1224,25 @@ fn fit<'a>(
     max: f32,
     middle: bool,
 ) -> Cow<'a, str> {
-    if text.is_empty() || frame.measure(Font::ui(size), text) <= max {
+    fit_with(frame, text, size, Font::ui, max, middle)
+}
+
+/// 与 [`fit`] 相同，文本的字体为 `font(size)`：界面里的等宽文本用 `Font::mono`。
+fn fit_with<'a>(
+    frame: &mut Frame<'_>,
+    text: &'a str,
+    size: f32,
+    font: fn(f32) -> Font,
+    max: f32,
+    middle: bool,
+) -> Cow<'a, str> {
+    if text.is_empty() || frame.measure(font(size), text) <= max {
         return Cow::Borrowed(text);
     }
     // 每个字素在 `text` 里的字节偏移和宽度。
     let chars: Vec<(usize, f32)> = text
         .grapheme_indices(true)
-        .map(|(i, g)| (i, frame.measure(Font::ui(size), g)))
+        .map(|(i, g)| (i, frame.measure(font(size), g)))
         .collect();
     let n = chars.len();
     // 保留 `keep` 个字素时，开头留 `keep - keep / 2` 个、结尾留 `keep / 2` 个；`keep` 每增加 1，
@@ -1199,7 +1253,7 @@ fn fit<'a>(
         (false, _) => chars[keep].1,
     };
     let limit = if middle { n - 1 } else { n };
-    let (mut keep, mut width) = (0, frame.measure(Font::ui(size), "…"));
+    let (mut keep, mut width) = (0, frame.measure(font(size), "…"));
     while keep < limit && width + added(keep) <= max {
         width += added(keep);
         keep += 1;
@@ -1216,13 +1270,13 @@ fn fit<'a>(
         format!("{head}…{tail}")
     };
     let mut out = shortened(keep);
-    while keep > 0 && frame.measure(Font::ui(size), &out) > max {
+    while keep > 0 && frame.measure(font(size), &out) > max {
         keep -= 1;
         out = shortened(keep);
     }
     while keep < limit {
         let longer = shortened(keep + 1);
-        if frame.measure(Font::ui(size), &longer) > max {
+        if frame.measure(font(size), &longer) > max {
             break;
         }
         (keep, out) = (keep + 1, longer);
@@ -1230,41 +1284,45 @@ fn fit<'a>(
     Cow::Owned(out)
 }
 
+/// 渐隐的不透明度曲线上取点的位置：5 个点之间线性插值，近似平方曲线，中段变化更快。
+const FADE_STOPS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// 沿 `angle` 方向（度数，0 向上，顺时针，见 [`GradientShape::Linear`]）绘制渐隐：从 `rect`
+/// 起点一端的 `color` 渐变到另一端的透明，不透明度按平方曲线变化。
+///
+/// 有背景图时跳过纯色渐隐，避免在截断边缘叠出不透明底色光斑；文字由裁剪区域干净截断。
+fn fade_along(wallpaper: bool, frame: &mut Frame<'_>, rect: Rect, color: Color, angle: f32) {
+    if wallpaper {
+        return;
+    }
+    let stops = FADE_STOPS.map(|at| {
+        let left = 1.0 - at;
+        ColorStop::new(color.alpha(color.a * left * left), at)
+    });
+    frame.fill_gradient(rect, 0.0, GradientShape::Linear(angle), &stops, rect);
+}
+
 /// 绘制横向渐隐：从 `rect` 一端的 `color` 渐变到另一端的透明。
 ///
-/// `opaque_left` 为真时左端不透明、右端透明，否则相反。逐列绘制 1 逻辑像素宽的竖条，不透明度
-/// 按平方曲线变化，中段变化更快。
-fn fade(frame: &mut Frame<'_>, rect: Rect, color: Color, opaque_left: bool) {
-    let steps = rect.w.round().max(1.0) as usize;
-
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
-        let a = if opaque_left { 1.0 - t } else { t };
-        let strip = Rect::new(rect.x + i as f32, rect.y, 1.0, rect.h);
-        frame.rect(strip, color.alpha(color.a * a * a));
-    }
+/// `opaque_left` 为真时左端不透明、右端透明，否则相反。
+fn fade(app: &App, frame: &mut Frame<'_>, rect: Rect, color: Color, opaque_left: bool) {
+    fade_along(
+        app.has_wallpaper(),
+        frame,
+        rect,
+        color,
+        if opaque_left { 90.0 } else { 270.0 },
+    );
 }
 
 /// 绘制纵向渐隐：从 `rect` 下端的 `color` 渐变到上端的透明，曲线与 [`fade`] 相同。
-fn fade_up(frame: &mut Frame<'_>, rect: Rect, color: Color) {
-    let steps = rect.h.round().max(1.0) as usize;
-
-    for i in 0..steps {
-        let t = (i as f32 + 0.5) / steps as f32;
-        let strip = Rect::new(rect.x, rect.y + i as f32, rect.w, 1.0);
-        frame.rect(strip, color.alpha(color.a * t * t));
-    }
+fn fade_up(app: &App, frame: &mut Frame<'_>, rect: Rect, color: Color) {
+    fade_along(app.has_wallpaper(), frame, rect, color, 0.0);
 }
 
 /// 绘制纵向渐隐：从 `rect` 上端的 `color` 渐变到下端的透明，与 [`fade_up`] 方向相反。
-fn fade_down(frame: &mut Frame<'_>, rect: Rect, color: Color) {
-    let steps = rect.h.round().max(1.0) as usize;
-
-    for i in 0..steps {
-        let t = 1.0 - (i as f32 + 0.5) / steps as f32;
-        let strip = Rect::new(rect.x, rect.y + i as f32, rect.w, 1.0);
-        frame.rect(strip, color.alpha(color.a * t * t));
-    }
+fn fade_down(app: &App, frame: &mut Frame<'_>, rect: Rect, color: Color) {
+    fade_along(app.has_wallpaper(), frame, rect, color, 180.0);
 }
 
 /// 文字装饰线（波浪下划线、删除线）的线宽（逻辑像素，1）。
@@ -1306,20 +1364,25 @@ fn draw_curly_underline(
     frame.stroke(&wave, TEXT_LINE_WIDTH, color, clip);
 }
 
+/// 键帽文字两侧各留 7 个逻辑像素。
+fn keycap_width(app: &App, frame: &mut Frame<'_>, key: &str) -> f32 {
+    frame.measure(Font::ui(app.fonts.ui_small), key) + 14.0
+}
+
 /// 在 `row` 的右端垂直居中绘制快捷键的圆角键帽。
 fn draw_keycap(app: &App, frame: &mut Frame<'_>, row: Rect, key: &str, clip: Rect) {
     let p = &*app.palette;
-    let key_w = frame.measure(Font::ui(app.fonts.ui_small), key);
+    let key_w = keycap_width(app, frame, key);
     let h = 20.0;
     let chip = Rect::new(
-        row.right() - key_w - 14.0,
+        row.right() - key_w,
         (row.y + (row.h - h) / 2.0).round(),
-        key_w + 14.0,
+        key_w,
         h,
     );
     frame.rect_clipped(chip, RADIUS_ROW, p.selected_inactive, clip);
     let size = app.fonts.ui_small;
-    caps_label(
+    label(
         frame,
         app,
         size,
@@ -1394,6 +1457,3 @@ fn marked_occurrences<'a>(
             .filter(move |&(a, b, _)| a < end && b > start)
     })
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

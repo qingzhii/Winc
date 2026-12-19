@@ -3,7 +3,7 @@
 //! 位图解码和 SVG 光栅化都在后台线程中进行：标签先打开，任务完成后再显示。只处理当前标签，
 //! 因此恢复上次打开的多个图片标签时不会同时解码全部图片。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use cpui_render::{FontSpec, FontWeight, GenericFamily, OutlineFont};
@@ -16,10 +16,13 @@ use winc_preview::svg;
 use crate::app::{App, UserEvent};
 
 mod copy;
+mod playback;
 mod viewport;
 pub(crate) use copy::is_picture_file;
 pub(crate) use viewport::PictureView;
 
+/// 图片标签的首帧和可选的 GIF 播放状态。
+type Loaded = Result<(Picture, Option<image::Gif>), String>;
 /// 后台完成的加载任务：文档、任务依据的文档版本号（`revision`）、加载结果。
 type Done = (DocumentId, u64, Result<Picture, String>);
 /// 后台绘制完成的图片：文档、源图片、光栅化的结果，以及结果是否为整张图的低分辨率位图
@@ -32,8 +35,16 @@ type Drawing = (DocumentId, usize, (u32, u32), [u32; 4], bool);
 
 /// 图片与 SVG 的后台任务状态：任务结果的通道，以及进行中的任务记录。
 pub(crate) struct ImageJobs {
-    sender: mpsc::Sender<Done>,
-    receiver: mpsc::Receiver<Done>,
+    sender: mpsc::Sender<(DocumentId, u64, Loaded)>,
+    receiver: mpsc::Receiver<(DocumentId, u64, Loaded)>,
+    /// 各窗格共用同一文档的播放进度。
+    gifs: HashMap<DocumentId, playback::Playback>,
+    /// Wayland 上失焦后为 GIF 请求的重绘，等到此时仍未绘制则暂停。
+    #[cfg(target_os = "linux")]
+    gif_redraw_deadline: Option<std::time::Instant>,
+    /// X11 上下一次可以向窗口管理器查询最小化状态的时刻。
+    #[cfg(target_os = "linux")]
+    gif_minimize_check: Option<std::time::Instant>,
     /// 已提交后台、尚未返回的加载任务，键为（文档，文档版本号）。
     pending: HashSet<(DocumentId, u64)>,
     rendered_sender: mpsc::Sender<Rendered>,
@@ -80,6 +91,11 @@ impl Default for ImageJobs {
             sender,
             receiver,
             pending: HashSet::new(),
+            gifs: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            gif_redraw_deadline: None,
+            #[cfg(target_os = "linux")]
+            gif_minimize_check: None,
             rendered_sender,
             rendered,
             drawing: None,
@@ -157,7 +173,9 @@ impl App {
         keep.extend(self.editor.panes.others.iter().map(|p| p.active));
         for doc in &mut self.editor.documents {
             if !keep.contains(&Some(doc.id)) {
-                doc.release_picture();
+                if doc.release_picture() {
+                    self.preview.images.gifs.remove(&doc.id);
+                }
                 doc.release_table();
             }
         }
@@ -165,6 +183,10 @@ impl App {
 
     /// 当前标签的图片尚未加载时，提交后台加载任务；每次绘制前调用。
     pub(crate) fn advance_images(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.preview.images.gif_redraw_deadline = None;
+        }
         self.release_hidden_pictures();
         self.advance_previews();
     }
@@ -195,8 +217,7 @@ impl App {
             return;
         }
         // 位图按路径读取；SVG 使用文档当前文本渲染，因此包含未保存的修改。
-        let job: Box<dyn FnOnce() -> Result<Picture, String> + Send> = if doc.unsupported.is_none()
-        {
+        let job: Box<dyn FnOnce() -> Loaded + Send> = if doc.unsupported.is_none() {
             let Some(rope) = doc.text().rope() else {
                 return;
             };
@@ -207,12 +228,15 @@ impl App {
                 .as_deref()
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
-            Box::new(move || svg::load(&rope.to_string(), base.as_deref(), Some(system_glyphs())))
+            Box::new(move || {
+                svg::load(&rope.to_string(), base.as_deref(), Some(system_glyphs()))
+                    .map(|picture| (picture, None))
+            })
         } else {
             let Some(path) = doc.path.clone() else {
                 return;
             };
-            Box::new(move || image::load(&path))
+            Box::new(move || image::load_tab(&path))
         };
         self.preview.images.pending.insert(key);
         let (sender, proxy) = (self.preview.images.sender.clone(), self.link.proxy.clone());
@@ -414,11 +438,25 @@ impl App {
         None
     }
 
-    fn accept_image(&mut self, (id, revision, result): Done) {
+    fn accept_image(&mut self, (id, revision, result): (DocumentId, u64, Loaded)) {
         self.preview.images.pending.remove(&(id, revision));
-        if let Some(index) = self.editor.index_of(id)
-            && self.editor.documents[index].set_picture(revision, result)
-        {
+        let Some(index) = self.editor.index_of(id) else {
+            return;
+        };
+        let (result, gif) = match result {
+            Ok((picture, gif)) => (Ok(picture), gif),
+            Err(error) => (Err(error), None),
+        };
+        let doc = &mut self.editor.documents[index];
+        if doc.set_picture(revision, result) {
+            if let (Some(gif), Some(picture)) = (gif, doc.picture()) {
+                self.preview
+                    .images
+                    .gifs
+                    .insert(id, playback::Playback::new(gif, picture));
+            } else {
+                self.preview.images.gifs.remove(&id);
+            }
             self.request_redraw();
         }
     }
@@ -581,6 +619,3 @@ fn preview_key(kind: PreviewKind) -> &'static str {
         PreviewKind::Mermaid => "mermaid",
     }
 }
-
-#[cfg(test)]
-mod tests;

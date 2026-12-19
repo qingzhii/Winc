@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::Path;
 
-use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, Event, HeadingLevel, Tag, TagEnd};
 
 /// 行内图片在 [`Inline::text`] 里占的字符；第 n 个此字符对应 [`Inline::images`] 的第 n 项。
 pub const IMAGE_MARK: char = '\u{FFFC}';
@@ -42,16 +42,6 @@ pub struct LeafRange {
     pub table: bool,
 }
 
-/// 段落和列表项中单个换行（软换行）的显示方式；标题、表格中总是按空格连接。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SoftBreaks {
-    /// 显示为换行，与原文的行对应。
-    #[default]
-    Lines,
-    /// 按空格连接，中日韩文字之间不加空格；行尾两个空格或反斜杠才换行（严格换行）。
-    Joined,
-}
-
 /// 解析完成的 Markdown 文档。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Markdown {
@@ -77,12 +67,14 @@ pub struct Markdown {
     pub len: usize,
     /// 原文是否包含链接引用定义（`[id]: url`）：存在时局部重解析回退全文解析。
     has_link_defs: bool,
+    /// 文档中的链接引用定义（用于可编辑预览单段重排时解析引用式链接与图片）。
+    pub link_defs: Option<std::sync::Arc<str>>,
     /// 文档是否包含 `[TOC]` / `[[TOC]]` 目录占位：存在时编辑标题回退全文解析。
     has_toc: bool,
     /// 是否已通过 [`Markdown::with_blank_lines`] 插入块间空行段落。
     blank_lines: bool,
-    /// 解析时软换行的显示方式，局部重解析沿用。
-    soft_breaks: SoftBreaks,
+    /// 解析选项，局部重解析沿用。
+    options: Options,
 }
 
 /// 文字与原文的对照：文字中的字节偏移对应原文中的哪个字节偏移。
@@ -398,6 +390,12 @@ pub struct Inline {
     pub runs: Vec<Run>,
     /// 链接地址，[`Style::link`] 从 1 起指向这里。
     pub links: Vec<String>,
+    /// 链接标题（Markdown 的 `[text](url "title")` 或 HTML 的 `title` 属性），与 `links` 同序；
+    /// 全部链接均无标题时为空，不分配额外内存。
+    pub link_titles: Vec<Option<String>>,
+    /// 行内自定义颜色（非预乘 RGBA），[`Style::color`] 和 [`Style::background`] 从 1 起指向这里；
+    /// 段落无自定义颜色时为空，不分配额外内存。
+    pub colors: Vec<[u8; 4]>,
     /// 图片，按在文字里出现的先后。
     pub images: Vec<Image>,
     /// 段落、标题的对齐：外面包着 `<p align="center">`、`<div align="center">` 这类 HTML 时
@@ -421,6 +419,8 @@ impl Hash for Inline {
         self.text.hash(state);
         self.runs.hash(state);
         self.links.hash(state);
+        self.link_titles.hash(state);
+        self.colors.hash(state);
         self.images.hash(state);
         self.align.hash(state);
         self.map.hash(state);
@@ -444,6 +444,10 @@ pub struct Style {
     pub flags: u16,
     /// 所在链接在 [`Inline::links`] 中的序号加 1；不是链接时为 0。
     pub link: u16,
+    /// 自定义文字前景色在 [`Inline::colors`] 中的序号加 1；使用主题默认色时为 0。
+    pub color: u16,
+    /// 自定义文字背景色在 [`Inline::colors`] 中的序号加 1；无自定义背景色时为 0。
+    pub background: u16,
 }
 
 impl Style {
@@ -487,6 +491,8 @@ pub struct Image {
     pub url: String,
     /// 替代文字：图片无法显示时显示的文字。
     pub alt: String,
+    /// 图片标题（Markdown 的 `![alt](url "title")` 或 HTML 的 `title` 属性），悬停时提示。
+    pub title: Option<String>,
     /// 写明的宽度：HTML 的 `width`、`style="width: …"`，或替代文字末尾的 `|300`。
     pub width: Option<Length>,
     /// 写明的高度（像素）：HTML 的 `height`、`style="height: …"`，或替代文字末尾的 `|300x200`。
@@ -580,11 +586,11 @@ pub fn parse(text: &str) -> Markdown {
     parse_with(text, SoftBreaks::Lines)
 }
 
-/// 解析 `text`，软换行按 `soft_breaks` 显示。
-pub fn parse_with(text: &str, soft_breaks: SoftBreaks) -> Markdown {
+/// 解析 `text`，按 `options` 显示；只给出软换行的显示方式时也可以直接传 [`SoftBreaks`]。
+pub fn parse_with(text: &str, options: impl Into<Options>) -> Markdown {
     let mut builder = Builder {
         source: text,
-        soft_breaks,
+        options: options.into(),
         ..Builder::default()
     };
     let input = emphasis::Input::new(text);
@@ -665,8 +671,8 @@ struct Builder<'s> {
     end: usize,
     /// 最近一个软换行在原文中的位置：换成的换行或空格对应这里。
     soft_at: usize,
-    /// 段落、列表项中软换行的显示方式。
-    soft_breaks: SoftBreaks,
+    /// 解析选项。
+    options: Options,
     /// 正在收集的代码块与原文的对照。
     code_map: SourceMap,
     root: Vec<Block>,
@@ -720,12 +726,41 @@ impl Builder<'_> {
     }
 
     fn push_style(&mut self, flags: u16, link: Option<u16>) {
+        self.push_inline_style(flags, link, None, None);
+    }
+
+    fn push_inline_style(
+        &mut self,
+        flags: u16,
+        link: Option<u16>,
+        color: Option<[u8; 4]>,
+        background: Option<[u8; 4]>,
+    ) {
         let mut style = self.style();
         style.flags |= flags;
         if let Some(link) = link {
             style.link = link;
         }
+        if let Some(rgba) = color {
+            style.color = self.intern_color(rgba);
+        }
+        if let Some(rgba) = background {
+            style.background = self.intern_color(rgba);
+        }
         self.styles.push(style);
+    }
+
+    /// 把颜色 `rgba` 去重写入当前行内文字的颜色表，返回 1 起序号（超出 `u16::MAX` 时返回 0）。
+    fn intern_color(&mut self, rgba: [u8; 4]) -> u16 {
+        let colors = &mut self.inline().colors;
+        if let Some(i) = colors.iter().position(|&c| c == rgba) {
+            return u16::try_from(i + 1).unwrap_or(0);
+        }
+        if colors.len() >= usize::from(u16::MAX) {
+            return 0;
+        }
+        colors.push(rgba);
+        colors.len() as u16
     }
 
     /// 当前行内文字；不在段落、标题或单元格里时（紧凑列表的一项）新开一段。
@@ -780,7 +815,7 @@ impl Builder<'_> {
         }
         let style = self.style();
         let soft_at = self.soft_at;
-        let lines = self.soft_breaks == SoftBreaks::Lines
+        let lines = self.options.soft_breaks == SoftBreaks::Lines
             && matches!(self.inline, Some((Leaf::Paragraph | Leaf::Loose, _)));
         let inline = self.inline();
         let joined =
@@ -912,6 +947,10 @@ impl Builder<'_> {
 
     fn finish_inline(&mut self) {
         self.soft = false;
+        for style in &mut self.styles {
+            style.color = 0;
+            style.background = 0;
+        }
         let Some((leaf, mut inline)) = self.inline.take() else {
             return;
         };
@@ -966,282 +1005,14 @@ impl Builder<'_> {
         self.inline = Some((leaf, Inline::default()));
     }
 
-    fn event(&mut self, event: Event<'_>) {
-        match event {
-            Event::Start(tag) => self.start(tag),
-            Event::End(tag) => self.end(tag),
-            Event::Text(text) => self.text(&text, 0),
-            Event::Code(text) => self.text(&text, Style::CODE),
-            Event::InlineMath(text) => self.text(&text, Style::MATH),
-            // `$$…$$` 单独成一块居中显示；写在表格里的、写成 `\(…\)` 的留在行内。
-            Event::DisplayMath(text) => {
-                let source = self.source.get(self.start..self.end).unwrap_or_default();
-                let (inline, text) = delims::restore(source, &text);
-                if inline || self.in_cell() {
-                    self.text(&text, Style::MATH);
-                } else {
-                    self.finish_inline();
-                    self.push_block(Block::Math(text.trim().to_owned(), self.start));
-                }
-            }
-            Event::Html(html) | Event::InlineHtml(html) => match &mut self.html {
-                Some(block) => block.push_str(&html),
-                None => self.html(&html, false),
-            },
-            Event::FootnoteReference(label) => {
-                let n = match self.notes.iter().position(|l| *l == *label) {
-                    Some(i) => i + 1,
-                    None => {
-                        self.notes.push(label.to_string());
-                        self.notes.len()
-                    }
-                };
-                // 编号是跳到脚注的链接；脚注末尾的 ↩ 跳回来（见 [`Builder::finish`]）。
-                self.resolve_soft(Some('['));
-                self.start_link(format!("#fn-{n}"));
-                self.text(&format!("[{n}]"), Style::NOTE);
-                self.styles.pop();
-            }
-            Event::SoftBreak if self.inline.is_some() && self.image.is_none() => {
-                self.soft = true;
-                self.soft_at = self.start;
-            }
-            Event::SoftBreak if self.image.is_some() => self.text(" ", 0),
-            // 段落被单独成行的公式分开后，后半段不以空格开头。
-            Event::SoftBreak => {}
-            Event::HardBreak => self.text("\n", 0),
-            Event::Rule => {
-                self.finish_inline();
-                self.push_block(Block::Rule(Some(self.start)));
-            }
-            Event::TaskListMarker(checked) => {
-                if let Some(Container::Item(task, _)) = self.stack.last_mut() {
-                    *task = Some((checked, self.start));
-                }
-                // 松散任务列表会先产生包含 `[ ]` 的段落事件，重置叶子范围，使其与紧凑列表一致
-                // 从任务正文开始，避免实时编辑时重复显示 `[ ]`。
-                self.leaf = None;
-            }
-        }
-    }
-
-    fn start(&mut self, tag: Tag<'_>) {
-        match tag {
-            // HTML 的 `<td>` 里空一行写的 Markdown：接在单元格里，另起一行。
-            Tag::Paragraph if self.in_cell() => {
-                if self.inline().text.trim().is_empty() {
-                    self.inline = Some((Leaf::Cell, Inline::default()));
-                } else {
-                    self.text("\n", 0);
-                }
-            }
-            Tag::Paragraph => self.start_leaf(Leaf::Paragraph),
-            Tag::Heading { level, .. } => self.start_leaf(Leaf::Heading(heading_level(level))),
-            // 空单元格没有可对照的文字，因此记录内容应在的位置（左侧 `|` 之后一个空格处，
-            // 规则同 `cells::cells`），使可编辑的预览中可以点击进入。
-            Tag::TableCell => {
-                self.start_leaf(Leaf::Cell);
-                self.inline().source = (self.start + 1).min(self.end);
-            }
-            Tag::BlockQuote(kind) => {
-                self.finish_inline();
-                self.stack
-                    .push(Container::Quote(kind.map(alert), Vec::new()));
-            }
-            Tag::CodeBlock(kind) => {
-                self.finish_inline();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info
-                        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    CodeBlockKind::Indented => String::new(),
-                };
-                self.code = Some((lang, String::new()));
-                self.code_map = SourceMap::default();
-            }
-            Tag::MetadataBlock(_) => {
-                self.finish_inline();
-                self.code = Some(("yaml".to_owned(), String::new()));
-                self.code_map = SourceMap::default();
-                self.front = true;
-            }
-            Tag::HtmlBlock => {
-                // HTML 表格的单元格可以跨几个 HTML 块（中间空一行写 Markdown），不在这里结束。
-                if !self.in_cell() {
-                    self.finish_inline();
-                }
-                self.html = Some(String::new());
-                self.html_images = 0;
-                self.in_html = true;
-            }
-            Tag::List(start) => {
-                self.finish_inline();
-                self.stack.push(Container::List(start, Vec::new()));
-            }
-            Tag::Item => {
-                self.finish_inline();
-                self.stack.push(Container::Item(None, Vec::new()));
-            }
-            Tag::FootnoteDefinition(label) => {
-                self.finish_inline();
-                self.stack
-                    .push(Container::Footnote(label.to_string(), Vec::new()));
-            }
-            Tag::Table(aligns) => {
-                self.finish_inline();
-                let aligns = aligns.into_iter().map(align).collect();
-                self.stack
-                    .push(Container::Table(aligns, Vec::new(), Vec::new(), true));
-            }
-            Tag::TableHead | Tag::TableRow => {}
-            Tag::Emphasis => self.push_style(Style::EMPHASIS, None),
-            Tag::Strong => self.push_style(Style::STRONG, None),
-            Tag::Strikethrough => self.push_style(Style::STRIKE, None),
-            Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            } => self.start_link(link_url(link_type, &dest_url)),
-            Tag::Image { dest_url, .. } => {
-                self.image = Some(Image {
-                    url: dest_url.to_string(),
-                    ..Image::default()
-                });
-            }
-            // 没有打开的扩展。
-            Tag::Superscript
-            | Tag::Subscript
-            | Tag::DefinitionList
-            | Tag::DefinitionListTitle
-            | Tag::DefinitionListDefinition => {}
-        }
-    }
-
-    fn end(&mut self, tag: TagEnd) {
-        match tag {
-            TagEnd::Paragraph if self.in_cell() => {}
-            TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::TableCell => self.finish_inline(),
-            TagEnd::BlockQuote(_) => {
-                self.finish_inline();
-                let bare = self.bare_marks(b'>');
-                let empty = matches!(
-                    self.stack.last(),
-                    Some(Container::Quote(None, blocks)) if blocks.is_empty()
-                );
-                // 没有内容的引用（`> `）中放一个空段落，位于第一行的末尾，光标据此定位。
-                if empty && bare.is_none() && !self.in_html {
-                    let block = &self.source[self.start..self.end.max(self.start)];
-                    let line = block.lines().next().unwrap_or_default();
-                    self.anchor(self.start + line.len());
-                }
-                if let Some(Container::Quote(kind, blocks)) = self.stack.pop() {
-                    // 只有 `>`、后面没有空格：按文字显示，输入空格后才成为引用。
-                    match bare {
-                        Some(range) if empty => self.literal(range),
-                        _ => self.push_container(Block::Quote(kind, blocks)),
-                    }
-                }
-            }
-            TagEnd::CodeBlock | TagEnd::MetadataBlock(_) => {
-                if let Some((lang, mut text)) = self.code.take() {
-                    if text.ends_with('\n') {
-                        text.pop();
-                    }
-                    // front matter 是简单的「键: 值」时显示成一张表。
-                    let table = std::mem::take(&mut self.front)
-                        .then(|| front::table(&text))
-                        .flatten();
-                    let block = match table {
-                        Some(table) => table,
-                        // 语言为 math 的围栏代码块是单独成行的公式。
-                        None if lang.eq_ignore_ascii_case("math") => Block::Math(text, self.start),
-                        None => {
-                            let mut map = std::mem::take(&mut self.code_map);
-                            // 空围栏代码块没有代码行，仍记下围栏起点以便定位其后的空行与光标。
-                            if map.is_empty() && !self.in_html {
-                                map.push(0, self.start, 0);
-                            }
-                            Block::Code { lang, text, map }
-                        }
-                    };
-                    self.push_block(block);
-                }
-            }
-            TagEnd::HtmlBlock => {
-                if let Some(html) = self.html.take() {
-                    self.html(&html, true);
-                    if !self.in_cell() {
-                        self.finish_inline();
-                    }
-                }
-                self.in_html = false;
-                self.leaves.push(LeafRange {
-                    range: self.start..self.end,
-                    prose: false,
-                    table: false,
-                });
-            }
-            TagEnd::List(_) => {
-                self.finish_inline();
-                if let Some(Container::List(start, items)) = self.stack.pop() {
-                    self.push_container(Block::List(start, items));
-                }
-            }
-            TagEnd::Item => {
-                self.finish_inline();
-                self.bare_task();
-                let bare = self.empty_item();
-                if let Some(Container::Item(task, blocks)) = self.stack.pop()
-                    && let Some(Container::List(_, items)) = self.stack.last_mut()
-                {
-                    items.push(Item {
-                        task: task.map(|(checked, _)| checked),
-                        task_source: task.map_or(0, |(_, at)| at),
-                        blocks,
-                        bare,
-                    });
-                }
-            }
-            TagEnd::FootnoteDefinition => {
-                self.finish_inline();
-                if let Some(Container::Footnote(label, blocks)) = self.stack.pop() {
-                    self.footnotes.push((label, blocks, self.start..self.end));
-                }
-            }
-            TagEnd::Table => {
-                self.finish_inline();
-                if let Some(Container::Table(aligns, rows, _, head)) = self.stack.pop() {
-                    self.push_block(Block::Table(aligns, rows, head));
-                }
-            }
-            TagEnd::TableHead | TagEnd::TableRow => {
-                self.finish_inline();
-                if let Some(Container::Table(_, rows, row, _)) = self.stack.last_mut() {
-                    rows.push(std::mem::take(row));
-                }
-            }
-            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
-                self.styles.pop();
-            }
-            TagEnd::Image => {
-                if let Some(mut image) = self.image.take() {
-                    resize::alt_size(&mut image);
-                    self.push_image(image);
-                }
-            }
-            TagEnd::Superscript
-            | TagEnd::Subscript
-            | TagEnd::DefinitionList
-            | TagEnd::DefinitionListTitle
-            | TagEnd::DefinitionListDefinition => {}
-        }
-    }
-
-    fn start_link(&mut self, url: String) {
+    pub(super) fn start_link(&mut self, url: String, title: Option<String>) {
         let inline = self.inline();
         inline.links.push(url);
+        if let Some(title) = title.filter(|t| !t.is_empty()) {
+            let i = inline.links.len() - 1;
+            inline.link_titles.resize(i + 1, None);
+            inline.link_titles[i] = Some(title);
+        }
         let link = u16::try_from(inline.links.len()).unwrap_or(u16::MAX);
         self.push_style(0, Some(link));
     }
@@ -1331,6 +1102,8 @@ impl Builder<'_> {
                 leaves.push(leaf);
             }
         }
+        let has_link_defs = incremental::has_link_ref_defs(source);
+        let link_defs = has_link_defs.then(|| collect_link_defs(source)).flatten();
         Markdown {
             blocks: self.root,
             hashes,
@@ -1338,10 +1111,11 @@ impl Builder<'_> {
             ranges: self.ranges,
             leaves,
             len: source.len(),
-            has_link_defs: incremental::has_link_ref_defs(source),
+            has_link_defs,
+            link_defs,
             has_toc,
             blank_lines: false,
-            soft_breaks: self.soft_breaks,
+            options: self.options,
         }
     }
 
@@ -1456,12 +1230,41 @@ fn align(align: Alignment) -> Align {
 }
 
 mod autolink;
+/// 从整份文档提取 `CommonMark` 链接引用定义，供可编辑预览单段重排时解析引用式链接与图片。
+fn collect_link_defs(source: &str) -> Option<std::sync::Arc<str>> {
+    let parser = pulldown_cmark::Parser::new_ext(source, options());
+    let defs = parser.reference_definitions();
+    let mut out = String::new();
+    for (label, def) in defs.iter() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push('[');
+        out.push_str(label.as_ref());
+        out.push_str("]: <");
+        out.push_str(&def.dest);
+        out.push('>');
+        if let Some(title) = &def.title {
+            out.push_str(" \"");
+            for c in title.chars() {
+                if c == '"' || c == '\\' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+    }
+    (!out.is_empty()).then(|| std::sync::Arc::from(out))
+}
+
 mod blank;
 pub mod cells;
 mod delims;
 mod emoji;
 mod emphasis;
 pub mod enter;
+mod events;
 pub mod format;
 pub mod from_html;
 mod front;
@@ -1470,6 +1273,7 @@ mod incremental;
 mod item;
 mod list;
 mod mark;
+mod parse_options;
 mod shrink;
 pub mod syntax;
 mod table_math;
@@ -1478,13 +1282,13 @@ pub(crate) use html::named_entity;
 use syntax::{link_url, options};
 pub mod math;
 pub mod mermaid;
+pub mod numbers;
 pub mod paragraph;
 pub mod resize;
 mod sections;
 pub use list::{ListItems, OrderedList, split_list_items};
+pub use parse_options::{Options, SoftBreaks};
 pub use sections::Section;
-#[cfg(test)]
-mod corpus;
 pub mod reveal;
 #[cfg(test)]
 mod tests;

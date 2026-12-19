@@ -682,6 +682,8 @@ fn blame_map_survives_insertion() {
             },
         ],
         lines: vec![0, 1, 0, 1],
+        origins: Vec::new(),
+        files: Vec::new(),
     };
     // 在 b 前插入一行 X：a、c、d 保留来源，X 未提交（编号接在已有提交的后面）。
     let contents = "a\nX\nb\nc\nd\n";
@@ -701,6 +703,8 @@ fn blame_map_replaced_lines_and_mismatch() {
             ..BlameCommit::default()
         }],
         lines: vec![0, 0, 0],
+        origins: Vec::new(),
+        files: Vec::new(),
     };
     // b 改成 Y：Y 未提交（编号 1），a、c 保留来源。
     let contents = "a\nY\nc\n";
@@ -714,6 +718,8 @@ fn blame_map_replaced_lines_and_mismatch() {
             ..BlameCommit::default()
         }],
         lines: vec![0, 0],
+        origins: Vec::new(),
+        files: Vec::new(),
     };
     map_blame_lines(&mut blame, disk, contents);
     assert_eq!(blame.lines, vec![0, 0]);

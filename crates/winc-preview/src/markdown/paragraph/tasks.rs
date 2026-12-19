@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Tag};
 
 use super::{Line, parse};
 
@@ -11,8 +11,7 @@ use super::{Line, parse};
 /// 普通行变成未勾选任务，已有任务在勾选和未勾选之间切换。空行和代码块中的行不变；返回的行
 /// 不含换行符。解析整份当前原文，因而选区从代码块内部开始时也不会改到代码。
 pub fn toggle_tasks(text: &str, lines: Range<usize>) -> Vec<Line> {
-    let mut code = Parser::new_ext(text, super::super::options())
-        .into_offset_iter()
+    let mut code = super::super::syntax::parse(text)
         .filter_map(|(event, range)| {
             matches!(event, Event::Start(Tag::CodeBlock(_))).then_some(range)
         })

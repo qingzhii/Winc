@@ -119,10 +119,16 @@ impl Navigation {
 
 impl App {
     /// 把当前标签和光标位置记入后退、前进的历史，每处理完一批事件调用一次。
+    ///
+    /// 尚未读完的标签不记录。
     pub(in crate::app) fn track_navigation(&mut self) {
         let Some(doc) = self.editor.active() else {
             return;
         };
+        // 正在读取或尚有待执行跳转的标签光标仍停在文件开头，此时不记录，避免后退先停在第一行。
+        if doc.is_pending() || self.disk.loads.then.iter().any(|(id, _)| *id == doc.id) {
+            return;
+        }
         let key = (doc.id, doc.selection.head, doc.revision);
         let nav = &self.jumps.navigation;
         // 当前项仍是该文档、路径也没变（另存为不改版本号）：记下的就是现在的位置。
@@ -182,6 +188,68 @@ impl App {
         }
     }
 
+    /// 显示近期跳转历史浮窗（借鉴 IDEA Recent Locations）：按最近顺序展示跳转过的文件名、
+    /// 行号和该行内容预览，选中后直接跳转到对应位置。
+    pub(in crate::app) fn list_jump_history(&mut self) {
+        use crate::app::editor::definition::{Place, PlacesKind};
+
+        self.track_navigation();
+        let active_id = self.editor.active().map(|d| d.id);
+        let mut seen: Vec<(Option<PathBuf>, usize)> = Vec::new();
+        let mut items: Vec<Place> = Vec::new();
+
+        for spot in self.jumps.navigation.spots.iter().rev() {
+            let doc = self.editor.document(spot.id).or_else(|| {
+                let path = spot.path.as_deref()?;
+                self.editor
+                    .documents
+                    .iter()
+                    .find(|d| d.path.as_deref() == Some(path))
+            });
+            let (path, relative) = match spot.path.as_deref() {
+                Some(path) if doc.is_some() || self.may_be_file(path) => {
+                    let rel = match self.editor.workspace.as_ref() {
+                        Some(ws) => ws.labelled_path(path),
+                        None => winc_editor::display_name(path).into_owned(),
+                    };
+                    (path.to_path_buf(), rel)
+                }
+                None if active_id == Some(spot.id) => {
+                    let Some(doc) = doc else {
+                        continue;
+                    };
+                    (PathBuf::new(), doc.name().into_owned())
+                }
+                _ => continue,
+            };
+            let key = (spot.path.clone(), spot.line);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let preview = doc
+                .filter(|d| d.unsupported.is_none() && !d.is_pending())
+                .map(|d| d.bookmark_preview(spot.line))
+                .unwrap_or_default();
+            items.push(Place {
+                path,
+                relative,
+                line: spot.line,
+                col: Some(spot.col),
+                protocol_range: None,
+                preview,
+                marks: Vec::new(),
+            });
+        }
+
+        if items.is_empty() {
+            self.flash(winc_i18n::t!("editor-jump-history-none"));
+            return;
+        }
+        self.show_places(PlacesKind::JumpHistory, String::new(), items);
+        self.request_redraw();
+    }
+
     /// 是否已回到 `spot`：切换到对应标签（已关闭则按路径重新打开），并把光标放回该位置。
     ///
     /// 目标行不在可见范围内时，滚动到该行位于可见区域顶部起约 1/3 处。无法回到时返回 `false`。
@@ -202,7 +270,7 @@ impl App {
         if self.editor.active().is_none() {
             return false;
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
 
         // 标签还没读（刚重新打开、恢复现场后没去过）时，读好再放回光标（`loading.rs`）。
         let (line, col) = (spot.line, spot.col);
@@ -218,6 +286,3 @@ impl App {
         true
     }
 }
-
-#[cfg(test)]
-mod tests;

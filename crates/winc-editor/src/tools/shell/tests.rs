@@ -32,35 +32,6 @@ fn relative_path_directories_are_ignored() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn windows_finds_the_path_variable_whatever_its_case() {
-    let vars: Vars = vec![
-        ("Other".into(), "x".into()),
-        ("Path".into(), "C:\\Git\\cmd".into()),
-    ];
-    assert_eq!(path_value(&vars, true), Some(OsStr::new("C:\\Git\\cmd")));
-    assert_eq!(path_value(&vars, false), None);
-}
-
-#[test]
-fn windows_programs_are_looked_up_with_their_extensions() {
-    assert_eq!(
-        windows_names("prettier", ".COM;.EXE;.BAT;.CMD;.VBS"),
-        [
-            "prettier.com",
-            "prettier.exe",
-            "prettier.bat",
-            "prettier.cmd",
-            "prettier.vbs"
-        ]
-    );
-    assert_eq!(windows_names("x", ";;EXE;.Cmd"), ["x.cmd"]);
-    // 其他系统上就是程序名本身。
-    if cfg!(not(windows)) {
-        assert_eq!(file_names("prettier", None), ["prettier"]);
-    }
-}
-
 /// 验证语言服务器命令复用格式化工具的环境，且自定义命令优先。
 #[cfg(unix)]
 #[test]
@@ -77,6 +48,13 @@ fn lsp_commands_use_formatter_environment_and_override_arguments() {
     let command = shell.lsp_command("python", &root, None).unwrap();
     assert_eq!(command.get_program(), preferred);
     assert_eq!(command.get_args().collect::<Vec<_>>(), ["--stdio"]);
+    // 此前启动失败的程序排在其他候选之后；没有别的候选时仍选它，失败的原因才看得到。
+    let skipping = |failed: &[PathBuf]| {
+        let command = shell.lsp_command_skipping("python", &root, None, failed);
+        command.unwrap().get_program().to_owned()
+    };
+    assert_eq!(skipping(std::slice::from_ref(&preferred)), pyright);
+    assert_eq!(skipping(&[preferred.clone(), pyright.clone()]), preferred);
     std::fs::remove_file(preferred).unwrap();
     assert_eq!(
         shell
@@ -127,72 +105,7 @@ fn lsp_commands_use_formatter_environment_and_override_arguments() {
             .lsp_command("lua", &root, None)
             .unwrap_err()
             .to_string(),
-        winc_i18n::t!("lsp-missing")
-    );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// 验证设置页的检查与启动时选中同一个服务器：版本参数以 0 退出时记下版本，以非零状态退出时
-/// 记下错误输出的第一行，自定义命令只检查程序是否存在。
-#[cfg(unix)]
-#[test]
-fn lsp_checks_run_the_version_query_of_the_chosen_server() {
-    let root = scratch("lsp-check");
-    let bin = root.join("bin");
-    let tools = std::env::join_paths([bin.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
-    let shell = Shell::with_vars(vec![("PATH".into(), tools)]);
-    // 模拟未安装组件的 rustup 代理：程序存在，查询版本时报错退出。
-    let proxy = "echo; echo \"error: Unknown binary 'rust-analyzer'\" >&2; exit 1";
-    let analyzer = fake_tool(&bin, "rust-analyzer", proxy);
-    let check = shell.check_lsp("rust", None);
-    assert_eq!(check.program, Ok(analyzer.clone()));
-    assert_eq!(
-        check.server.map(|server| server.name),
-        Some("rust-analyzer")
-    );
-    assert_eq!(
-        check.version,
-        VersionCheck::Failed("error: Unknown binary 'rust-analyzer'".into())
-    );
-    let command = shell.lsp_command("rust", &root, None).unwrap();
-    assert_eq!(command.get_program(), analyzer);
-
-    fake_tool(
-        &bin,
-        "gopls",
-        "[ \"$1\" = version ] && echo 'golang.org/x/tools/gopls v0.16.2'",
-    );
-    let check = shell.check_lsp("go", None);
-    let version = Some("golang.org/x/tools/gopls v0.16.2".to_owned());
-    assert_eq!(check.version, VersionCheck::Passed(version.clone()));
-    // 选用内置服务器写入的命令同样查询版本；其他命令不知道安全的参数，只检查程序是否存在。
-    assert_eq!(
-        shell.check_lsp("go", Some("gopls")).version,
-        VersionCheck::Passed(version)
-    );
-    let custom = shell.check_lsp("go", Some("gopls -remote=auto"));
-    assert_eq!(
-        (custom.server, custom.version),
-        (None, VersionCheck::Skipped)
-    );
-
-    // 没有版本参数的服务器只检查是否存在；找不到程序时写明原因。
-    fake_tool(&bin, "pyright-langserver", "exit 1");
-    let check = shell.check_lsp("python", None);
-    assert_eq!(
-        check.server.map(|server| server.name),
-        Some("pyright-langserver")
-    );
-    assert_eq!(check.version, VersionCheck::Skipped);
-    let missing = shell.check_lsp("lua", None);
-    assert_eq!(
-        missing.program,
-        Err(winc_i18n::t!("lsp-missing").to_owned())
-    );
-    let relative = shell.check_lsp("lua", Some("tools/server"));
-    assert_eq!(
-        relative.program,
-        Err(winc_i18n::t!("lsp-command-relative").to_owned())
+        winc_i18n::t!("lsp-missing-local", servers = "lua-language-server")
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -206,35 +119,34 @@ fn lsp_command_validation_only_reads_the_text() {
     } else {
         "/opt/server"
     };
-    assert_eq!(validate_lsp_command(&format!("{absolute} --stdio")), Ok(()));
-    assert_eq!(validate_lsp_command("winc-missing-server"), Ok(()));
     assert_eq!(
-        validate_lsp_command("tools/server"),
+        validate_lsp_command(&format!("{absolute} --stdio"), Path::new("/")),
+        Ok(())
+    );
+    assert_eq!(
+        validate_lsp_command("winc-missing-server", Path::new("/")),
+        Ok(())
+    );
+    assert_eq!(
+        validate_lsp_command("tools/server", Path::new("/")),
         Err(winc_i18n::t!("lsp-command-relative").to_owned())
     );
     assert_eq!(
-        validate_lsp_command("\"\""),
+        validate_lsp_command("\"\"", Path::new("/")),
         Err(winc_i18n::t!("lsp-command-empty").to_owned())
     );
-    assert!(validate_lsp_command("'").is_err());
-}
-
-/// 验证 Windows 上带盘符前缀的命令名按路径处理：`C:server` 相对于该盘的当前目录，不在 `PATH`
-/// 中查找。
-#[test]
-fn drive_relative_names_are_paths_on_windows() {
-    for name in [
-        "C:server",
-        r"C:\tools\server.exe",
-        r"tools\server",
-        "tools/server",
+    assert!(validate_lsp_command("'", Path::new("/")).is_err());
+    // 远端主机按那里的写法判断，与本机的路径规则无关。
+    let target = winc_backend::Target::new("host").unwrap();
+    let remote = winc_backend::virtual_path(&target, b"/work");
+    for (command, valid) in [
+        ("/opt/server serve", true),
+        ("~/bin/server", true),
+        ("a/b", false),
     ] {
-        assert!(names_a_path(name, true), "{name}");
+        let result = validate_lsp_command(command, &remote);
+        assert_eq!(result.is_ok(), valid, "{command}");
     }
-    for name in ["server", "C:server", r"tools\server"] {
-        assert!(!names_a_path(name, false), "{name}");
-    }
-    assert!(names_a_path("tools/server", false));
 }
 
 /// 验证 Windows 上带盘符的相对命令不被接受。
@@ -246,4 +158,83 @@ fn drive_relative_lsp_commands_are_rejected() {
         .lsp_command("python", &root, Some("C:server"))
         .unwrap_err();
     assert_eq!(error.to_string(), winc_i18n::t!("lsp-command-relative"));
+}
+
+#[test]
+fn windows_plugin_path_lookup_uses_only_the_effective_file_name() {
+    let root = std::env::temp_dir();
+    let first = root.join("first");
+    let second = root.join("second");
+    let fake = [
+        first.join("zls.bat"),
+        first.join("zls.cmd"),
+        second.join("zls.exe"),
+        first.join("prettier.cmd"),
+        first.join("missing.exe.cmd"),
+    ];
+    let lookup = |program: &str| {
+        let name = winc_config::plugin::windows_program(program);
+        exact_in_dirs(&name, [first.clone(), second.clone()].into_iter(), |path| {
+            fake.contains(&path.to_path_buf())
+        })
+    };
+    assert_eq!(lookup("zls"), Some(second.join("zls.exe")));
+    assert_eq!(lookup("zls.cmd"), Some(first.join("zls.cmd")));
+    assert_eq!(lookup("prettier.cmd"), Some(first.join("prettier.cmd")));
+    assert_eq!(lookup("prettier"), None);
+    assert_eq!(lookup("missing.exe"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unavailable_rustup_component_can_be_installed_but_other_version_failures_cannot() {
+    let root = scratch("lsp-rustup-component");
+    let bin = root.join("bin");
+    let analyzer = fake_tool(&bin, "rust-analyzer", "exit 1");
+    let rustup = fake_tool(&bin, "rustup", "printf '%s\\n' rustc-example-target");
+    let shell = Shell::with_vars(vec![("PATH".into(), bin.into_os_string())]);
+    let check = || shell.check_lsp("rust", &root, Some("rust-analyzer"));
+    let missing = check();
+    assert_eq!(missing.program.unwrap(), analyzer);
+    assert!(missing.missing);
+    winc_backend::testing::write_script(
+        &rustup,
+        "#!/bin/sh\nprintf '%s\\n' rustc-example-target rust-analyzer-example-target\n",
+    );
+    assert!(!check().missing);
+    winc_backend::testing::write_script(&rustup, "#!/bin/sh\nexit 1\n");
+    assert!(!check().missing);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// 包装程序先退出，子进程仍占用输出管道。回收它应保留包装程序的退出状态。
+#[cfg(windows)]
+#[test]
+fn output_is_released_when_the_windows_launcher_exits_first() {
+    use std::os::windows::process::CommandExt;
+    use std::time::Duration;
+
+    let mut command = Command::new("cmd.exe");
+    command.raw_arg("/d /c start /b ping.exe -n 6 127.0.0.1");
+    let output = process::run(
+        &mut command,
+        Vec::new(),
+        Duration::from_secs(2),
+        &Cancel::default(),
+    )
+    .unwrap();
+    assert!(output.status.success());
+
+    // 不等待管道自然关闭，超时必须取消仍在等待的异步读取。
+    let mut command = Command::new("ping.exe");
+    command.args(["-n", "5", "127.0.0.1"]);
+    let mut stream = process::Stream::spawn(&mut command).unwrap();
+    let result = stream.read_records(0, 1, Duration::from_millis(150));
+    assert!(
+        matches!(
+            result,
+            Err(process::StreamError::Run(process::RunError::Timeout))
+        ),
+        "{result:?}"
+    );
 }

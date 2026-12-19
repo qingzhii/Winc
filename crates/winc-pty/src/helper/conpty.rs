@@ -24,7 +24,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use winc_pty::protocol::Size;
+use winc_pty::protocol::{RAW_CMD_TAIL, Size};
 
 /// 进程号（Windows 上即进程 ID）。
 ///
@@ -67,6 +67,8 @@ pub struct Command<'a> {
     pub env: &'a [(Vec<u8>, Vec<u8>)],
     /// 伪终端的初始尺寸。
     pub size: Size,
+    /// 启动前终端中已有预填内容（恢复的历史输出或横幅），发布版 ConPTY 需继承该光标位置。
+    pub inherit_cursor: bool,
 }
 
 /// 缓冲区里还没取走的字节的上限（字节，4 MiB）：到了上限读线程等事件循环取走再读。
@@ -149,6 +151,7 @@ impl Pty {
                 coord(command.size),
                 input_read.as_raw_handle() as HANDLE,
                 output_write.as_raw_handle() as HANDLE,
+                command.inherit_cursor,
             )
         };
         drop((input_read, output_write));
@@ -670,13 +673,15 @@ fn new_job() -> io::Result<OwnedHandle> {
 
 /// 返回作业的限制：`kill_on_close` 为真时关掉作业的最后一个句柄结束其中的全部进程。
 ///
-/// 不允许进程脱离作业（`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` 等）：停止程序时要结束 shell
-/// 启动的全部进程，连着控制台与否由挂断时是否撤销限制区分。
+/// 始终带有 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`：只有以 `CREATE_BREAKAWAY_FROM_JOB` 创建的进程
+/// 才能脱离作业，其余进程都留在作业里。不带 `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`：停止程序时
+/// 要结束 shell 启动的全部普通进程，连着控制台与否由挂断时是否撤销
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 区分。
 fn limit_flags(kill_on_close: bool) -> JOB_OBJECT_LIMIT {
     if kill_on_close {
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     } else {
-        0
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK
     }
 }
 
@@ -718,9 +723,17 @@ fn wide(text: &str) -> Vec<u16> {
 /// 返回以 NUL 结尾的命令行：程序和各参数按 `CommandLineToArgvW` 的规则加引号后用空格连起来。
 fn command_line(command: &Command<'_>) -> Vec<u16> {
     let mut line = quote(&String::from_utf8_lossy(command.program));
-    for arg in command.args {
+    let (args, raw) = match command.args {
+        [args @ .., marker, script] if marker == RAW_CMD_TAIL => (args, Some(script)),
+        args => (args, None),
+    };
+    for arg in args {
         line.push(' ');
         line.push_str(&quote(&String::from_utf8_lossy(arg)));
+    }
+    if let Some(script) = raw {
+        line.push(' ');
+        line.push_str(&String::from_utf8_lossy(script));
     }
     wide(&line)
 }

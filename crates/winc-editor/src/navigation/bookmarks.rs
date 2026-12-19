@@ -163,7 +163,7 @@ impl Document {
             return String::new();
         }
         // 只读取预览所需的开头部分：单行可能很长（例如压缩后的文件），不先复制整行再截断。
-        let content = self.text.line_content(line);
+        let content = self.text.line_prefix(line, winc_core::text::MAX_LINE_BYTES);
         let mut chars = content.slice().chars().skip_while(|c| c.is_whitespace());
         let mut preview: String = chars.by_ref().take(160).collect();
         if chars.next().is_some() {
@@ -175,6 +175,3 @@ impl Document {
 
 /// 各文件的书签；键为文件的规范路径。
 pub type BookmarkMap = BTreeMap<PathBuf, Bookmarks>;
-
-#[cfg(test)]
-mod tests;

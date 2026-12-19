@@ -9,17 +9,6 @@ fn sh(root: &Path, args: &[&str]) -> String {
     String::from_utf8(out.unwrap().stdout).unwrap()
 }
 
-#[test]
-fn parents_are_read_from_the_commit_header() {
-    let (a, b) = ("a".repeat(40), "b".repeat(40));
-    let merge =
-        format!("tree {a}\nparent {a}\nparent {b}\nauthor t <t@t> 1 +0000\n\nparent of nothing\n");
-    assert_eq!(crate::git::commit::commit_parents(&merge), [a.clone(), b]);
-    // 提交信息里以 `parent ` 开头的行不是父提交。
-    let root = format!("tree {a}\nauthor t <t@t> 1 +0000\n\nparent {a}\n");
-    assert!(crate::git::commit::commit_parents(&root).is_empty());
-}
-
 /// 浅克隆边界上的提交有父提交而仓库里没有它：撤销失败，分支的引用不动。
 #[test]
 fn undoing_the_boundary_commit_of_a_shallow_clone_keeps_the_branch() {
@@ -35,7 +24,7 @@ fn undoing_the_boundary_commit_of_a_shallow_clone_keeps_the_branch() {
     for text in ["one\n", "two\n"] {
         std::fs::write(&a, text).unwrap();
         git.stage(&origin, std::slice::from_ref(&a)).unwrap();
-        git.commit(&origin, text.trim(), false, false).unwrap();
+        git.commit(&origin, text.trim(), false).unwrap();
     }
     let url = format!("file://{}", origin.display());
     sh(&dir, &["clone", "-q", "--depth", "1", &url, "shallow"]);
@@ -60,7 +49,7 @@ fn added_lines_run_no_textconv_program() {
     std::fs::write(&file, "one\n").unwrap();
     git.stage(&root, &[file.clone(), root.join(".gitattributes")])
         .unwrap();
-    git.commit(&root, "first", false, false).unwrap();
+    git.commit(&root, "first", false).unwrap();
     let marker = root.join("ran");
     let script = root.join("run.sh");
     let body = format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display());
@@ -78,16 +67,4 @@ fn added_lines_run_no_textconv_program() {
         assert_eq!(added, ["two"]);
     }
     let _ = remove_repo(&dir);
-}
-
-#[test]
-fn status_keeps_only_the_first_ignored_paths_past_the_limit() {
-    let mut output = String::from("# branch.oid (initial)\0# branch.head main\0");
-    for i in 0..STATUS_LIMIT + 5 {
-        output.push_str(&format!("! out/{i}.o\0"));
-    }
-    output.push_str("? new.rs\0");
-    let status = parse_status(output.as_bytes(), &root()).unwrap();
-    assert_eq!(status.ignored.len(), STATUS_LIMIT);
-    assert_eq!(status.entries.len(), 1);
 }

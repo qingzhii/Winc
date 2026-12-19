@@ -156,8 +156,10 @@ pub struct Palette {
     pub modified_dot: Color,
     /// Git 状态：修改、改名的文件名和行号栏标记。
     pub git_modified: Color,
-    /// Git 状态：新增、未跟踪的文件名和行号栏标记。
+    /// Git 状态：新增（已暂存）的文件名和行号栏标记。
     pub git_added: Color,
+    /// Git 状态：未跟踪的文件名。
+    pub git_untracked: Color,
     /// Git 状态：删除的文件名和行号栏标记。
     pub git_deleted: Color,
     /// Git 状态：有冲突的文件名。
@@ -178,6 +180,8 @@ pub struct Palette {
     pub syntax_text: Color,
     /// 关键字。
     pub syntax_keyword: Color,
+    /// 类型名。
+    pub syntax_type: Color,
     /// 内建的类型与函数名。
     pub syntax_builtin: Color,
     /// 字符串字面量。
@@ -194,18 +198,36 @@ pub struct Palette {
     pub syntax_property: Color,
     /// 变量展开的起止符。
     pub syntax_interpolation: Color,
+    /// 变量。
+    pub syntax_variable: Color,
+    /// 函数参数。
+    pub syntax_parameter: Color,
+    /// 常量与枚举成员。
+    pub syntax_constant: Color,
+    /// 命名空间、模块与包名。
+    pub syntax_namespace: Color,
+    /// 运算符。
+    pub syntax_operator: Color,
+    /// 标记语言标签名。
+    pub syntax_tag: Color,
+    /// 标记语言属性名。
+    pub syntax_attribute: Color,
+    /// 字符串转义序列与字符实体。
+    pub syntax_escape: Color,
 
     /// 终端的 16 色（黑、红、绿、黄、蓝、品红、青、白，再是各自的亮色）。
     pub ansi: [Color; 16],
 }
 
-/// 差异里一种改动的三层颜色，都是不透明的柔和色，长时间看也不刺眼。
+/// 差异里一种改动的各层颜色，都是不透明的柔和色，长时间看也不刺眼。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiffShade {
     /// 改动的行和中间带子的底色。
     pub line: Color,
-    /// 行里改了的字的底色。
+    /// 行里改了的字的底色，要从整行底色中分得出。
     pub word: Color,
+    /// 合并冲突一方标题条的底色：整条铺开，比改了的字淡。
+    pub head: Color,
     /// 带子的边和一侧没有行时的插入线。
     pub edge: Color,
     /// 行号栏里的改动标记：比边线深一些，细细一条也看得出，但不像 Git 状态色那样刺眼。
@@ -337,18 +359,23 @@ struct Tokens {
     gutter: [Color; 2],
     error: Color,
     warning: Color,
-    /// Git 状态：修改、新增、删除、冲突。
+    /// Git 状态：修改、新增、删除、冲突、未跟踪。
     ///
     /// 文件名、行号栏标记、差异的底色都从这里来，同一种改动在哪里都是同一个颜色；差异里的删除
-    /// 例外，见 [`DELETED_DARK`]。
-    git: [Color; 4],
+    /// 正文默认用中性灰（见 [`DELETED_DARK`]），可通过 `diff` 单独覆盖。
+    git: [Color; 5],
+    /// 差异视图的自定义基准色：修改、新增、删除；为 `None` 时沿用默认推导。
+    diff: [Option<Color>; 3],
     /// 当前标签是否带强调色；为 `false` 时是凸起的一块灰。
     tinted_tab: bool,
-    /// 语法色：正文、关键字、类型和内建名、字符串、数字、注释、函数、装饰器、属性名、变量展开的起止符。
+    /// 语法色：正文、关键字、类型、字符串、数字、注释、函数、装饰器、属性名、变量展开的起止符。
     ///
     /// 浅色主题的语法色按色相压暗：在卡片底色上对比度至少 6:1，注释至少 4.5:1，否则细笔画
     /// 的彩色字在白底上显得发虚。
     syntax: [Color; 10],
+    /// 扩展语法色：变量、参数、常量、命名空间、内建、运算符、标签、属性、转义；为 `None` 时
+    /// 沿用对应的基础语法色。
+    syntax_extra: [Option<Color>; 9],
     /// 终端的 16 色（黑、红、绿、黄、蓝、品红、青、白，再是各自的亮色），与所在主题的语法色
     /// 同一色系。
     ///
@@ -378,24 +405,83 @@ const DELETED_LIGHT: Color = palettes::hex(0x70737D);
 
 const fn shade(mark: Color, card: Color, dark: bool) -> DiffShade {
     let t = if dark {
-        [0.21, 0.36, 0.46, 0.75]
+        [0.21, 0.36, 0.36, 0.46, 0.75]
     } else {
-        [0.16, 0.30, 0.42, 0.62]
+        [0.16, 0.40, 0.30, 0.48, 0.62]
     };
     DiffShade {
         line: mix(mark, card, t[0]),
         word: mix(mark, card, t[1]),
-        edge: mix(mark, card, t[2]),
-        mark: mix(mark, card, t[3]),
+        head: mix(mark, card, t[2]),
+        edge: mix(mark, card, t[3]),
+        mark: mix(mark, card, t[4]),
+    }
+}
+
+impl Tokens {
+    /// 写入第 `index` 个语法槽位颜色（下标同 [`Self::resolved_syntax`]）。
+    pub(super) fn set_syntax(&mut self, index: usize, color: Color) {
+        if index < self.syntax.len() {
+            self.syntax[index] = color;
+        } else {
+            self.syntax_extra[index - self.syntax.len()] = Some(color);
+        }
+    }
+
+    /// 返回全部 19 个语法槽位解析后的颜色（10 个基础槽位 + 9 个扩展槽位回退后的结果）。
+    pub(super) const fn resolved_syntax(self) -> [Color; 19] {
+        const fn pick(over: Option<Color>, fallback: Color) -> Color {
+            match over {
+                Some(color) => color,
+                None => fallback,
+            }
+        }
+        let variable = pick(self.syntax_extra[0], self.syntax[8]);
+        let parameter = pick(self.syntax_extra[1], variable);
+        let builtin = pick(self.syntax_extra[4], self.syntax[2]);
+        let constant = pick(self.syntax_extra[2], builtin);
+        let namespace = pick(self.syntax_extra[3], self.syntax[2]);
+        let operator = pick(self.syntax_extra[5], self.syntax[0]);
+        let tag = pick(self.syntax_extra[6], self.syntax[1]);
+        let attribute = pick(self.syntax_extra[7], self.syntax[8]);
+        let escape = pick(self.syntax_extra[8], self.syntax[4]);
+        [
+            self.syntax[0],
+            self.syntax[1],
+            self.syntax[2],
+            self.syntax[3],
+            self.syntax[4],
+            self.syntax[5],
+            self.syntax[6],
+            self.syntax[7],
+            self.syntax[8],
+            self.syntax[9],
+            variable,
+            parameter,
+            constant,
+            namespace,
+            builtin,
+            operator,
+            tag,
+            attribute,
+            escape,
+        ]
     }
 }
 
 impl Palette {
+    /// 提交图车道与仓库标记共用的颜色顺序，首色为蓝色。
+    pub(crate) fn git_lane(&self, color: u8) -> Color {
+        const ORDER: [usize; 10] = [6, 3, 0, 7, 4, 1, 8, 5, 2, 9];
+        self.badges[ORDER[color as usize % ORDER.len()] % self.badges.len()].0
+    }
+
     /// 按基本颜色 `t` 算出整套配色。
     ///
     /// 深色主题在卡片上叠白、浅色主题叠黑，得到悬停、选中、边线、当前行这些层次；两边的浓度
     /// 各自调过，看上去一样深。
     const fn build(t: Tokens) -> Palette {
+        let syn = t.resolved_syntax();
         let dark = t.dark;
         let ink = if dark { WHITE } else { BLACK };
         // 当前标签：叠在卡片上的颜色和底、边各叠多少。
@@ -474,29 +560,57 @@ impl Palette {
             modified_dot: t.text,
             git_modified: t.git[0],
             git_added: t.git[1],
+            git_untracked: t.git[4],
             git_deleted: t.git[2],
             git_conflict: t.git[3],
-            diff_modified: shade(t.git[0], t.card, dark),
-            diff_added: shade(t.git[1], t.card, dark),
-            // 删除用中性灰，不随主题的 Git 状态色变红：红色留给合并冲突。行号栏标记直接用这种灰：
-            // 灰色没有色相，像彩色标记那样叠淡以后几乎看不出来。
-            diff_deleted: {
-                let gray = if dark { DELETED_DARK } else { DELETED_LIGHT };
-                DiffShade {
-                    mark: gray,
-                    ..shade(gray, t.card, dark)
+            diff_modified: shade(
+                match t.diff[0] {
+                    Some(color) => color,
+                    None => t.git[0],
+                },
+                t.card,
+                dark,
+            ),
+            diff_added: shade(
+                match t.diff[1] {
+                    Some(color) => color,
+                    None => t.git[1],
+                },
+                t.card,
+                dark,
+            ),
+            // 未单独配置 `colors.diff.deleted` 时，差异正文保持中性灰（红色留给合并冲突），
+            // 而滚动条/行号栏的小标记使用柔和的 `git.deleted` 混色，避免深色主题下灰色短块
+            // 混入滚动条滑块难以辨认。
+            diff_deleted: match t.diff[2] {
+                Some(deleted) => shade(deleted, t.card, dark),
+                None => {
+                    let gray = if dark { DELETED_DARK } else { DELETED_LIGHT };
+                    DiffShade {
+                        mark: shade(t.git[2], t.card, dark).mark,
+                        ..shade(gray, t.card, dark)
+                    }
                 }
             },
-            syntax_text: t.syntax[0],
-            syntax_keyword: t.syntax[1],
-            syntax_builtin: t.syntax[2],
-            syntax_string: t.syntax[3],
-            syntax_number: t.syntax[4],
-            syntax_comment: t.syntax[5],
-            syntax_function: t.syntax[6],
-            syntax_decorator: t.syntax[7],
-            syntax_property: t.syntax[8],
-            syntax_interpolation: t.syntax[9],
+            syntax_text: syn[0],
+            syntax_keyword: syn[1],
+            syntax_type: syn[2],
+            syntax_string: syn[3],
+            syntax_number: syn[4],
+            syntax_comment: syn[5],
+            syntax_function: syn[6],
+            syntax_decorator: syn[7],
+            syntax_property: syn[8],
+            syntax_interpolation: syn[9],
+            syntax_variable: syn[10],
+            syntax_parameter: syn[11],
+            syntax_constant: syn[12],
+            syntax_namespace: syn[13],
+            syntax_builtin: syn[14],
+            syntax_operator: syn[15],
+            syntax_tag: syn[16],
+            syntax_attribute: syn[17],
+            syntax_escape: syn[18],
             ansi: t.ansi,
         }
     }
@@ -555,21 +669,25 @@ impl Palette {
             TokenKind::Text => self.syntax_text,
             TokenKind::Keyword => self.syntax_keyword,
             TokenKind::Builtin => self.syntax_builtin,
+            TokenKind::Type => self.syntax_type,
             TokenKind::String => self.syntax_string,
+            TokenKind::Escape => self.syntax_escape,
             TokenKind::Number => self.syntax_number,
             TokenKind::Comment => self.syntax_comment,
             TokenKind::Function => self.syntax_function,
             TokenKind::Decorator => self.syntax_decorator,
             TokenKind::Property => self.syntax_property,
+            TokenKind::Variable => self.syntax_variable,
+            TokenKind::Parameter => self.syntax_parameter,
+            TokenKind::Constant => self.syntax_constant,
+            TokenKind::Namespace => self.syntax_namespace,
+            TokenKind::Operator => self.syntax_operator,
             TokenKind::Interpolation => self.syntax_interpolation,
-            // 以下类别还没有单独的主题色，借用词法上最接近的一类。
-            TokenKind::Variable => self.syntax_property,
-            TokenKind::Type => self.syntax_builtin,
-            TokenKind::Escape => self.syntax_number,
-            TokenKind::Tag => self.syntax_keyword,
-            TokenKind::Attribute => self.syntax_property,
+            TokenKind::Tag => self.syntax_tag,
+            TokenKind::Attribute => self.syntax_attribute,
+            // 其余标记类别借用词法上最接近的主题色。
             TokenKind::Heading => self.syntax_decorator,
-            TokenKind::Emphasis => self.syntax_builtin,
+            TokenKind::Emphasis => self.syntax_type,
             TokenKind::Strong => self.syntax_keyword,
             TokenKind::Link => self.syntax_function,
             TokenKind::Inserted => self.syntax_string,
@@ -662,13 +780,16 @@ impl ViewFonts {
     /// 按 `config` 中的字号和行高算出整套度量，未设置的用默认值。
     ///
     /// 终端字号与编辑区字号互不影响：终端未设置时用编辑区的默认字号 [`CODE_FONT`]，不随编辑区
-    /// 字号变化。`editor.lineHeight` 只改变编辑区行高与字号的比值，终端仍按 [`LINE_HEIGHT_RATIO`]。
+    /// 字号变化。`editor.lineHeight` 与 `terminal.lineHeight` 分别改变编辑区和终端行高与字号的比值。
     pub fn of(config: &winc_config::Config) -> ViewFonts {
         let code = config.editor_size.unwrap_or(CODE_FONT);
         let ui = config.ui_size.unwrap_or(UI_FONT);
         let mut fonts = ViewFonts::new(code, ui, config.terminal_size.unwrap_or(CODE_FONT));
         if let Some(ratio) = config.editor_line_height {
             fonts.line_height = line_height(code, ratio);
+        }
+        if let Some(ratio) = config.terminal_line_height {
+            fonts.terminal_line_height = line_height(fonts.terminal, ratio);
         }
         fonts
     }
@@ -710,13 +831,11 @@ pub const SIDEBAR_FIRST: f32 = SIDEBAR_GAP - (SIDEBAR_HEADER - BUTTON_SMALL) / 2
 pub const SIDEBAR_LIST_GAP: f32 = SIDEBAR_GAP / 2.0;
 /// 侧栏的默认宽度。
 pub const DEFAULT_PANEL_WIDTH: f32 = 300.0;
-/// 侧栏的最小宽度。
+/// 侧栏的基础最小宽度（逻辑像素）。
 ///
-/// macOS 上要恰好放下顶部的红绿灯（右端 80）、侧栏开关和靠右的视图切换（文件、搜索、提交三段
-/// 的分段控件，由 `layout::view_tabs` 计算）：开关右端 118，隔 `SEGMENT_GAP` 6，底槽
-/// 3 × `SEGMENT_W` + 2 × `SEGMENT_SPACING` + 4 = 92，离侧栏右边 8，再加 `ISLAND_GAP` / 2，
-/// 合计 227；取 230 留出余量。
-pub const MIN_PANEL_WIDTH: f32 = 230.0;
+/// 顶栏左端没有窗口按钮（如 Windows 与按钮在右侧的 Linux）时取此值；macOS 顶栏左端有红绿灯
+/// 或应用在顶栏左端绘制窗口按钮时，由 [`crate::layout::min_panel_width`] 按实际控件宽度另行加宽。
+pub const MIN_PANEL_WIDTH: f32 = 170.0;
 /// 专注模式中光标所在段落以外的内容的不透明度：文字仍能看清，又明显淡于正在写的段落。
 pub const FOCUS_DIM: f32 = 0.35;
 /// 文件树一行的高度。
@@ -744,6 +863,8 @@ pub const BAR_HEIGHT: f32 = 36.0;
 pub const BUTTON: f32 = 28.0;
 /// 工具栏、查找条、列表行上的图标按钮。
 pub const BUTTON_SMALL: f32 = 24.0;
+/// 插件工具栏高度，按钮上下各留一个逻辑像素。
+pub const PLUGIN_TOOLBAR_HEIGHT: f32 = BUTTON_SMALL + BUTTON_GAP;
 /// 查找选项开关（Aa、ab、.*）和「过滤」按钮的宽度；图标有两个字符宽，因此比 `BUTTON_SMALL` 宽，
 /// 高度与 `BUTTON_SMALL` 相同。
 pub const TOGGLE_W: f32 = 26.0;
@@ -795,11 +916,20 @@ pub const SPIN_SPEED: f32 = 1.25;
 ///
 /// 与 macOS 的悬停提示一致：指针停留约 0.5 s 后出现，扫过按钮时不弹出。
 pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// 鼠标停在编辑区的名字上多久后向语言服务器查询说明（毫秒）。
+///
+/// 取常见代码编辑器的默认悬停延迟 300 ms：比按钮提示短，说明在鼠标停稳后更快出现。
+pub const LSP_HOVER_DELAY: Duration = Duration::from_millis(300);
+/// 行尾 Git Blame 悬停卡片的延迟（900 ms）：卡片较大、带 diff 预览，比普通按钮提示更克制，避免扫过或点行尾时误触。
+pub const BLAME_HOVER_DELAY: Duration = Duration::from_millis(900);
 /// 鼠标在 Markdown 预览的标题指示条上停留至标题列表展开的时长（毫秒）。
 ///
 /// 取自调参：短于 [`TOOLTIP_DELAY`]，展开前的等待几乎不可察觉；长于鼠标横向移过指示条（宽约 34
 /// 逻辑像素）所需的时间，移过时列表不展开。
 pub const TOC_HOVER_DELAY: Duration = Duration::from_millis(200);
+
+/// 复制代码块后，代码块右上角「已复制」提示显示的时间。
+pub const COPIED_PILL: Duration = Duration::from_millis(1500);
 /// 悬停提示的最大宽度（逻辑像素，含内边距）。
 ///
 /// 较长的路径和说明在此宽度内折行，提示保持易读的行长，也不会横跨整个窗口；窗口更窄时以窗口
@@ -819,12 +949,14 @@ pub const SETTINGS_MARGIN: f32 = 32.0;
 ///
 /// 取自调参：放得下图标、最长的分类名和搜索框的占位文字，其余宽度留给右侧的设置项。
 pub const SETTINGS_NAV_W: f32 = 200.0;
-/// 分类栏中每一项的高度。
-pub const SETTINGS_NAV_ROW: f32 = 32.0;
+/// 分类栏中每一项的高度（与顶部搜索框 [`SETTINGS_CONTROL_H`] 一致）。
+pub const SETTINGS_NAV_ROW: f32 = SETTINGS_CONTROL_H;
 /// 分类栏中相邻两项之间的间距。
-pub const SETTINGS_NAV_GAP: f32 = 4.0;
+pub const SETTINGS_NAV_GAP: f32 = 3.0;
 /// 右侧顶部标题行（「设置 › 外观」和关闭按钮）的高度。
 pub const SETTINGS_HEADER: f32 = 52.0;
+/// macOS 独立设置窗口顶部标题带的高度（与系统交通灯水平居中对齐）。
+pub const SETTINGS_STANDALONE_HEADER: f32 = 46.0;
 /// 组与右栏左右边缘的距离；行内的名称和控件再向内缩进 `SETTINGS_INSET`。
 pub const SETTINGS_PAD: f32 = 20.0;
 /// 行内名称和控件相对组边缘的内缩距离。
@@ -877,7 +1009,7 @@ pub const SETTINGS_VALUE_W: f32 = 36.0;
 pub const SETTINGS_SWITCH_W: f32 = 32.0;
 /// 开关的高度。
 pub const SETTINGS_SWITCH_H: f32 = 18.0;
-/// 「模式」分段控件（跟随系统、浅色、深色）每一段的宽度：按字数定，名字左右各留 10 左右，
+/// 「颜色模式」分段控件（跟随系统、浅色、深色）每一段的宽度：按字数定，名字左右各留 10 左右，
 /// 不是三段一样宽（一样宽时两个字的那两段左右空得太多）。
 pub const SETTINGS_SEGMENT_W: [f32; 3] = [68.0, 44.0, 44.0];
 
@@ -888,8 +1020,8 @@ pub const DIALOG_W: f32 = 460.0;
 /// 输入框、分支菜单、位置的高度，与提交信息框、侧栏搜索框相同
 /// （一行文字 20，上下各留 2）。
 pub const DIALOG_FIELD_H: f32 = 24.0;
-/// 左边名称列的宽度：名称都是两个字（分支、基于、位置），右对齐。
-pub const DIALOG_LABEL_W: f32 = 40.0;
+/// 左边名称列的宽度，名称右对齐：容纳英文名称中最长的 `Based On`，名称左缘与标题对齐。
+pub const DIALOG_LABEL_W: f32 = 64.0;
 /// 名称列和框之间的距离。
 pub const DIALOG_LABEL_GAP: f32 = 12.0;
 /// 框内文字到框左右边缘的距离，与提交信息框相同。
@@ -928,19 +1060,15 @@ pub const TRAFFIC_LIGHT_LEFT: f32 = ISLAND_MARGIN + 14.0;
 /// 红绿灯右端（最后一个按钮的右边缘）距窗口左边缘的距离（逻辑像素）的默认值：macOS 26 的
 /// 按钮边长 14、间距 23，即 `TRAFFIC_LIGHT_LEFT + 23 × 2 + 14`。
 ///
-/// 窗口创建后按系统实际摆放的
-/// 位置更新（[`crate::layout::set_traffic_lights_end`]），macOS 15 及更早的间距是 20。非 macOS
-/// 没有红绿灯，为 0。
+/// 窗口创建后各窗口按系统实际摆放的位置各自更新（见 `crate::macos::TrafficLights::end`），
+/// macOS 15 及更早的间距是 20。非 macOS 没有红绿灯，为 0。
 pub const TRAFFIC_LIGHTS_END: f32 = if cfg!(target_os = "macos") {
     TRAFFIC_LIGHT_LEFT + 23.0 * 2.0 + 14.0
 } else {
     0.0
 };
-/// 红绿灯与右侧第一个图标之间的距离（逻辑像素，按两者可见的边缘计算）。
+/// 窗口左端的窗口按钮与右侧第一个图标之间的距离（逻辑像素，按两者可见的边缘计算）。
 ///
 /// 与顶栏上并排的两个图标之间的距离相同：14 宽的图标在 `BUTTON` 宽的按钮里两侧各留 7，
 /// 加上按钮间的 `BUTTON_GAP`，共 16。
-pub const LIGHTS_GAP: f32 = (BUTTON - 14.0) + BUTTON_GAP;
-
-#[cfg(test)]
-mod tests;
+pub const LEFT_BUTTONS_GAP: f32 = (BUTTON - 14.0) + BUTTON_GAP;

@@ -163,6 +163,12 @@ pub fn info(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect)
     draw(frame, icon, center, extent, GLYPH_STROKE, color, clip);
 }
 
+/// 绘制铃铛图标，与 [`info`] 同一大小：表示提示。
+pub fn bell(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    let (icon, extent) = (Icon::Bell, 2.0 * RING);
+    draw(frame, icon, center, extent, GLYPH_STROKE, color, clip);
+}
+
 /// 绘制完成图标，11×11：圆圈内一个勾。
 pub fn done(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     let (icon, extent) = (Icon::Success, 2.0 * RING);
@@ -261,16 +267,36 @@ fn grid(extent: f32) -> f32 {
     extent * GRID_PER_EXTENT
 }
 
-/// 返回图标 `icon` 的笔画：网格中心在 `(cx, cy)`，网格边长为 `size` 逻辑像素，绕中心顺时针转过
-/// `angle` 弧度。
-fn shape(icon: Icon, (cx, cy): (f32, f32), size: f32, angle: f32) -> Strokes<40> {
-    let unit = size / cpui_icons::GRID;
+/// 将图标笔画变换到窗口坐标。未转动时用 [`Icon::placement`] 将横竖线对齐到物理像素。
+fn shape(
+    icon: Icon,
+    (cx, cy): (f32, f32),
+    size: f32,
+    angle: f32,
+    width: f32,
+    scale: f32,
+) -> Strokes<40> {
+    let (mut unit, mut origin) = (size / cpui_icons::GRID, (cx - size / 2.0, cy - size / 2.0));
+    if angle == 0.0 {
+        let place = icon.placement(size * scale, width * scale);
+        // 网格左上角取整到物理像素，微调量以物理像素计。
+        let corner = |v: f32, by: f32| ((v * scale).round() + by) / scale;
+        origin = (
+            corner(origin.0, place.offset.0),
+            corner(origin.1, place.offset.1),
+        );
+        unit = place.side / scale / cpui_icons::GRID;
+    }
     let half = cpui_icons::GRID / 2.0;
     let (sin, cos) = angle.sin_cos();
-    // 屏幕坐标的 `y` 轴向下，该旋转在屏幕上表现为顺时针。
+    // 转动绕图标的中心；屏幕坐标的 `y` 轴向下，该旋转在屏幕上表现为顺时针。
+    let center = (origin.0 + half * unit, origin.1 + half * unit);
     let at = |(x, y): (f32, f32)| {
         let (dx, dy) = ((x - half) * unit, (y - half) * unit);
-        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        (
+            center.0 + dx * cos - dy * sin,
+            center.1 + dx * sin + dy * cos,
+        )
     };
     let mut out = Strokes::new();
     for part in &icon.shapes() {
@@ -323,7 +349,7 @@ fn draw_turned(
     color: Color,
     clip: Rect,
 ) {
-    let strokes = shape(icon, center, grid(extent), angle);
+    let strokes = shape(icon, center, grid(extent), angle, width, frame.scale());
     frame.stroke(strokes.as_slice(), width, color, clip);
 }
 
@@ -508,8 +534,14 @@ pub fn tree_view(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: 
 
 /// 绘制「更多操作」图标，12×2：横排三个圆点，相邻圆心间距 4.5 逻辑像素，点径约 2 逻辑像素。
 pub fn more(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    // 圆心在网格上相距 7 格；点按 2 逻辑像素描成实心点。
-    draw(frame, Icon::More, center, fit(9.0, 14.0), 2.0, color, clip);
+    // 圆点直接填充为圆角矩形。描边近乎零半径的圆在界面缩放倍数为 1 时几乎不产生像素。
+    const GAP: f32 = 4.5;
+    const RADIUS: f32 = 1.0;
+    let (x, y) = center;
+    for dx in [-GAP, 0.0, GAP] {
+        let dot = Rect::new(x + dx - RADIUS, y - RADIUS, RADIUS * 2.0, RADIUS * 2.0);
+        frame.rect_clipped(dot, RADIUS, color, clip);
+    }
 }
 
 /// 绘制侧栏「文件」视图图标，约 13×14：线条风格（笔宽 `STROKE`，与顶栏其他图标一致），图形为前后叠
@@ -652,6 +684,33 @@ pub fn push_small(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip:
     draw(frame, icon, center, extent, 1.25, color, clip);
 }
 
+/// 绘制小号五角星收藏图标，约 10.5×10.5：`filled` 为真时实心（已收藏），否则仅描边（未收藏）。
+pub fn star(frame: &mut Frame<'_>, center: (f32, f32), filled: bool, color: Color, clip: Rect) {
+    // 五角星的视觉重心略低于外接圆圆心，轻微下移 0.35px 与行内文字光学居中对齐。
+    let (cx, cy) = (center.0, center.1 + 0.35);
+    let ring = |scale: f32| -> [Stroke; 10] {
+        let outer = 5.2 * scale;
+        let inner = 2.25 * scale;
+        let mut pts = [(0.0_f32, 0.0_f32); 10];
+        for (i, pt) in pts.iter_mut().enumerate() {
+            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { outer } else { inner };
+            *pt = (cx + r * angle.cos(), cy + r * angle.sin());
+        }
+        std::array::from_fn(|i| {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % 10];
+            Stroke::Line(x0, y0, x1, y1)
+        })
+    };
+    if filled {
+        for scale in [0.24_f32, 0.5, 0.76] {
+            frame.stroke(&ring(scale), 1.35, color, clip);
+        }
+    }
+    frame.stroke(&ring(1.0), 1.15, color, clip);
+}
+
 /// 绘制列表各行名字前面的引用图标，约 12×10，笔宽 1.25 逻辑像素：与 [`branch_small`] 同样粗细，
 /// 用在小号文字旁。图形与 [`ref_mark`] 相同，按列表的行放大，横向不再压在 9 以内。
 pub fn ref_icon(
@@ -707,8 +766,25 @@ pub fn sidebar(frame: &mut Frame<'_>, center: (f32, f32), open: bool, color: Col
     } else {
         Icon::SidebarCollapsed
     };
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, icon, center, color, clip);
+}
+
+/// Git 日志详情栏的开关。上下布局时详情在底部，左右布局时在右侧。
+pub fn details_panel(
+    frame: &mut Frame<'_>,
+    center: (f32, f32),
+    stacked: bool,
+    open: bool,
+    color: Color,
+    clip: Rect,
+) {
+    let icon = match (stacked, open) {
+        (false, true) => Icon::PanelRight,
+        (false, false) => Icon::PanelRightCollapsed,
+        (true, true) => Icon::PanelBottom,
+        (true, false) => Icon::PanelBottomCollapsed,
+    };
+    framed(frame, icon, center, color, clip);
 }
 
 /// 绘制「在对话框中打开」图标，约 13×11，与侧栏标题行上的「刷新」「全部折叠」等同高、同笔宽、
@@ -729,8 +805,7 @@ pub fn panel(frame: &mut Frame<'_>, center: (f32, f32), right: bool, color: Colo
     } else {
         Icon::PanelBottom
     };
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, icon, center, color, clip);
 }
 
 /// 绘制「移到编辑器标签」图标：与 [`panel`] 相同的圆角框和隔出的面板，一个箭头从面板的分隔线
@@ -742,24 +817,19 @@ pub fn to_editor(frame: &mut Frame<'_>, center: (f32, f32), right: bool, color: 
     } else {
         Icon::PanelBottomToEditor
     };
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, icon, center, color, clip);
 }
 
 /// 绘制「分栏」图标：与侧栏开关尺寸相同的圆角框，中央一道竖线分成左右两半（左侧为代码，右侧
 /// 为预览）。
 pub fn split(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    let icon = Icon::SplitView;
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, Icon::SplitView, center, color, clip);
 }
 
 /// 绘制「单栏」图标：与 [`split`] 尺寸相同的圆角框，中间一道横线分成上下两半（上面是改之前，
 /// 下面是改之后）。
 pub fn single_column(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    let icon = Icon::SingleColumn;
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, Icon::SingleColumn, center, color, clip);
 }
 
 /// 按缩放倍数 `k` 绘制分栏图标，用于出现与消失的动画：`rows` 为真时是上下分栏（与
@@ -786,20 +856,29 @@ pub fn split_scaled(
     draw(frame, icon, center, FRAME * k, STROKE, color, clip);
 }
 
+/// 与终端图标同尺寸的线条图标，按窗框的中心对齐。
+pub fn framed(frame: &mut Frame<'_>, icon: Icon, center: (f32, f32), color: Color, clip: Rect) {
+    draw(
+        frame,
+        icon,
+        frame_center(center),
+        FRAME,
+        STROKE,
+        color,
+        clip,
+    );
+}
+
 /// 绘制终端图标：与侧栏开关尺寸相同的圆角框，内部为提示符 `>_`。
 pub fn terminal(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    let icon = Icon::Terminal;
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, Icon::Terminal, center, color, clip);
 }
 
 /// 绘制连接远端主机的图标：与终端图标同宽的上下两个圆角机箱，各有一道短线表示指示灯。
 ///
 /// 用于状态栏，位于终端图标的左边，线宽和外框的宽度与它一致。
 pub fn remote(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    let icon = Icon::Server;
-    let center = frame_center(center);
-    draw(frame, icon, center, FRAME, STROKE, color, clip);
+    framed(frame, Icon::Server, center, color, clip);
 }
 
 /// 绘制书签图标，7×11：竖条，下端中央有一个缺口。
@@ -810,7 +889,7 @@ pub fn bookmark(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip:
     let (w, h, notch) = (7.0, 11.0, 3.0);
     let (x, y) = (cx - w / 2.0, cy - h / 2.0);
     let tail = (w - 2.0) / 2.0;
-    frame.rect_corners(
+    frame.rect_clipped(
         Rect::new(x, y, w, h - notch),
         [1.5, 1.5, 0.0, 0.0],
         color,
@@ -831,7 +910,7 @@ pub fn bookmark(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip:
 pub fn pin(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
     // 实心的图钉，和行号栏的书签一致，因此不用图标集。
     let head = Rect::new(cx - 2.5, cy - 6.0, 5.0, 5.0);
-    frame.rect_corners(head, [1.5, 1.5, 0.0, 0.0], color, clip);
+    frame.rect_clipped(head, [1.5, 1.5, 0.0, 0.0], color, clip);
     frame.rect_clipped(Rect::new(cx - 4.5, cy - 1.0, 9.0, 1.5), 0.75, color, clip);
     frame.rect_clipped(Rect::new(cx - 0.6, cy + 0.5, 1.2, 5.5), 0.6, color, clip);
 }
@@ -851,4 +930,27 @@ pub fn shrink(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rec
 /// 绘制「复制」图标，约 12×12：两张错开叠放的圆角方块，前面一张完整，后面一张只露出左上角。
 pub fn copy(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(frame, Icon::Copy, center, 11.5, STROKE, color, clip);
+}
+
+/// 绘制「自动换行」图标，约 12×12：上方一行、中间向右折返带左箭头、左下短线。
+pub fn code_wrap(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
+    let strokes = [
+        // 顶行
+        Stroke::Line(cx - 5.0, cy - 4.0, cx + 5.0, cy - 4.0),
+        // 中行折返弧（向右后向下折回左）
+        Stroke::Line(cx - 5.0, cy, cx + 3.0, cy),
+        Stroke::Arc(cx + 3.0, cy + 2.0, 2.0, -FRAC_PI_2, FRAC_PI_2),
+        Stroke::Line(cx + 3.0, cy + 4.0, cx - 0.5, cy + 4.0),
+        // 折返左箭头
+        Stroke::Line(cx + 1.2, cy + 2.3, cx - 0.5, cy + 4.0),
+        Stroke::Line(cx + 1.2, cy + 5.7, cx - 0.5, cy + 4.0),
+        // 左下短线
+        Stroke::Line(cx - 5.0, cy + 4.0, cx - 2.8, cy + 4.0),
+    ];
+    frame.stroke(&strokes, STROKE, color, clip);
+}
+
+/// 绘制图标集里的一个图标：外形约 12 逻辑像素见方，中心在 `center`。
+pub fn stroke(frame: &mut Frame<'_>, icon: Icon, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, icon, center, 12.0, STROKE, color, clip);
 }

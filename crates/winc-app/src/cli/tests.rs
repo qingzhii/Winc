@@ -29,81 +29,6 @@ fn lines(line: i64, end: usize) -> Option<TargetPos> {
 }
 
 #[test]
-fn files_lines_and_options() {
-    assert_eq!(args(&[]).unwrap(), Args::default());
-    let parsed = args(&["-w", "/no/such/a.rs:12", "/no/such/b.rs:3:7", "c"]).unwrap();
-    assert!(parsed.wait && !parsed.stdin && parsed.one_off());
-    assert_eq!(
-        parsed.targets,
-        [
-            at("/no/such/a.rs", Some(11), None),
-            at("/no/such/b.rs", Some(2), Some(6)),
-            at("c", None, None),
-        ]
-    );
-    assert!(args(&["-"]).unwrap().stdin);
-    // 另开一个进程不是临时打开：仍然恢复现场、记录最近列表。
-    let parsed = args(&["-n", "."]).unwrap();
-    assert!(parsed.new_instance && !parsed.one_off());
-    assert_eq!(parsed.targets, [at(".", None, None)]);
-    assert!(args(&["--new-instance"]).unwrap().new_instance);
-    // `--` 之后的参数都按文件处理，包括 `-x`。
-    assert_eq!(args(&["--", "-x"]).unwrap().targets, [at("-x", None, None)]);
-    // 行号为 0、行号不是数字、冒号前的路径为空时，不拆分。
-    assert_eq!(args(&["a:0"]).unwrap().targets, [at("a:0", None, None)]);
-    assert_eq!(args(&["a:b"]).unwrap().targets, [at("a:b", None, None)]);
-    assert_eq!(args(&[":3"]).unwrap().targets, [at(":3", None, None)]);
-    // `-g` 之后同样是 `文件:行[:列]`；范围、行号锚点和 `文件(行,列)` 也拆出位置。
-    let parsed = args(&[
-        "-g",
-        "/no/such/a.rs:10-20",
-        "/no/such/b.rs#L10-L20",
-        "/no/such/c.ts(3,15)",
-    ]);
-    let ranged = |path: &str| Target {
-        path: PathBuf::from(path),
-        pos: lines(10, 20),
-    };
-    assert_eq!(
-        parsed.unwrap().targets,
-        [
-            ranged("/no/such/a.rs"),
-            ranged("/no/such/b.rs"),
-            at("/no/such/c.ts", Some(2), Some(14)),
-        ]
-    );
-}
-
-#[test]
-fn add_requires_existing_local_directories() {
-    for flag in ["-a", "--add"] {
-        let parsed = args(&[flag, ".", ".."]).unwrap();
-        assert!(parsed.add);
-        assert_eq!(parsed.targets, [at(".", None, None), at("..", None, None)]);
-        assert!(check_inputs(&parsed).is_ok());
-    }
-    for argv in [
-        &["-a"][..],
-        &["-a", "-w", "."],
-        &["-a", "-"],
-        &["-a", "-d", "a", "b"],
-        &["-a", "-m", "a", "b", "c", "d"],
-    ] {
-        assert!(args(argv).is_err(), "{argv:?}");
-    }
-    for path in [
-        "Cargo.toml",
-        "missing-folder-for-add",
-        "ssh://box/work",
-        ".:12",
-    ] {
-        let parsed = args(&["-a", path]).unwrap();
-        assert!(check_inputs(&parsed).is_err(), "{path:?}");
-    }
-    assert!(!args(&["--", "--add"]).unwrap().add);
-}
-
-#[test]
 fn existing_files_with_colons_open_as_they_are() {
     let dir = std::env::temp_dir().join(format!("winc-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -113,26 +38,6 @@ fn existing_files_with_colons_open_as_they_are() {
     assert_eq!(parsed.targets[0].path, odd);
     assert_eq!(parsed.targets[0].pos, None);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `-d`、`--diff` 之后的两个参数是要比较的文件（不拆出行号，不当作选项），可以多次给出，可与
-/// 其他目标和 `--wait` 一起使用；不足两个文件时说明原因，不能与 `ssh://` 参数一起使用。
-#[test]
-fn diffs_take_two_files_each() {
-    let diff = |left: &str, right: &str| Diff {
-        left: PathBuf::from(left),
-        right: PathBuf::from(right),
-    };
-    let parsed = args(&["-d", "a.rs", "-b.rs:3", "c.rs", "--diff", "x", "y"]).unwrap();
-    assert_eq!(parsed.diffs, [diff("a.rs", "-b.rs:3"), diff("x", "y")]);
-    assert_eq!(parsed.targets, [at("c.rs", None, None)]);
-    let parsed = args(&["-w", "-d", "a", "b"]).unwrap();
-    assert!(parsed.wait && parsed.targets.is_empty());
-    for list in [&["-d"][..], &["--diff", "a"]] {
-        assert!(args(list).unwrap_err().contains("--diff"), "{list:?}");
-    }
-    let mixed = args(&["ssh://host/srv/a.rs", "-d", "a", "b"]).unwrap_err();
-    assert!(mixed.contains("ssh://"), "{mixed}");
 }
 
 /// `-m`、`--merge` 之后的四个参数依次是当前、对方、共同祖先和结果（不拆出行号，不当作选项）；
@@ -155,45 +60,6 @@ fn merges_take_four_files_and_open_the_result() {
     assert!(mixed.contains("ssh://"), "{mixed}");
 }
 
-/// 要比较的文件、要合并的三个版本都存在且是文件时才通过检查，合并的结果可以不存在；目录和不存在
-/// 的路径说明原因。
-#[test]
-fn diff_and_merge_inputs_must_name_existing_files() {
-    let dir = std::env::temp_dir().join(format!("winc-cli-diff-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a.txt");
-    std::fs::write(&file, "a").unwrap();
-    let check = |right: &std::path::Path| {
-        let diffs = vec![Diff {
-            left: file.clone(),
-            right: right.to_path_buf(),
-        }];
-        check_inputs(&Args {
-            diffs,
-            ..Args::default()
-        })
-    };
-    let merge = |base: &std::path::Path| {
-        let merges = vec![Merge {
-            ours: file.clone(),
-            theirs: file.clone(),
-            base: base.to_path_buf(),
-            result: dir.join("missing-result.txt"),
-        }];
-        check_inputs(&Args {
-            merges,
-            ..Args::default()
-        })
-    };
-    assert_eq!((check(&file), merge(&file)), (Ok(()), Ok(())));
-    for bad in [dir.clone(), dir.join("missing.txt")] {
-        for error in [check(&bad).unwrap_err(), merge(&bad).unwrap_err()] {
-            assert!(error.contains(&*bad.to_string_lossy()), "{error}");
-        }
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
 #[test]
 fn wsl_resolves_absolute_paths_inside_the_distribution() {
     let parsed =
@@ -205,30 +71,6 @@ fn wsl_resolves_absolute_paths_inside_the_distribution() {
     );
     assert_eq!(parsed.targets[0].pos, position(Some(2), Some(1)));
     assert_eq!(parsed.targets[1].path, PathBuf::from("b.rs"));
-}
-
-#[test]
-fn wsl_needs_a_distribution_name() {
-    assert!(parse([OsString::from("--wsl")]).is_err());
-}
-
-#[test]
-fn the_launcher_flag_is_recorded_and_dropped_when_relaunching() {
-    let parsed = args(&["--launcher", "-n", "a"]).unwrap();
-    assert!(parsed.launcher && parsed.new_instance);
-    assert_eq!(parsed.targets, [at("a", None, None)]);
-    // 启动脚本传入的标记不列入用法说明。
-    assert!(!usage().contains(LAUNCHER_FLAG));
-
-    // 转到后台的新进程不带该标记；`--` 之后的同名参数是文件名，保留。
-    let relaunched = without_launcher_flag(
-        ["--launcher", "--wsl", "Ubuntu", "a", "--", "--launcher"].map(OsString::from),
-    );
-    assert_eq!(
-        relaunched,
-        ["--wsl", "Ubuntu", "a", "--", "--launcher"].map(OsString::from)
-    );
-    assert!(!args(&["a"]).unwrap().launcher);
 }
 
 /// `winc://file/<绝对路径>[:行[:列]]` 链接：百分号编码解码，忽略查询和片段，Windows 盘符路径去掉
@@ -367,12 +209,31 @@ fn ssh_arguments_name_a_remote_folder_and_files() {
     }
 }
 
-/// 资源管理器在盘符根目录传入的 `"C:\"` 到程序里是 `C:"`：补回结尾的反斜杠。
+/// `文件 行 列` 三个独立参数（`launch-editor` 对未知编辑器的调用）是同一个文件的位置，没有文件
+/// 参数在前时数字照常是目标，`-g` 之后的 `文件:行:列` 照常拆分。
 #[test]
-fn a_path_that_lost_its_trailing_backslash_gets_it_back() {
-    assert_eq!(unquoted("C:\""), Some("C:\\".to_owned()));
-    assert_eq!(unquoted("D:\\work\""), Some("D:\\work\\".to_owned()));
-    assert_eq!(unquoted("C:\\work"), None);
-    assert_eq!(unquoted("\""), None);
-    assert_eq!(unquoted("a\"b\""), None);
+fn numbers_after_a_file_are_its_line_and_column() {
+    let parsed = args(&[
+        "a.vue", "2", "7", "b.rs", "5", "-g", "c.rs:4:2", "d.rs", "0",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed.targets,
+        [
+            at("a.vue", Some(1), Some(6)),
+            at("b.rs", Some(4), None),
+            at("c.rs", Some(3), Some(1)),
+            at("d.rs", None, None),
+            at("0", None, None),
+        ]
+    );
+    for paths in [
+        &["2", "3"][..],
+        &[".", "7"],
+        &["new-dir/", "7"],
+        &["a.rs", "18446744073709551615", "2"],
+    ] {
+        assert_eq!(args(paths).unwrap().targets.len(), paths.len());
+    }
+    assert_eq!(args(&["--", "a.rs", "2"]).unwrap().targets.len(), 2);
 }

@@ -44,6 +44,35 @@ const MAX_PAGE_PIXELS: f64 = 17_000_000.0;
 /// 触控板捏合累计到该比例时缩放一档；PDF 预览与图片预览共用。
 pub(in crate::app::preview) const PINCH_STEP: f32 = 0.2;
 
+/// 深色主题重着色用的（底色 RGB，前景色 RGB）。
+type DarkTheme = ([u8; 3], [u8; 3]);
+
+/// 将颜色转为 8 位 RGB，用于在深色主题下重着色 PDF 页面。
+fn theme_rgb(color: cpui_render::Color) -> [u8; 3] {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [ch(color.r), ch(color.g), ch(color.b)]
+}
+
+/// 在后台渲染线程上按保持色相的亮度反转原地重着色 PDF 页面位图到深色主题的 `bg..fg`。
+///
+/// 每个像素保留 HSL 色相与饱和度并反转亮度（`L' = 1 - L`，各通道偏移 `255 - max - min`），
+/// 再线性映射到 `bg..fg`，使白纸贴合编辑器底色、黑字贴合正文前景色，彩色内容保持原有色相。
+fn recolor_dark_in_place(pixels: &mut Pixels, bg: [u8; 3], fg: [u8; 3]) {
+    let map = |c: i32, lo: u8, hi: u8| -> u8 {
+        let (lo, hi) = (i32::from(lo), i32::from(hi));
+        (lo + ((hi - lo) * c + 127) / 255).clamp(0, 255) as u8
+    };
+    for px in pixels.rgba.as_chunks_mut::<4>().0 {
+        let (r, g, b) = (i32::from(px[0]), i32::from(px[1]), i32::from(px[2]));
+        let hi = r.max(g).max(b);
+        let lo = r.min(g).min(b);
+        let delta = 255 - hi - lo;
+        px[0] = map(r + delta, bg[0], fg[0]);
+        px[1] = map(g + delta, bg[1], fg[1]);
+        px[2] = map(b + delta, bg[2], fg[2]);
+    }
+}
+
 /// 各页在内容中的位置（逻辑像素，相对内容左上角），以及内容的宽度和高度。
 ///
 /// 页面都按最宽的一页缩放到同一比例：倍数 `zoom` 为 1 时最宽的页适应宽度 `width`，不超过
@@ -148,12 +177,13 @@ pub(crate) struct ZoomMotion {
     pub(crate) anchor: (f32, f32),
 }
 
-/// 渲染线程的请求：页号（从 0 起）、位图大小（物理像素），以及是否为缩略图。
+/// 渲染线程的请求：页号（从 0 起）、位图大小（物理像素）、是否为缩略图及深色主题色。
 struct Request {
     page: usize,
     width: u32,
     height: u32,
     thumb: bool,
+    dark: Option<DarkTheme>,
 }
 
 /// 从排队的请求 `pending` 中取出最先要渲染的一个：在 `wanted`（当前需要的（页号，位图宽度）及其
@@ -166,7 +196,9 @@ fn take_next(
     pending.retain(|r| rank(r).is_some());
     let at = (0..pending.len()).min_by_key(|&i| rank(&pending[i]))?;
     let next = pending.remove(at)?;
-    pending.retain(|r| (r.page, r.width, r.thumb) != (next.page, next.width, next.thumb));
+    pending.retain(|r| {
+        (r.page, r.width, r.thumb, r.dark) != (next.page, next.width, next.thumb, next.dark)
+    });
     Some(next)
 }
 
@@ -174,8 +206,15 @@ fn take_next(
 enum Done {
     /// 打开的结果：各页大小，或失败的原因。
     Opened(u64, Result<Vec<PageSize>, String>),
-    /// 渲染完的一页：页号、请求的位图宽度、是否为缩略图，以及位图或失败的原因。
-    Rendered(u64, usize, u32, bool, Result<Arc<Pixels>, String>),
+    /// 渲染完的一页：页号、请求的位图宽度、是否为缩略图、深色主题色，以及位图或失败的原因。
+    Rendered(
+        u64,
+        usize,
+        u32,
+        bool,
+        Option<DarkTheme>,
+        Result<Arc<Pixels>, String>,
+    ),
     /// 读出的目录（书签）；没有目录、读不出来时为空。
     Outline(u64, Vec<OutlineItem>),
 }
@@ -200,6 +239,9 @@ pub(crate) struct PdfPreview {
     generation: u64,
     /// 向渲染线程发请求；丢弃时线程结束，文档随之关闭。
     requests: Option<mpsc::Sender<Request>>,
+    /// 后台渲染线程的句柄：切标签时非阻塞回收已结束的线程，退出时逐个等待其退出并释放系统的
+    /// PDF 文档对象（避免 Windows 在 `ExitProcess` 卸载图形驱动 DLL 期间并发析构 `PdfDocument`）。
+    workers: Vec<std::thread::JoinHandle<()>>,
     /// 当前需要的（页号，位图宽度）及其次序（从 0 起，越小越先渲染）：渲染线程每次取次序最小的
     /// 请求，不在其中的请求跳过（见 [`take_next`]）。每帧绘制时更新。
     wanted: Arc<Mutex<HashMap<(usize, u32), usize>>>,
@@ -213,6 +255,8 @@ pub(crate) struct PdfPreview {
     pub outline: Option<Arc<[OutlineItem]>>,
     /// 渲染好的页：页号到位图，只保留当前需要的页。
     pub rendered: HashMap<usize, Arc<Pixels>>,
+    /// 当前渲染所用的深色主题色（背景、前景）；浅色主题时为 `None`。
+    dark_theme: Option<DarkTheme>,
     /// 渲染失败的（页号，位图宽度）和原因：在页面上显示原因，不再重复请求；位图宽度改变（窗口
     /// 缩放）或重新打开文档时重试。
     pub failed: HashMap<(usize, u32), String>,
@@ -255,6 +299,7 @@ impl Default for PdfPreview {
             places: HashMap::new(),
             generation: 0,
             requests: None,
+            workers: Vec::new(),
             wanted: Arc::default(),
             requested: HashSet::new(),
             sender,
@@ -262,6 +307,7 @@ impl Default for PdfPreview {
             pages: None,
             outline: None,
             rendered: HashMap::new(),
+            dark_theme: None,
             failed: HashMap::new(),
             scroll: 0.0,
             area: Rect::default(),
@@ -283,6 +329,15 @@ impl Default for PdfPreview {
     }
 }
 
+impl Drop for PdfPreview {
+    fn drop(&mut self) {
+        self.requests = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 impl PdfPreview {
     /// 正在预览的文件和它此刻的阅读位置。
     pub(super) fn current_place(&self) -> Option<(&PathBuf, &Place)> {
@@ -294,6 +349,36 @@ impl PdfPreview {
         std::mem::swap(&mut self.places, &mut other.places);
     }
 
+    /// 同步深色主题重着色所用的背景色和前景色；主题变化时清空已缓存位图，由渲染线程在后台重新着色。
+    pub(crate) fn sync_dark_theme(
+        &mut self,
+        theme: Option<(cpui_render::Color, cpui_render::Color)>,
+    ) {
+        let theme = theme.map(|(bg, fg)| (theme_rgb(bg), theme_rgb(fg)));
+        if self.dark_theme != theme {
+            self.dark_theme = theme;
+            self.rendered.clear();
+            self.thumbs.clear();
+            self.requested.clear();
+        }
+    }
+
+    /// 是否有可释放的已渲染正文页或缩略图位图。
+    pub(crate) fn has_reclaimable_bitmaps(&self) -> bool {
+        !self.rendered.is_empty() || !self.thumbs.is_empty()
+    }
+
+    /// 释放已渲染的正文页与缩略图位图，保留已打开的文档、目录与阅读位置；再次绘制时按视口重绘。
+    pub(crate) fn release_bitmaps(&mut self) {
+        self.rendered.clear();
+        self.thumbs.clear();
+        self.requested.clear();
+        self.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// 结束渲染线程，释放各页的位图，回到没有文档的状态；当前文档的阅读位置记入 `places`。
     fn reset(&mut self) {
         if let (Some(path), Some(place)) = (self.path.take(), self.place.take()) {
@@ -302,6 +387,7 @@ impl PdfPreview {
         self.restore = None;
         self.doc = None;
         self.requests = None;
+        self.workers.retain(|worker| !worker.is_finished());
         self.generation += 1;
         self.requested.clear();
         if let Ok(mut wanted) = self.wanted.lock() {
@@ -338,10 +424,29 @@ impl PdfPreview {
         Some(page_rects(pages, self.body().w, self.zoom).0)
     }
 
-    /// 第 `page` 页（从 0 起）内比例 `top` 处的滚动位置，上方留出页间距；还没排版时为 `None`。
-    pub(crate) fn place_y(&self, page: usize, top: f32) -> Option<f32> {
-        let rect = *self.current_rects()?.get(page)?;
-        Some((rect.y + top * rect.h - GAP).max(0.0))
+    /// 滚动到第 `page` 页（从 0 起）内比例 `top` 处，上方留出页间距。
+    ///
+    /// 尚未完成本次排版（`height == 0`）时暂存为待恢复位置，待 `lay_out` 算出总高度后再定位，
+    /// 避免在 `max_scroll() == 0` 时被截断回第一页。
+    pub(crate) fn scroll_to_place(&mut self, page: usize, top: f32) -> bool {
+        if self.height > 0.0 {
+            let Some(rect) = self
+                .current_rects()
+                .and_then(|rects| rects.get(page).copied())
+            else {
+                return false;
+            };
+            self.scroll = (rect.y + top * rect.h - GAP).clamp(0.0, self.max_scroll());
+            return true;
+        }
+        let Some(Ok(pages)) = self.pages.as_ref() else {
+            return false;
+        };
+        if page >= pages.len() {
+            return false;
+        }
+        self.restore = Some((page, top));
+        true
     }
 
     /// 窗口坐标 (`x`, `y`) 落在哪一页（从 0 起）的哪里（横、纵占页宽、页高的比例）。
@@ -500,18 +605,30 @@ impl App {
                     };
                     let pixels = document
                         .render(request.page, request.width, request.height)
-                        .map(Arc::new);
-                    let (page, width, thumb) = (request.page, request.width, request.thumb);
-                    let done = Done::Rendered(generation, page, width, thumb, pixels);
+                        .map(|mut pixels| {
+                            if let Some((bg, fg)) = request.dark {
+                                recolor_dark_in_place(&mut pixels, bg, fg);
+                            }
+                            Arc::new(pixels)
+                        });
+                    let (page, width, thumb, dark) =
+                        (request.page, request.width, request.thumb, request.dark);
+                    let done = Done::Rendered(generation, page, width, thumb, dark, pixels);
                     if sender.send(done).is_err() {
                         return;
                     }
                     notify();
                 }
             });
-        if spawned.is_err() {
-            pdf.requests = None;
-            pdf.pages = Some(Err(winc_i18n::t!("preview-pdf-render-failed").to_owned()));
+        match spawned {
+            Ok(worker) => {
+                pdf.workers.retain(|w| !w.is_finished());
+                pdf.workers.push(worker);
+            }
+            Err(_) => {
+                pdf.requests = None;
+                pdf.pages = Some(Err(winc_i18n::t!("preview-pdf-render-failed").to_owned()));
+            }
         }
     }
 
@@ -551,8 +668,8 @@ impl App {
                     self.outline_source_changed();
                     changed = true;
                 }
-                Done::Rendered(generation, page, width, thumb, pixels)
-                    if generation == pdf.generation =>
+                Done::Rendered(generation, page, width, thumb, dark, pixels)
+                    if generation == pdf.generation && dark == pdf.dark_theme =>
                 {
                     pdf.requested.remove(&(page, width));
                     match pixels {
@@ -621,6 +738,7 @@ impl App {
                     width,
                     height,
                     thumb,
+                    dark: pdf.dark_theme,
                 })
                 .is_ok()
             {
@@ -822,25 +940,6 @@ impl App {
         }
     }
 
-    /// 测试中返回渲染线程此刻要渲染的（页号，位图宽度），按渲染的先后排列。
-    #[cfg(all(test, any(target_os = "macos", windows)))]
-    pub(crate) fn pdf_render_order(&self) -> Vec<(usize, u32)> {
-        let wanted = self.preview.pdf.wanted.lock();
-        let wanted = wanted.unwrap_or_else(PoisonError::into_inner);
-        let mut order: Vec<_> = wanted.iter().map(|(&key, &rank)| (rank, key)).collect();
-        order.sort_unstable();
-        order.into_iter().map(|(_, key)| key).collect()
-    }
-
-    /// 测试中模拟渲染线程送回第 `page` 页（请求宽度 `width`）渲染失败的结果。
-    #[cfg(all(test, any(target_os = "macos", windows)))]
-    pub(crate) fn fail_pdf_page(&mut self, page: usize, width: u32, reason: &str) {
-        let failed = Err(reason.to_owned());
-        let done = Done::Rendered(self.preview.pdf.generation, page, width, false, failed);
-        let _ = self.preview.pdf.sender.send(done);
-        self.poll_pdf();
-    }
-
     /// 测试中等渲染线程完成打开和已发出的渲染请求，并收下结果；目录也一并等到。
     #[cfg(all(test, any(target_os = "macos", windows)))]
     pub(crate) fn wait_for_pdf(&mut self) {
@@ -856,4 +955,33 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_to_place_defers_until_layout_when_height_is_unset() {
+        let mut pdf = PdfPreview::default();
+        let pages: Arc<[PageSize]> = Arc::from([
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+            PageSize {
+                width: 600.0,
+                height: 800.0,
+            },
+        ]);
+        pdf.pages = Some(Ok(Arc::clone(&pages)));
+        pdf.area = Rect::new(0.0, 0.0, 500.0, 600.0);
+        // 打开/重编译后尚未排版：height 为 0，不应被 max_scroll() == 0 截断回第一页。
+        assert!(pdf.scroll_to_place(2, 0.25));
+        let (rects, _) = pdf.lay_out(&pages, 500.0);
+        let expected = (rects[2].y + 0.25 * rects[2].h).clamp(0.0, pdf.max_scroll());
+        assert!((pdf.scroll - expected).abs() < 0.01);
+        assert!(pdf.scroll > rects[1].y);
+    }
+}

@@ -52,11 +52,23 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
     }
 
     // 诊断绘制在查找结果和书签之下：查找是当前的操作，书签由用户设置。错误绘制在警告之上。
-    if let Some(problems) = doc.lsp_problem_lines() {
-        let step = ruler.rows_per_pixel();
-        for (lines, color) in [(&problems.warnings, p.warning), (&problems.errors, p.error)] {
-            ruler.runs(frame, MARK_LANE, sampled_rows(doc, lines, step), color);
-        }
+    // 服务器和运行命令的诊断分组统计：先画各组的警告，再画各组的错误。
+    let step = ruler.rows_per_pixel();
+    for problems in doc.problem_lines() {
+        ruler.runs(
+            frame,
+            MARK_LANE,
+            sampled_rows(doc, &problems.warnings, step),
+            p.warning,
+        );
+    }
+    for problems in doc.problem_lines() {
+        ruler.runs(
+            frame,
+            MARK_LANE,
+            sampled_rows(doc, &problems.errors, step),
+            p.error,
+        );
     }
 
     // 按行号换算为显示行并直接绘制，不另行收集：查找结果的数量可能很大。
@@ -232,21 +244,40 @@ impl Occurrences {
         }
 
         // 只读取光标两侧的标识符，不读取整行（行可能很长）：该逻辑每帧执行。
-        let (line, col) = text.pos_to_line_col(selection.head);
-        let content = text.line_content(line);
-        let slice = content.slice();
-        let col = col.min(slice.len_chars()).min(MAX_LINE_CHARS);
+        let head = selection.head.min(text.end_pos());
+        let line = text.line_of(head);
+        let line_start = text.line_start(line);
+        let limit = OCCURRENCE_MAX + 1;
+        let (window, col, after_limit) = if text.rope().is_some() {
+            let content = text.line_content(line);
+            let col = (head - line_start)
+                .min(content.slice().len_chars())
+                .min(MAX_LINE_CHARS);
+            (content, col, (MAX_LINE_CHARS - col).min(limit))
+        } else {
+            // 大文件不能调用 `line_content`（单行可达数 MB），只取光标前后至多 `limit` 个字符。
+            let line_end = if line + 1 < text.line_count() {
+                text.line_start(line + 1).saturating_sub(1)
+            } else {
+                text.end_pos()
+            };
+            let from = head.saturating_sub(limit).max(line_start);
+            let to = head.saturating_add(limit).min(line_end);
+            let content = winc_core::Line::Owned(text.substring(from, to));
+            let col = head.saturating_sub(from).min(content.slice().len_chars());
+            (content, col, limit)
+        };
+        let slice = window.slice();
         // 与选中文字相同，最多取 `OCCURRENCE_MAX` 个字符：光标位于数 MB 长、无分隔的字符串中时，
         // 每个可见行都需要逐处比较；计数超过上限即停止，不遍历整串。
         let word = |c: &char| is_word_char(*c);
-        let limit = OCCURRENCE_MAX + 1;
         let before = (slice.chars_at(col).reversed())
             .take(limit)
             .take_while(word)
             .count();
         let after = slice
             .chars_at(col)
-            .take((MAX_LINE_CHARS - col).min(limit))
+            .take(after_limit)
             .take_while(word)
             .count();
         if before + after > OCCURRENCE_MAX {

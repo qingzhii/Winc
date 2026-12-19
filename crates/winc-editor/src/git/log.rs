@@ -5,11 +5,96 @@
 //! [`LogView::finish`] 接上交回来的），提交图从上一批继续往下算。取提交、取详情都在后台线程
 //! 里完成，本模块只保存结果和取提交的进度。
 
+mod merge;
+mod stream;
+pub use stream::RepositoryLog;
+
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use winc_core::graph::{Graph, GraphRow};
 
 use crate::git::{Commit, CommitFile, LogQuery, Ref};
+pub use merge::{Recount, Staged};
+
+impl Ref {
+    /// 返回分支或标签的名称，远程分支带远程名；分离的 `HEAD` 为 `None`。
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Ref::Head(name) | Ref::Branch(name) | Ref::Remote(name) | Ref::Tag(name) => Some(name),
+            Ref::Detached => None,
+        }
+    }
+
+    /// 返回界面上显示的文字；`remote` 是并入本地分支的远程名（见 [`Commit::labels`]）。
+    pub fn label(&self, remote: Option<&str>) -> String {
+        let name = self.name().unwrap_or("HEAD");
+        match remote {
+            Some(remote) => format!("{name} · {remote}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
+/// 日志中提交的身份；共享同一对象号的不同仓库仍是独立条目。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CommitKey {
+    /// 合并日志中的来源；单仓库日志使用视图的根目录。
+    pub repository: Option<Arc<PathBuf>>,
+    /// 完整提交号。
+    pub oid: String,
+}
+
+impl CommitKey {
+    /// 是否与同一仓库中的提交匹配。
+    pub fn matches(&self, commit: &Commit) -> bool {
+        self.oid == commit.oid && self.repository == commit.repository
+    }
+}
+
+impl Commit {
+    /// 当前提交是否为所在仓库检出的提交。
+    pub fn is_head(&self) -> bool {
+        self.refs
+            .iter()
+            .any(|r| matches!(r, Ref::Head(_) | Ref::Detached))
+    }
+
+    /// 包含来源仓库的提交身份。
+    pub fn key(&self) -> CommitKey {
+        CommitKey {
+            oid: self.oid.clone(),
+            repository: self.repository.clone(),
+        }
+    }
+
+    /// 返回界面上逐个显示的引用。与本地分支同名且指向同一提交的远程分支并入本地分支，
+    /// 第二项是并入本地分支的远程名。
+    pub fn labels(&self) -> Vec<(&Ref, Option<&str>)> {
+        let local = |branch: &str| {
+            (self.refs.iter()).any(|r| matches!(r, Ref::Head(n) | Ref::Branch(n) if n == branch))
+        };
+        let remote_of = |branch: &str| {
+            self.refs.iter().find_map(|r| match r {
+                Ref::Remote(name) => name
+                    .split_once('/')
+                    .filter(|(_, b)| *b == branch)
+                    .map(|(remote, _)| remote),
+                _ => None,
+            })
+        };
+        (self.refs.iter())
+            .filter_map(|r| match r {
+                Ref::Head(name) | Ref::Branch(name) => Some((r, remote_of(name))),
+                Ref::Remote(name) => {
+                    let branch = name.split_once('/').map_or(name.as_str(), |(_, b)| b);
+                    (!local(branch)).then_some((r, None))
+                }
+                _ => Some((r, None)),
+            })
+            .collect()
+    }
+}
 
 /// 第一批取回的提交数（个）。
 ///
@@ -43,6 +128,9 @@ pub struct LogView {
     /// 按住 `Shift` 选中一段提交时，这一段的另一端（`commits` 的下标）；与 `selected` 之间的
     /// 提交（含两端）都选中。只选中一个提交时为 `None`。
     pub anchor: Option<usize>,
+    /// 按住 `⌘`（Windows、Linux 上是 `Ctrl`）单击选中的各个提交（`commits` 的下标，从上到下，
+    /// 含 `selected`）。只在选中的提交不相连时有值，相连的按一段处理（`anchor`）。
+    pub marked: Vec<usize>,
     /// 选中的提交的详情；取回来之前只有提交号。
     pub details: Option<Details>,
     /// 换选中项之前已经取齐的详情。
@@ -56,6 +144,8 @@ pub struct LogView {
     generation: u64,
     /// 所在仓库的根目录，取提交、详情和差异都在这里取。
     pub root: Option<PathBuf>,
+    /// 同时显示的仓库；为空时只显示 `root`。
+    pub repositories: Vec<PathBuf>,
     /// 筛选条件。
     pub query: LogQuery,
     /// 正在比较两个版本（两个提交，或者两个分支）：详情一栏换成两者之间改了的文件。
@@ -67,6 +157,8 @@ pub struct LogView {
     /// `commits`、`graph` 还是重取之前的内容，仍然可以显示和点击，第一批到达时整体替换
     /// （`LogView::append`）。
     pub stale: bool,
+    /// 重取之后先接上了按提交号找到的提交（[`LogView::finish_pinned`]），第一批的其余提交还没到。
+    pinned_first: bool,
     /// 最近看过或预取过的提交详情，新的在后面，最多 [`DETAILS_CACHE`] 个；来回选择、用键盘
     /// 上下移动时不必再等后台。
     cache: Vec<Details>,
@@ -151,17 +243,50 @@ pub struct Compare {
     pub from_name: Option<String>,
     /// `to` 由输入的分支名或标签名解析而来时的那个名称，显示时代替提交号。
     pub to_name: Option<String>,
+    /// 为真时新的一边是本地工作区，此时 `to` 为空，差异对照 `from` 与磁盘上的文件。
+    pub worktree: bool,
     /// 分支比较的两方：`from` 是两者的分叉点，`to` 是改动所属一方的提交。
     pub branches: Option<BranchSides>,
+    /// 合并查看选中的几个提交时的个数。选中的是一段时，`from` 是其中最早一个的父提交，`to` 是
+    /// 最新的；不相连的几个提交见 [`Compare::picked`]。
+    pub commits: Option<usize>,
+    /// 合并查看按住 `⌘` 单击选中的几个提交时，它们的提交号，新的在前；其他时候为空。`from`、
+    /// `to` 只用来标识这一次合并，取最早和最新的所选提交。
+    pub picked: Vec<String>,
+    /// `picked` 中已经取回改动文件的提交；齐了就合并（[`Compare::add_part`]）。
+    pub parts: Vec<Part>,
+    /// 合并后各文件对照的两个版本，与 `files` 一一对应；不相连的几个提交里，各文件最早、最晚
+    /// 被改动的提交不同，没有统一的两个版本。其他时候为空。
+    pub spans: Vec<Span>,
     /// 改了的文件；取回来之前为 `None`。
     pub files: Option<Vec<CommitFile>>,
     /// 取文件列表失败的原因。
     pub error: Option<String>,
+    /// 已合并、等着按真实差异重算行数的文件（[`Compare::take_recounts`]），重算好之前不列出。
+    pub staged: Option<Staged>,
+}
+
+/// 合并后的文件对照的两个版本：旧的一侧（根提交没有，为 `None`）和新的一侧。
+pub type Span = (Option<String>, String);
+
+/// 一个所选提交改动的文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// 提交号。
+    pub oid: String,
+    /// 改动的文件对照的版本：第一个父提交，根提交为 `None`（[`Details::base`]）。
+    pub base: Option<String>,
+    /// 改动的文件。
+    pub files: Vec<CommitFile>,
 }
 
 /// 选中的提交的详情。
 #[derive(Debug, Clone, Default)]
 pub struct Details {
+    /// 合并日志中的来源，与对应提交保持一致。
+    pub repository: Option<Arc<PathBuf>>,
+    /// 查找所在分支失败；重新选择或刷新后重试。
+    pub branches_failed: bool,
     /// 提交号。
     pub oid: String,
     /// 完整的说明。
@@ -180,10 +305,43 @@ pub struct Details {
     pub branches: Option<Vec<String>>,
 }
 
+impl Details {
+    /// 包含来源仓库的提交身份。
+    pub fn key(&self) -> CommitKey {
+        CommitKey {
+            oid: self.oid.clone(),
+            repository: self.repository.clone(),
+        }
+    }
+
+    /// 详情与提交是否属于同一仓库中的同一对象。
+    pub fn matches(&self, commit: &Commit) -> bool {
+        self.oid == commit.oid && self.repository == commit.repository
+    }
+}
+
 impl LogView {
     /// 空的日志，等着取第一批。
     pub fn new() -> Self {
         LogView::default()
+    }
+
+    /// 当前查询涉及的仓库，单仓库和合并日志使用相同的顺序。
+    pub fn roots(&self) -> &[PathBuf] {
+        if self.repositories.is_empty() {
+            self.root.as_slice()
+        } else {
+            &self.repositories
+        }
+    }
+
+    /// 选中提交的仓库；尚未选中时使用日志默认仓库。
+    pub fn selected_root(&self) -> Option<&std::path::Path> {
+        self.selected
+            .and_then(|i| self.commits.get(i))
+            .and_then(|c| c.repository.as_deref())
+            .map(PathBuf::as_path)
+            .or(self.root.as_deref())
     }
 
     /// 返回是否正在后台取当前条件下的提交（已作废的请求仍在运行、正排队等再取时也算）。
@@ -235,7 +393,7 @@ impl LogView {
                 Arrival::Dropped
             };
         }
-        let first = self.stale || self.commits.is_empty();
+        let first = self.stale || self.commits.is_empty() || std::mem::take(&mut self.pinned_first);
         match result {
             Ok(commits) => self.append(commits, max),
             Err(e) => {
@@ -247,28 +405,67 @@ impl LogView {
         Arrival::Applied { first }
     }
 
-    /// 接上取回来的一批提交，算好它们的提交图（按说明、作者或文件筛选时不画图）。
+    /// 后台在第 `generation` 次重取的第一批之前先交回了按提交号找到的提交
+    /// （[`crate::git::LogStream::take_pinned`]）：没有作废时换掉重取之前的提交，把它接成第一行。
+    ///
+    /// 这一批仍在读取，其余的提交之后交给 [`LogView::finish`]，届时同样算作第一批。
+    pub fn finish_pinned(&mut self, generation: u64, commit: Commit) -> Arrival {
+        let running = matches!(self.fetch, Fetch::Running { generation: g, .. } if g == generation);
+        if !running || generation != self.generation || self.next_skip() != 0 {
+            return Arrival::Dropped;
+        }
+        self.pinned_first = true;
+        self.push(vec![commit]);
+        Arrival::Applied { first: true }
+    }
+
+    /// 接上取回来的一批提交，见 [`LogView::push`]。
     ///
     /// 取回的条数不满 `max` 个时说明已经取完了。
     fn append(&mut self, commits: Vec<Commit>, max: usize) {
+        self.complete = commits.len() < max;
+        self.push(commits);
+    }
+
+    /// 接上提交（重取之后的第一批先换掉重取之前的提交），算好它们的提交图（见
+    /// [`crate::git::LogQuery::graphless`]）。
+    fn push(&mut self, commits: Vec<Commit>) {
         if std::mem::take(&mut self.stale) {
             self.drop_stale();
         }
-        self.complete = commits.len() < max;
         let graphless = self.query.graphless();
         for (i, commit) in commits.iter().enumerate() {
-            if self.head.is_none()
-                && commit
-                    .refs
-                    .iter()
-                    .any(|r| matches!(r, Ref::Head(_) | Ref::Detached))
-            {
+            if self.head.is_none() && commit.is_head() {
                 self.head = Some(self.commits.len() + i);
             }
-            let row = if graphless {
-                GraphRow::default()
-            } else {
-                self.lanes.push(&commit.oid, &commit.parents)
+            // 给对象号加来源编号，同一提交在两个工作树中也不会连接到另一仓库的车道。
+            let source = commit
+                .repository
+                .as_ref()
+                .and_then(|root| self.repositories.iter().position(|r| r == root.as_ref()));
+            let row = match (source, &commit.links) {
+                _ if graphless || (self.query.skips_commits() && commit.links.is_none()) => {
+                    GraphRow::default()
+                }
+                (None, Some(links)) => self.lanes.push_links(&commit.oid, links),
+                (None, None) => self.lanes.push(&commit.oid, &commit.parents),
+                (Some(i), links) => {
+                    let qualify = |oid: &str| format!("{i}:{oid}");
+                    let oid = qualify(&commit.oid);
+                    if let Some(links) = links {
+                        let links: Vec<_> = links
+                            .iter()
+                            .map(|link| winc_core::graph::Link {
+                                oid: qualify(&link.oid),
+                                skips: link.skips,
+                            })
+                            .collect();
+                        self.lanes.push_links(&oid, &links)
+                    } else {
+                        let parents: Vec<_> = commit.parents.iter().map(|p| qualify(p)).collect();
+                        self.lanes.push(&oid, &parents)
+                    }
+                }
             };
             self.graph.push(row);
         }
@@ -284,8 +481,12 @@ impl LogView {
         self.stale = !self.commits.is_empty();
         self.complete = false;
         self.error = None;
-        // 重取后各提交的下标会变，选中的一段只按选中的提交重新选上。
+        // 重取后各提交的下标会变，选中的几个提交只按选中的那一个重新选上，合并的改动随之作废。
         self.anchor = None;
+        self.marked.clear();
+        if self.compare.as_ref().is_some_and(|c| c.commits.is_some()) {
+            self.compare = None;
+        }
         if self.selected.is_none() {
             self.details = None;
         }
@@ -293,6 +494,7 @@ impl LogView {
         let details = self.details.iter_mut().chain(&mut self.previous);
         for d in details.chain(&mut self.cache) {
             d.branches = None;
+            d.branches_failed = false;
         }
     }
 
@@ -313,10 +515,14 @@ impl LogView {
     }
 
     /// 记下包含提交 `oid` 的分支：选中的、之前显示的和缓存里的详情一并更新。
-    pub fn set_branches(&mut self, oid: &str, branches: &[String]) {
+    pub fn set_branches(&mut self, key: &CommitKey, branches: Result<&[String], ()>) {
         let details = self.details.iter_mut().chain(&mut self.previous);
-        for d in details.chain(&mut self.cache).filter(|d| d.oid == oid) {
-            d.branches = Some(branches.to_vec());
+        for d in details
+            .chain(&mut self.cache)
+            .filter(|d| d.oid == key.oid && d.repository == key.repository)
+        {
+            d.branches_failed = branches.is_err();
+            d.branches = branches.ok().map(<[String]>::to_vec);
         }
     }
 
@@ -329,6 +535,7 @@ impl LogView {
         self.lanes = Graph::default();
         self.selected = None;
         self.anchor = None;
+        self.marked.clear();
     }
 
     /// 下一批从第几个提交继续取；重取时从头。
@@ -345,13 +552,17 @@ impl LogView {
     }
 
     /// 返回缓存里已取齐的提交 `oid` 的详情；没有缓存时返回 `None`。
-    pub fn cached(&self, oid: &str) -> Option<&Details> {
-        self.cache.iter().rev().find(|d| d.oid == oid)
+    pub fn cached(&self, key: &CommitKey) -> Option<&Details> {
+        self.cache
+            .iter()
+            .rev()
+            .find(|d| d.oid == key.oid && d.repository == key.repository)
     }
 
     /// 记下一个取回来的详情；同一个提交的旧记录换掉，超过 [`DETAILS_CACHE`] 个时丢弃最早的。
     pub fn remember(&mut self, details: Details) {
-        self.cache.retain(|d| d.oid != details.oid);
+        self.cache
+            .retain(|d| d.oid != details.oid || d.repository != details.repository);
         if self.cache.len() >= DETAILS_CACHE {
             self.cache.remove(0);
         }
@@ -369,20 +580,23 @@ impl LogView {
     /// 列表按 `--date-order` 排列，子提交都在父提交前面，`HEAD` 到 `oid` 之间的提交已经列出。
     pub fn on_head(&self, oid: &str) -> Option<bool> {
         let query = &self.query;
-        if query.graphless() || query.rewrites_parents() || query.since_days.is_some() {
+        let gaps = query.skips_commits() || query.rewrites_parents() || query.since_days.is_some();
+        if query.graphless() || gaps {
             return None;
         }
+        let target = self.commit_row(oid)?;
+        let source = &self.commits[target].repository;
         let head = self
             .commits
             .iter()
-            .position(|c| (c.refs.iter()).any(|r| matches!(r, Ref::Head(_) | Ref::Detached)))?;
-        let target = self.commits.iter().position(|c| c.oid == oid)?;
+            .position(|c| &c.repository == source && c.is_head())?;
         if target < head {
             return Some(false);
         }
         // 从 `HEAD` 沿父提交往下走；只有排在 `HEAD` 和 `oid` 之间的提交可能在路上。
         let rows = &self.commits[head..=target];
         let index: std::collections::HashMap<&str, usize> = (rows.iter().enumerate())
+            .filter(|(_, c)| &c.repository == source)
             .map(|(i, c)| (c.oid.as_str(), i))
             .collect();
         let mut reached = vec![false; rows.len()];
@@ -404,6 +618,72 @@ impl LogView {
     pub fn selected_range(&self) -> Option<(usize, usize)> {
         let (anchor, selected) = (self.anchor?, self.selected?);
         (anchor != selected).then(|| (anchor.min(selected), anchor.max(selected)))
+    }
+
+    /// 选中的各行（`commits` 的下标，从上到下）：一段、不相连的几个，或者只有选中的那一个。
+    pub fn selected_rows(&self) -> Vec<usize> {
+        if !self.marked.is_empty() {
+            return self.marked.clone();
+        }
+        match self.selected_range() {
+            Some((top, bottom)) => (top..=bottom)
+                .filter(|&row| self.same_repository(&[top, row]))
+                .collect(),
+            None => self.selected.into_iter().collect(),
+        }
+    }
+
+    /// 是否选中了不止一个提交。
+    pub fn multi_selected(&self) -> bool {
+        self.anchor.is_some() || !self.marked.is_empty()
+    }
+
+    /// 按住 `⌘` 单击第 `row` 行之后选中的各行（从上到下）：已选中的取消选中，否则加入；只剩
+    /// 的一个不取消。
+    pub fn toggled_rows(&self, row: usize) -> Vec<usize> {
+        if !self.same_repository(&[row, self.selected.unwrap_or(row)]) {
+            return vec![row];
+        }
+        let mut rows = self.selected_rows();
+        match rows.binary_search(&row) {
+            Ok(at) if rows.len() > 1 => _ = rows.remove(at),
+            Ok(_) => {}
+            Err(at) => rows.insert(at, row),
+        }
+        rows
+    }
+
+    /// 指定行是否全部来自同一仓库；无效行或空列表返回假。
+    pub fn same_repository(&self, rows: &[usize]) -> bool {
+        let Some((&first, rest)) = rows.split_first() else {
+            return false;
+        };
+        let Some(first) = self.commits.get(first) else {
+            return false;
+        };
+        rest.iter().all(|&i| {
+            self.commits
+                .get(i)
+                .is_some_and(|c| c.repository == first.repository)
+        })
+    }
+
+    /// 当前选中仓库中的提交位置，避免相同对象号匹配另一个仓库。
+    pub fn commit_row(&self, oid: &str) -> Option<usize> {
+        let repository = self
+            .selected
+            .and_then(|i| self.commits.get(i))
+            .and_then(|c| c.repository.as_ref());
+        self.commits
+            .iter()
+            .position(|c| c.oid == oid && c.repository.as_ref() == repository)
+    }
+
+    /// 选中的提交身份。
+    pub fn selected_key(&self) -> Option<CommitKey> {
+        self.selected
+            .and_then(|i| self.commits.get(i))
+            .map(Commit::key)
     }
 
     /// 选中的提交号。

@@ -1,7 +1,7 @@
 //! 新建终端时可选的 shell：「+」右侧的下拉菜单，列出终端所在主机上存在的 shell，默认 shell
 //! 排在最前。打开的目录在远端主机上时列出那台主机的 shell（[`remote_shells`]），否则是本机的。
 //!
-//! 首次启动终端时在后台线程检测：Windows 上列出 WSL 发行版需要启动 `wsl.exe`，不能占用界面线程。
+//! 首次启动终端或打开设置时在后台线程检测：需要逐个查找 `PATH` 等目录中的程序。
 //! 启动命令按空白分词，双引号括起的部分不拆开（[`command_words`]），含空白的路径加上双引号。
 
 #![allow(
@@ -125,11 +125,10 @@ pub(crate) const REMOTE_DETECT: &str = concat!(
 );
 
 /// 返回 [`REMOTE_DETECT`] 的参数：`/etc/shells` 之外各个目录中可能有的 shell。
-pub(crate) fn remote_candidates() -> Vec<String> {
-    let paths = UNIX_DIRS
+pub(crate) fn remote_candidates() -> impl Iterator<Item = String> {
+    UNIX_DIRS
         .iter()
-        .flat_map(|dir| UNIX_SHELLS.iter().map(move |name| format!("{dir}/{name}")));
-    paths.collect()
+        .flat_map(|dir| UNIX_SHELLS.iter().map(move |name| format!("{dir}/{name}")))
 }
 
 /// 把 [`REMOTE_DETECT`] 的输出整理成菜单里的 shell，规则与本机相同（[`unix_shells`]）。
@@ -301,23 +300,6 @@ pub(crate) fn remote_windows_shells(
     windows_shells(has, git_bash.as_deref(), msys2, &[])
 }
 
-/// 解析 `wsl.exe -l -q` 的输出（UTF-16 小端）。
-///
-/// 不列出 `docker-desktop` 开头的内部发行版。
-#[cfg(any(windows, test))]
-fn parse_wsl_list(output: &[u8]) -> Vec<String> {
-    let (units, _) = output.as_chunks::<2>();
-    let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
-    let text = String::from_utf16_lossy(&units);
-    let names = text
-        .lines()
-        .map(|line| line.trim_matches(['\u{feff}', '\0', ' ', '\r']));
-    names
-        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
-        .map(str::to_owned)
-        .collect()
-}
-
 /// 检测本机的 shell。
 #[cfg(not(windows))]
 fn detect() -> Vec<ShellChoice> {
@@ -330,9 +312,6 @@ fn detect() -> Vec<ShellChoice> {
 /// 检测本机的 shell。
 #[cfg(windows)]
 fn detect() -> Vec<ShellChoice> {
-    use std::os::windows::process::CommandExt;
-    /// `CREATE_NO_WINDOW`：图形程序启动命令行程序时不弹出控制台窗口。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<_> = std::env::split_paths(&path).collect();
     let has = |name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
@@ -348,14 +327,7 @@ fn detect() -> Vec<ShellChoice> {
         exists,
     );
     let msys2 = msys2_shells(|key| std::env::var(key).ok(), exists);
-    let output = std::process::Command::new("wsl.exe")
-        .args(["-l", "-q"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let distros = match output {
-        Ok(output) if output.status.success() => parse_wsl_list(&output.stdout),
-        _ => Vec::new(),
-    };
+    let distros = crate::system::read_wsl_distributions();
     windows_shells(has, git_bash.as_deref(), msys2, &distros)
 }
 
@@ -422,6 +394,30 @@ impl App {
         first.into_iter().chain(others).collect()
     }
 
+    /// 正在看的终端在远端主机上、而打开的目录不在那台主机时，返回这个终端的当前目录。
+    fn foreign_terminal_cwd(&self) -> Option<&[u8]> {
+        let cwd = &self.terminal.tab()?.cwd;
+        let at = winc_backend::locate(&super::helper::bytes_path(cwd))?;
+        let own = self.editor.root().and_then(winc_backend::locate);
+        (own.map(|own| own.target) != Some(at.target)).then_some(cwd.as_slice())
+    }
+
+    /// 终端面板「+」菜单列出的 shell：正在看的终端在别的主机上时是那台主机的 shell，其余同
+    /// [`App::terminal_shell_list`]。
+    pub(crate) fn terminal_menu_shells(&self) -> Vec<ShellChoice> {
+        let at = self.foreign_terminal_cwd();
+        match at.and_then(|cwd| winc_backend::locate(&super::helper::bytes_path(cwd))) {
+            Some(at) => crate::app::remote::shells(&at.target),
+            None => self.terminal_shell_list(),
+        }
+    }
+
+    /// 「+」右边的菜单是否显示：能选的 shell 不止一个，或远程模块开着（菜单里有「在 SSH 主机上
+    /// 新建终端」）。
+    pub(crate) fn terminal_menu_shown(&self) -> bool {
+        self.terminal_menu_shells().len() > 1 || self.remote_enabled()
+    }
+
     /// 打开「+」右边的 shell 菜单。
     pub(in crate::app) fn open_terminal_shell_menu(&mut self) {
         let menu = (self.hits.terminal.iter()).find(|(_, hit)| *hit == HeaderHit::ShellMenu);
@@ -432,13 +428,12 @@ impl App {
         self.open_button_menu(MenuButton::TerminalShells, MenuTarget::TerminalShells, at);
     }
 
-    /// 用菜单里第 `index` 个 shell 新建一个终端标签。
+    /// 用菜单里第 `index` 个 shell 新建一个终端标签。菜单列的是别的主机的 shell 时，新终端在
+    /// 那台主机上，从正在看的终端的当前目录启动。
     pub(in crate::app) fn new_terminal_with_shell(&mut self, index: usize) {
-        if let Some(shell) = self.terminal_shell_list().into_iter().nth(index) {
-            self.new_terminal_tab_with(Vec::new(), Some(shell.command));
+        if let Some(shell) = self.terminal_menu_shells().into_iter().nth(index) {
+            let cwd = self.foreign_terminal_cwd().map(<[u8]>::to_vec);
+            self.new_terminal_tab_with(cwd.unwrap_or_default(), Some(shell.command));
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

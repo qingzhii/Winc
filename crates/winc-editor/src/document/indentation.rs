@@ -7,23 +7,45 @@ use winc_i18n::t;
 impl Document {
     /// 返回该文件的一级缩进。
     ///
-    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、语言的默认值。
+    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、从文件内容检测出的缩进、用户在设置中
+    /// 指定的缩进（`editor.insertSpaces` 与 `editor.tabWidth`）、语言的默认值。
     pub fn indent(&self) -> Indent {
         if let Some(indent) = self.indent_override {
             return indent;
         }
-        let found = self
-            .detected_indent
-            .unwrap_or_else(|| Indent::of_unit(self.highlighter.language().indent_unit));
+        let found = self.detected_indent.unwrap_or_else(|| {
+            let spaces = self
+                .defaults
+                .user_insert_spaces
+                .or(self.editor_defaults().insert_spaces);
+            let lang = Indent::of_unit(self.highlighter.language().indent_unit);
+            match spaces {
+                Some(false) => Indent::Tabs,
+                Some(true) => {
+                    let width = self.defaults.user_indent_width.unwrap_or(match lang {
+                        Indent::Spaces(n) => n,
+                        Indent::Tabs => 4,
+                    });
+                    Indent::Spaces(width.clamp(1, 8))
+                }
+                None => match lang {
+                    Indent::Spaces(n) => {
+                        Indent::Spaces(self.defaults.user_indent_width.unwrap_or(n).clamp(1, 8))
+                    }
+                    Indent::Tabs => Indent::Tabs,
+                },
+            }
+        });
         self.editorconfig.indent(found).unwrap_or(found)
     }
 
     /// 返回一个 Tab 的显示宽度（显示列）。
     ///
-    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、调用方给出的默认值。
+    /// 优先级从高到低：状态栏中的选择、`.editorconfig`、语言的编辑器默认值、调用方给出的默认值。
     pub fn tab_width(&self, default: usize) -> usize {
         self.tab_width_override
             .or(self.editorconfig.tab_width())
+            .or(self.editor_defaults().tab_width)
             .unwrap_or(default)
     }
 

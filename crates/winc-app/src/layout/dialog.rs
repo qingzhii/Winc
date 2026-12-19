@@ -1,4 +1,4 @@
-//! 功能对话框（新建工作树、新建分支）的几何：窗口正中一张卡片，左边一窄列右对齐的名称，右边是
+//! 功能对话框（新建工作树、新建分支）的几何：窗口正中一张卡片，左边一列与标题对齐的名称，右边是
 //! 输入框；选项是勾选框，与输入框左对齐；卡片底部右对齐「取消」「创建」两个按钮。
 //!
 //! 外框沿用设置浮层的尺寸：[`SETTINGS_HEADER`] 高的标题行和关闭按钮，左右、底下留
@@ -11,6 +11,8 @@ use super::*;
 
 /// 说明文字的行高（逻辑像素）。
 pub const QUESTION_LINE_H: f32 = 18.0;
+/// 「详情」文字两侧的点击余量，文字右端与输入框右端对齐。
+pub const DIALOG_LINK_PAD: f32 = 6.0;
 /// 询问对话框的宽度（逻辑像素）：等宽小字号的 SHA-256 指纹（50 个字符）可以在一行内完整显示。
 const QUESTION_W: f32 = 520.0;
 /// 询问对话框的名称列宽度（逻辑像素）：容纳英文名称中最长的 `Fingerprint`。
@@ -26,8 +28,8 @@ pub const REBASE_PILL_W: f32 = 84.0;
 const REBASE_ROWS: usize = 10;
 /// 交互式变基信息框的高度（逻辑像素）：容纳约四行文字。
 const REBASE_MESSAGE_H: f32 = 84.0;
-/// 编辑提交说明的信息框高度（逻辑像素）：容纳约六行文字。
-const REWORD_MESSAGE_H: f32 = 124.0;
+/// 编辑提交说明的信息框高度（逻辑像素）：容纳约十行文字，常见的提交说明无需滚动。
+const REWORD_MESSAGE_H: f32 = 212.0;
 /// 交互式变基上移、下移按钮的边长（逻辑像素）。
 const REBASE_MOVE: f32 = 28.0;
 
@@ -64,12 +66,16 @@ pub enum DialogPart {
     Base,
     /// 输入框右端的选择按钮：「位置」的选目录，连接对话框中密钥文件的选文件。
     Change,
+    /// 查看表单提交失败的详细原因。
+    ErrorDetails,
     /// 「复制被忽略的文件」（勾选框连同名称都能点）。
     Copy,
     /// 「在新窗口中打开」。
     NewWindow,
     /// 新建分支的「创建后签出」。
     Checkout,
+    /// 新建分支的「跟踪所选远程分支」。
+    Track,
 }
 
 /// 新建工作树对话框的整套几何；绘制、悬停和点击都从这里取位置。
@@ -89,11 +95,13 @@ pub struct DialogLayout {
     pub third: Rect,
     /// 连接对话框第三个输入框右端选文件的按钮。
     pub choose: Option<Rect>,
+    /// 提交失败时的错误说明和「详情」链接。
+    pub error: Option<(Rect, Rect)>,
     /// 顶部的标题行。
     pub header: Rect,
     /// 关闭按钮。
     pub close: Rect,
-    /// 每行左边的名称（字在里面右对齐）：分支、基于，有「位置」一行时还有位置。
+    /// 每行左边的名称：分支、基于，有「位置」一行时还有位置。
     pub labels: Vec<Rect>,
     /// 分支名的输入框。
     pub branch: Rect,
@@ -220,6 +228,7 @@ impl DialogLayout {
             second: Rect::default(),
             third: Rect::default(),
             choose: None,
+            error: None,
             header: at(header),
             close: at(close),
             labels: labels.into_iter().map(at).collect(),
@@ -248,8 +257,14 @@ impl DialogLayout {
         let w = QUESTION_W.min(window.w - SETTINGS_MARGIN * 2.0).max(0.0);
         let inner = (w - SETTINGS_PAD * 2.0).max(0.0);
         let x = SETTINGS_PAD;
-        let cx = x + QUESTION_LABEL_W + DIALOG_LABEL_GAP;
-        let cw = (inner - QUESTION_LABEL_W - DIALOG_LABEL_GAP).max(0.0);
+        // 只读信息的标签有指纹等长名称，普通输入表单与分支对话框共用列宽。
+        let label_w = if values > 0 {
+            QUESTION_LABEL_W
+        } else {
+            DIALOG_LABEL_W
+        };
+        let cx = x + label_w + DIALOG_LABEL_GAP;
+        let cw = (inner - label_w - DIALOG_LABEL_GAP).max(0.0);
         let header = Rect::new(0.0, 0.0, w, SETTINGS_HEADER);
         let close = Rect::new(
             w - 12.0 - BUTTON,
@@ -264,7 +279,7 @@ impl DialogLayout {
         }
         let mut labels = Vec::new();
         let mut row = |y: &mut f32| {
-            labels.push(Rect::new(x, *y, QUESTION_LABEL_W, DIALOG_FIELD_H));
+            labels.push(Rect::new(x, *y, label_w, DIALOG_FIELD_H));
             let control = Rect::new(cx, *y, cw, DIALOG_FIELD_H);
             *y += DIALOG_FIELD_H + DIALOG_GAP;
             control
@@ -450,6 +465,54 @@ impl DialogLayout {
         layout
     }
 
+    /// 计算从 Git 安装插件对话框的几何：上方左对齐标签 + 全宽输入框，紧凑对称。
+    pub fn plugin_git_form(window: Rect, confirm_w: f32) -> Self {
+        let w = 460.0_f32.min(window.w - SETTINGS_MARGIN * 2.0).max(0.0);
+        let inner = (w - SETTINGS_PAD * 2.0).max(0.0);
+        let x = SETTINGS_PAD;
+        let header = Rect::new(0.0, 0.0, w, SETTINGS_HEADER);
+        let close = Rect::new(
+            w - 12.0 - BUTTON,
+            (SETTINGS_HEADER - BUTTON) / 2.0,
+            BUTTON,
+            BUTTON,
+        );
+        let label = Rect::new(x, header.bottom(), inner, 18.0);
+        let field = Rect::new(x, label.bottom() + 6.0, inner, DIALOG_FIELD_H);
+        let y = field.bottom() + 18.0;
+        let confirm = Rect::new(
+            x + inner - DIALOG_BUTTON_W,
+            y,
+            DIALOG_BUTTON_W,
+            SETTINGS_CONTROL_H,
+        );
+        let cancel = Rect::new(
+            confirm.x - 8.0 - DIALOG_BUTTON_W,
+            y,
+            DIALOG_BUTTON_W,
+            SETTINGS_CONTROL_H,
+        );
+        let h = confirm.bottom() + SETTINGS_PAD;
+        let room = (window.h - h).max(0.0);
+        let (dx, dy) = (
+            (window.x + (window.w - w) / 2.0).round(),
+            (window.y + room * 0.42).round(),
+        );
+        let at = |r: Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+        let mut layout = DialogLayout {
+            card: at(Rect::new(0.0, 0.0, w, h)),
+            header: at(header),
+            close: at(close),
+            labels: vec![at(label)],
+            branch: at(field),
+            cancel: at(cancel),
+            confirm: at(confirm),
+            ..DialogLayout::default()
+        };
+        layout.widen_confirm(confirm_w);
+        layout
+    }
+
     /// 计算连接远端主机对话框的几何：主机、端口和密钥文件三行，版式与克隆仓库相同；密钥
     /// 文件一行的右端有选文件的按钮，位置同「位置」一行的目录按钮。
     ///
@@ -466,6 +529,29 @@ impl DialogLayout {
             rect.h - 4.0,
         ));
         layout
+    }
+
+    /// 在表单和操作按钮之间插入错误说明。优先向下展开，保持正在编辑的字段位置不变。
+    pub fn show_error(&mut self, window: Rect) {
+        let extra = 2.0 * QUESTION_LINE_H;
+        let (left, right, y) = if self.card.bottom() + extra <= window.bottom() {
+            let y = self.cancel.y - 2.0;
+            self.card.h += extra;
+            self.cancel.y += extra;
+            self.confirm.y += extra;
+            (self.branch.x, self.confirm.right(), y)
+        } else {
+            // 高度不够时，沿用按钮左侧的空间，确保操作按钮仍可见。
+            (
+                self.card.x + SETTINGS_PAD,
+                self.cancel.x - DIALOG_GAP,
+                self.cancel.y + (self.cancel.h - DIALOG_FIELD_H) / 2.0,
+            )
+        };
+        let width = 40.0 + 2.0 * DIALOG_LINK_PAD;
+        let link = Rect::new(right + DIALOG_LINK_PAD - width, y, width, DIALOG_FIELD_H);
+        let message = Rect::new(left, y, (link.x - DIALOG_GAP - left).max(0.0), link.h);
+        self.error = Some((message, link));
     }
 
     /// 主按钮加宽到 `w`（不比原来窄）：右边缘不动，向左伸展，「取消」随之左移。
@@ -496,6 +582,7 @@ impl DialogLayout {
         ];
         // 选择按钮叠在输入框里面，先匹配这一项。
         (change.into_iter().chain(parts))
+            .chain(self.error.map(|(_, link)| (link, DialogPart::ErrorDetails)))
             .chain(self.options.iter().map(|&(part, row)| (row, part)))
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, part)| part)
