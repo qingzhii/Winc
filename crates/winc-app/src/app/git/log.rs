@@ -749,6 +749,13 @@ impl Default for LogState {
             children: Default::default(),
         }
     }
+
+    /// 把 `root` 记为 SVN 日志根，[`App::log_is_svn`](crate::app::App::log_is_svn) 据此识别
+    /// 它。生产代码在打开 SVN 日志时调用；快照测试注入状态时用它代替直接访问私有字段。
+    #[cfg(test)]
+    pub(crate) fn track_svn_root(&mut self, root: &Path) {
+        self.svn_roots.insert(root.to_path_buf());
+    }
 }
 
 impl App {

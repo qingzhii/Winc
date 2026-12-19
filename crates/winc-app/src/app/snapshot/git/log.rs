@@ -887,7 +887,7 @@ fn svn_log_unmapped_file_is_display_only_in_the_details_menu() {
             ..Default::default()
         });
     }
-    app.git.log.svn_roots.insert(root.clone());
+    app.git.log.track_svn_root(&root);
     paint(&mut app);
     assert_eq!(
         app.log_file_tip(0).as_deref(),
